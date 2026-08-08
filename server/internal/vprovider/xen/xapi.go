@@ -106,16 +106,24 @@ type xapiVIF struct {
 }
 
 // xapiHost is a subset of an XAPI host record (Host.get_record).
+//
+// Live is TRI-STATE, carried as Live + LiveKnown: the host record itself does NOT
+// contain liveness. It carries a `metrics` opaque ref (MetricsRef) pointing at a
+// host_metrics object whose `live` field is the pool master's real verdict on the
+// host. When that follow-up record cannot be read, LiveKnown stays false and the
+// normalizer reports NodeUnknown — it must NEVER assume "live" (see normalizeHost).
 type xapiHost struct {
 	Ref        string // host opaque ref -> Host.ID
 	UUID       string
 	NameLabel  string
 	Enabled    bool   // host.enabled (false => maintenance)
-	Live       bool   // host_metrics.live
+	MetricsRef string // host record `metrics` field -> host_metrics opaque ref
+	Live       bool   // host_metrics.live (meaningful only when LiveKnown)
+	LiveKnown  bool   // true once host_metrics.live has actually been read
 	CPUCount   int    // host_cpu count
 	CPUMHz     int    // host_cpu speed
-	MemoryTotB int64  // metrics memory_total (bytes)
-	MemoryFreB int64  // metrics memory_free (bytes)
+	MemoryTotB int64  // host_metrics.memory_total (bytes)
+	MemoryFreB int64  // host_metrics.memory_free (bytes)
 	Version    string // software_version product_version_text
 }
 
@@ -210,13 +218,26 @@ func normalizeFirmware(v *xapiVM) vp.Firmware {
 	return vp.FirmwareBIOS
 }
 
+// normalizeHost maps an XAPI host record to the contract Host.
+//
+// The state mapping is deliberately ordered and never optimistic (audit 2026-08-08,
+// finding #4: parseHostRecord used to hardcode Live=true "by default", which made
+// vp.NodeDown unreachable — a dead pool member was reported healthy):
+//
+//   - host_metrics.live read and FALSE     -> NodeDown (the master has lost the host)
+//   - host.enabled false                   -> NodeMaintenance (fact from the host record
+//     itself, valid whether or not liveness could be read)
+//   - host_metrics.live read and TRUE      -> NodeUp
+//   - liveness NOT readable                -> NodeUnknown, never NodeUp
 func (p *Provider) normalizeHost(h *xapiHost) vp.Host {
-	state := vp.NodeUp
+	state := vp.NodeUnknown
 	switch {
-	case !h.Live:
+	case h.LiveKnown && !h.Live:
 		state = vp.NodeDown
 	case !h.Enabled:
 		state = vp.NodeMaintenance // host disabled => entering/in maintenance
+	case h.LiveKnown:
+		state = vp.NodeUp // live AND enabled: the only way to be reported healthy
 	}
 	return vp.Host{
 		ID:         h.Ref,

@@ -452,12 +452,37 @@ func (b *liveBackend) destroyVM(moRef string) {
 	b.mu.Unlock()
 }
 
+// setPower is the core vsphereBackend seam method, which by construction returns no
+// error. It delegates to powerVM and DISCARDS the answer — powerVM has already recorded
+// the failure via fail(), which is what flips healthy() on a transport error, but the
+// caller of this method has no way to learn the host refused.
+//
+// NOTHING should call this when it needs to know whether the host obeyed:
+// Provider.PowerOp takes the powerBackend seam precisely so a refused PowerOnVM_Task /
+// PowerOffVM_Task / SuspendVM_Task can no longer be reported as a succeeded task. The
+// remaining caller inside this package is DeleteVM's force power-off (esxi.go), which
+// still discards the answer — see the honest note there.
 func (b *liveBackend) setPower(moRef string, s powerState) {
+	_ = b.powerVM(context.Background(), moRef, s)
+}
+
+// powerVM drives moRef to the requested vSphere power state with the OFFICIAL
+// object.VirtualMachine calls — PowerOn (PowerOnVM_Task), PowerOff
+// (PowerOffVM_Task), Suspend (SuspendVM_Task) — waits for the task and RETURNS what
+// vCenter/ESXi answered, mapped to a contract sentinel by mapVimErr (typically
+// InvalidPowerState -> ErrConflict when the VM is already in the target state).
+// It satisfies the powerBackend seam consumed by Provider.PowerOp.
+//
+// b.fail() is still called on failure: it is what marks the backend unhealthy on a
+// connection-level error. The difference with the pre-2026-08-09 code is that the
+// error is ALSO returned, so the caller can no longer report a success the
+// hypervisor refused.
+func (b *liveBackend) powerVM(ctx context.Context, moRef string, s powerState) error {
 	_, vm, ok := b.vmObject(moRef)
 	if !ok {
-		return
+		return vp.ErrNotFound
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 	defer cancel()
 	var (
 		t   *object.Task
@@ -471,15 +496,19 @@ func (b *liveBackend) setPower(moRef string, s powerState) {
 	case powerSuspended:
 		t, err = vm.Suspend(ctx)
 	default:
-		return
+		// No vSphere task exists for any other token (a reset is ResetVM_Task, served
+		// by resetVM below). Refusing beats silently doing nothing and reporting OK.
+		return fmt.Errorf("%w: esxi: no power transition for target state %q", vp.ErrInvalidSpec, s.raw())
 	}
 	if err != nil {
 		b.fail(err)
-		return
+		return mapVimErr(err)
 	}
 	if _, err := t.WaitForResult(ctx, nil); err != nil {
 		b.fail(err)
+		return mapVimErr(err)
 	}
+	return nil
 }
 
 func (b *liveBackend) vmsOnHost(hostRef string) int {
@@ -642,7 +671,23 @@ func (b *liveBackend) vmObject(moRef string) (*vim25.Client, *object.VirtualMach
 	return c.Client, object.NewVirtualMachine(c.Client, ref), true
 }
 
-// --- optional seams consumed by the Provider (migration / reset) ---
+// --- optional seams consumed by the Provider (migration / reset / power) ---
+
+// powerBackend is the OPTIONAL seam a vsphereBackend may satisfy to perform a REAL
+// power transition AND report what the hypervisor answered. It exists for exactly the
+// same reason as migrateBackend / resetBackend: the core vsphereBackend.setPower
+// returns nothing, so a PowerOnVM_Task / PowerOffVM_Task / SuspendVM_Task that vCenter
+// REFUSED (InvalidPowerState, insufficient resources, no permission) used to be parked
+// in liveBackend.lastErr — a field read NOWHERE in this repository — while PowerOp
+// still handed the caller a TaskSucceeded (audit 2026-08-08, "racine commune" of
+// findings 14/15/16 applied to esxi.go:42-68). The live govmomi backend implements it;
+// the simBackend does NOT, so Provider.PowerOp only touches the in-memory model for the
+// sim and takes this transport for anything live.
+type powerBackend interface {
+	// powerVM drives vmID to the target power state and returns the hypervisor's
+	// answer mapped to a contract sentinel — never a fabricated success.
+	powerVM(ctx context.Context, vmID string, s powerState) error
+}
 
 // migrateBackend is the OPTIONAL seam a vsphereBackend may satisfy to perform a
 // REAL migration (vMotion / cold relocate). The live govmomi backend implements
@@ -999,9 +1044,11 @@ func mapVimErr(err error) error {
 }
 
 // compile-time assertions: the live backend satisfies the core seam plus the
-// migration / reset seams the Provider consults before it will touch its model.
+// migration / reset / power seams the Provider consults before it will touch its
+// model.
 var (
 	_ vsphereBackend = (*liveBackend)(nil)
 	_ migrateBackend = (*liveBackend)(nil)
 	_ resetBackend   = (*liveBackend)(nil)
+	_ powerBackend   = (*liveBackend)(nil)
 )

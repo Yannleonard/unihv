@@ -70,14 +70,22 @@ func parseVMRecord(ref string, rec *xmlrpcValue) *xapiVM {
 }
 
 // parseHostRecord maps a XAPI host record -> xapiHost.
+//
+// LIVENESS IS NOT IN THIS RECORD. The host record only carries a `metrics` opaque ref
+// pointing at a host_metrics object; its `live` field is the pool master's verdict on
+// whether the host is up. So this parser records MetricsRef and leaves LiveKnown false;
+// applyHostMetrics (live_xapi.go) fills Live/LiveKnown from the real host_metrics
+// record. Until 2026-08-09 this function set `Live: true` with a comment calling it a
+// default, which made vp.NodeDown unreachable and reported a dead pool member as
+// healthy (audit 2026-08-08, finding #4).
 func parseHostRecord(ref string, rec *xmlrpcValue) *xapiHost {
 	get := func(k string) string { return rec.field(k).text() }
 	h := &xapiHost{
-		Ref:       ref,
-		UUID:      get("uuid"),
-		NameLabel: get("name_label"),
-		Enabled:   xapiBool(get("enabled")),
-		Live:      true, // host_metrics.live requires a follow-up fetch; default live
+		Ref:        ref,
+		UUID:       get("uuid"),
+		NameLabel:  get("name_label"),
+		Enabled:    xapiBool(get("enabled")),
+		MetricsRef: nonNullRef(get("metrics")),
 	}
 	// software_version map -> product version text.
 	if sv := rec.field("software_version"); sv != nil {
@@ -93,6 +101,21 @@ func parseHostRecord(ref string, rec *xmlrpcValue) *xapiHost {
 		h.CPUMHz = atoiSafe(ci.field("speed").text())
 	}
 	return h
+}
+
+// applyHostMetricsRecord copies a REAL XAPI host_metrics record onto the host:
+// `live` (the pool master's verdict on whether this host is up, the source of
+// NodeUp/NodeDown) plus `memory_total` / `memory_free`, which live on the same object.
+// Setting LiveKnown is what allows normalizeHost to report anything other than
+// NodeUnknown, so it is set ONLY here, from a record that was actually read.
+func applyHostMetricsRecord(h *xapiHost, rec *xmlrpcValue) {
+	if h == nil || rec == nil {
+		return
+	}
+	h.Live = xapiBool(rec.field("live").text())
+	h.LiveKnown = true
+	h.MemoryTotB = atoi64Safe(rec.field("memory_total").text())
+	h.MemoryFreB = atoi64Safe(rec.field("memory_free").text())
 }
 
 // parsePoolRecord maps a XAPI pool record -> xapiPool.

@@ -47,11 +47,16 @@ func (b *simBackend) seed() {
 		srRef = "OpaqueRef:sr-1"
 		netRf = "OpaqueRef:net-1"
 	)
+	// LiveKnown is true because the model IS the source of truth here: unlike the live
+	// backend — which must read host_metrics.live and reports NodeUnknown when it
+	// cannot — the sim knows its own hosts are up.
 	for _, h := range []*xapiHost{
-		{Ref: host1, UUID: "uuid-host-1", NameLabel: "xcp-host-1", Enabled: true, Live: true,
+		{Ref: host1, UUID: "uuid-host-1", NameLabel: "xcp-host-1", Enabled: true,
+			Live: true, LiveKnown: true,
 			CPUCount: 24, CPUMHz: 2900, MemoryTotB: 128 * bytesPerGB, MemoryFreB: 96 * bytesPerGB,
 			Version: "XCP-ng 8.3 (xapi 24.x)"},
-		{Ref: host2, UUID: "uuid-host-2", NameLabel: "xcp-host-2", Enabled: true, Live: true,
+		{Ref: host2, UUID: "uuid-host-2", NameLabel: "xcp-host-2", Enabled: true,
+			Live: true, LiveKnown: true,
 			CPUCount: 24, CPUMHz: 2900, MemoryTotB: 128 * bytesPerGB, MemoryFreB: 112 * bytesPerGB,
 			Version: "XCP-ng 8.3 (xapi 24.x)"},
 	} {

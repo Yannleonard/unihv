@@ -92,9 +92,13 @@ func TestPowerReset_LiveWithoutResetSeamErrors(t *testing.T) {
 	if task != nil {
 		t.Fatalf("live PowerReset without a reset backend must not report a task, got %+v", task)
 	}
-	// Start / stop / suspend keep their existing behaviour (they have a real setState).
-	if _, err := p.PowerOp(t.Context(), firstVMID(t, p), vp.PowerStart); err != nil {
-		t.Fatalf("PowerStart must still succeed on the live-like backend: %v", err)
+	// Start / stop / suspend now refuse too. The void setState seam cannot report a
+	// refusal, so a live backend lacking setStateErr would turn "Hyper-V refused to
+	// start this VM" into a succeeded task — which is exactly what the COM backend did
+	// until it grew setStateErr. Every real live backend (WinRM and COM) implements the
+	// powerBackend seam today; this guard is what keeps the next one from regressing.
+	if _, err := p.PowerOp(t.Context(), firstVMID(t, p), vp.PowerStart); err == nil {
+		t.Fatal("PowerStart on a live backend without setStateErr must refuse, not report success")
 	}
 }
 

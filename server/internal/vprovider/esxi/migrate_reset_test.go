@@ -24,6 +24,8 @@ type seamBackend struct {
 	*simBackend
 	migrateCalls int
 	resetCalls   int
+	powerCalls   int
+	lastPower    powerState
 	lastTarget   string
 	lastOpts     vp.MigrateOptions
 	err          error
@@ -40,9 +42,19 @@ func (b *seamBackend) resetVM(_ context.Context, _ string) error {
 	return b.err
 }
 
+// powerVM stands in for PowerOnVM_Task / PowerOffVM_Task / SuspendVM_Task. Crucially it
+// does NOT touch the model, so a test can prove the provider reported the transport's
+// answer rather than the model's new state.
+func (b *seamBackend) powerVM(_ context.Context, _ string, s powerState) error {
+	b.powerCalls++
+	b.lastPower = s
+	return b.err
+}
+
 var (
 	_ migrateBackend = (*seamBackend)(nil)
 	_ resetBackend   = (*seamBackend)(nil)
+	_ powerBackend   = (*seamBackend)(nil)
 )
 
 // TestMigrateVM_GoesThroughRelocateTransport proves MigrateVM calls the RelocateVM_Task
@@ -115,6 +127,58 @@ func TestPowerReset_GoesThroughResetTransport(t *testing.T) {
 	}
 	if be.resetCalls != 1 {
 		t.Fatalf("reset transport called %d times, want exactly 1", be.resetCalls)
+	}
+}
+
+// TestPowerOp_StartStopSuspendGoThroughPowerTransport proves start / stop / suspend
+// reach the real vSphere power transport instead of the no-error setPower seam whose
+// failures were parked in liveBackend.lastErr (a field read nowhere).
+func TestPowerOp_StartStopSuspendGoThroughPowerTransport(t *testing.T) {
+	ctx := context.Background()
+	cases := []struct {
+		op   vp.PowerOp
+		vmID string
+		want powerState
+	}{
+		{vp.PowerStart, "vm-103", powerOn}, // vm-103 is seeded poweredOff
+		{vp.PowerStop, "vm-101", powerOff}, // vm-101 is seeded poweredOn
+		{vp.PowerSuspend, "vm-101", powerSuspended},
+	}
+	for _, tc := range cases {
+		be := &seamBackend{simBackend: newSimBackend()}
+		p := New("esxi-seam-power", WithBackend(be))
+		task, err := p.PowerOp(ctx, tc.vmID, tc.op)
+		if err != nil {
+			t.Fatalf("PowerOp(%s): %v", tc.op, err)
+		}
+		if task == nil || task.State != vp.TaskSucceeded {
+			t.Fatalf("PowerOp(%s) task = %+v, want a succeeded task", tc.op, task)
+		}
+		if be.powerCalls != 1 {
+			t.Fatalf("PowerOp(%s): power transport called %d times, want exactly 1", tc.op, be.powerCalls)
+		}
+		if be.lastPower != tc.want {
+			t.Errorf("PowerOp(%s): transport asked for %q, want %q", tc.op, be.lastPower, tc.want)
+		}
+	}
+}
+
+// TestPowerOp_RefusedByHypervisorIsNeverSuccess is the anti-fake-success guard for
+// item (a) of the 2026-08-09 wave: when vCenter REFUSES PowerOnVM_Task /
+// PowerOffVM_Task / SuspendVM_Task, PowerOp must return that error and no task. Before
+// the fix the refusal went into liveBackend.lastErr and the caller got TaskSucceeded.
+func TestPowerOp_RefusedByHypervisorIsNeverSuccess(t *testing.T) {
+	ctx := context.Background()
+	for _, op := range []vp.PowerOp{vp.PowerStart, vp.PowerStop, vp.PowerSuspend, vp.PowerResume} {
+		be := &seamBackend{simBackend: newSimBackend(), err: vp.ErrConflict}
+		p := New("esxi-seam-power-fail", WithBackend(be))
+		task, err := p.PowerOp(ctx, "vm-101", op)
+		if !errors.Is(err, vp.ErrConflict) {
+			t.Fatalf("PowerOp(%s) error = %v, want ErrConflict from the refused task", op, err)
+		}
+		if task != nil {
+			t.Fatalf("PowerOp(%s) returned task %+v after a REFUSED power op, want no task at all", op, task)
+		}
 	}
 }
 

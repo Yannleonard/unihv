@@ -23,9 +23,30 @@
 //	                                            (host vs VM), CreationTime, generation.
 //	Msvm_ProcessorSettingData                 - VirtualQuantity -> vCPU count.
 //	Msvm_MemorySettingData                    - VirtualQuantity -> memory (MB).
-//	Msvm_StorageAllocationSettingData         - HostResource -> VHDX disk paths.
-//	Msvm_SyntheticEthernetPortSettingData     - synthetic NICs (Address, Connection).
+//	Msvm_StorageAllocationSettingData         - storage attachments; HostResource -> the
+//	                                            VHDX path, ResourceSubType separates a
+//	                                            hard disk from a mounted CD/DVD.
+//	Msvm_ImageManagementService               - GetVirtualHardDiskSettingData: the REAL
+//	                                            virtual size (MaxInternalSize) of a VHD/
+//	                                            VHDX; CreateVirtualHardDisk (provisioning).
+//	Msvm_SyntheticEthernetPortSettingData     - synthetic NICs (Address, InstanceID).
+//	Msvm_EthernetPortAllocationSettingData    - what a NIC is plugged into: Parent -> the
+//	                                            NIC's setting data, HostResource -> the
+//	                                            Msvm_VirtualEthernetSwitch (VM side) or the
+//	                                            external/internal host port (switch side).
 //	Msvm_VirtualEthernetSwitch                - virtual switches -> vp.Network.
+//	Msvm_VirtualEthernetSwitchSettingData     - a switch's own settings; its port
+//	                                            allocations are what make it external /
+//	                                            internal / private.
+//	Msvm_ExternalEthernetPort                 - a PHYSICAL host NIC bound to a switch
+//	                                            (its presence == an external switch).
+//	Msvm_InternalEthernetPort                 - the management-OS vNIC on a switch
+//	                                            (its presence == an internal switch).
+//	Msvm_EthernetSwitchPortVlanSettingData    - per-port VLAN (OperationMode/AccessVlanId).
+//	Msvm_KvpExchangeComponent                 - Data Exchange integration service;
+//	                                            GuestIntrinsicExchangeItems carries the
+//	                                            guest-published OSName.
+//	Msvm_GuestNetworkAdapterConfiguration     - guest-reported IPAddresses.
 //	Msvm_VirtualSystemManagementService       - DefineSystem (create), DestroySystem
 //	                                            (delete), RequestStateChange (power +
 //	                                            reset, on Msvm_ComputerSystem).
@@ -34,6 +55,8 @@
 //	                                            as the storage pool (listStorage), whose
 //	                                            capacity comes from root\cimv2
 //	                                            Win32_LogicalDisk.
+//	root\cimv2 Win32_ComputerSystem            - TotalPhysicalMemory: the host's REAL RAM
+//	                                            (the virtualization namespace has none).
 //	Msvm_VirtualSystemSnapshotService         - CreateSnapshot / ApplySnapshot.
 //	MSCluster_* (root\MSCluster, best effort) - failover cluster nodes; absent on a
 //	                                            standalone host (modeled as 1 logical host).
@@ -41,6 +64,7 @@ package hyperv
 
 import (
 	"context"
+	"encoding/xml"
 	"fmt"
 	"io"
 	"os"
@@ -249,7 +273,15 @@ func enumDispatch(set *ole.IDispatch) []*ole.IDispatch {
 	return out
 }
 
-// prop reads a string-able property off a WMI object (empty string if absent/null).
+// prop reads a SCALAR string-able property off a WMI object (empty string if
+// absent/null/undecodable).
+//
+// It cannot read an ARRAY property — use propStrings for those. go-ole's VARIANT.Value()
+// decodes scalars only: a SAFEARRAY variant falls straight through its type switch and
+// returns a nil interface, which fmt renders as the literal string "<nil>". That string
+// used to be returned here as if it were data, and it was: every VM's disk Path was the
+// four characters "<nil>", because HostResource is a string[]. An undecodable value is now
+// reported as UNKNOWN ("") — which is what it is.
 func prop(obj *ole.IDispatch, name string) string {
 	v, err := obj.GetProperty(name)
 	if err != nil {
@@ -259,7 +291,229 @@ func prop(obj *ole.IDispatch, name string) string {
 	if v.VT == ole.VT_NULL || v.VT == ole.VT_EMPTY {
 		return ""
 	}
-	return fmt.Sprintf("%v", v.Value())
+	val := v.Value()
+	if val == nil {
+		return ""
+	}
+	return fmt.Sprintf("%v", val)
+}
+
+// propStrings reads an ARRAY property off a WMI object (HostResource, IPAddresses,
+// GuestIntrinsicExchangeItems, Nodes, ...) as a slice of strings, decoding the SAFEARRAY
+// that prop() above cannot. Empty elements are dropped; a SCALAR property is returned as a
+// one-element slice so callers do not have to know which shape a given WMI provider chose.
+// Returns nil when the property is absent, null or empty — never a placeholder element.
+func propStrings(obj *ole.IDispatch, name string) []string {
+	v, err := obj.GetProperty(name)
+	if err != nil {
+		return nil
+	}
+	defer v.Clear()
+	if v.VT == ole.VT_NULL || v.VT == ole.VT_EMPTY {
+		return nil
+	}
+	if v.VT&ole.VT_ARRAY != 0 || v.VT == ole.VT_SAFEARRAY {
+		arr := v.ToArray()
+		if arr == nil {
+			return nil
+		}
+		// ToValueArray decodes both a SAFEARRAY of BSTR and the SAFEARRAY of VARIANT that
+		// WMI's scripting layer normally hands back. The array is owned by v, so it is
+		// freed by v.Clear() above and must NOT be released separately.
+		var out []string
+		for _, e := range arr.ToValueArray() {
+			if e == nil {
+				continue
+			}
+			if s := strings.TrimSpace(fmt.Sprintf("%v", e)); s != "" {
+				out = append(out, s)
+			}
+		}
+		return out
+	}
+	val := v.Value()
+	if val == nil {
+		return nil
+	}
+	if s := strings.TrimSpace(fmt.Sprintf("%v", val)); s != "" {
+		return []string{s}
+	}
+	return nil
+}
+
+// refKey extracts one key value out of a WMI object-path reference, e.g. the switch GUID
+// from a NIC's HostResource:
+//
+//	\\HOST\root\virtualization\v2:Msvm_VirtualEthernetSwitch.CreationClassName="Msvm_VirtualEthernetSwitch",Name="{GUID}"
+//
+// The key must be preceded by the '.' or ',' that separates path keys, so asking for
+// "Name" never matches inside "SystemName=" or "CreationClassName=". Backslashes and
+// quotes doubled by the path encoder are unescaped, which matters for InstanceID keys
+// (a real InstanceID is "Microsoft:GUID\GUID" but appears in a path as "Microsoft:GUID\\GUID").
+// Returns "" when the key is absent — callers must treat that as "unresolved", not empty.
+func refKey(ref, key string) string {
+	// asciiLower, not strings.ToLower: the offsets found in the lowered copy are used to
+	// index back into ref, and Unicode lowering can change a string's BYTE length.
+	lower := asciiLower(ref)
+	lkey := asciiLower(key) + "="
+	for i := 0; ; {
+		j := strings.Index(lower[i:], lkey)
+		if j < 0 {
+			return ""
+		}
+		at := i + j
+		i = at + len(lkey)
+		if at == 0 {
+			continue // the class segment always precedes the first key
+		}
+		if c := ref[at-1]; c != '.' && c != ',' {
+			continue
+		}
+		v := ref[i:]
+		if !strings.HasPrefix(v, `"`) {
+			// Unquoted (numeric) key value: runs to the next key separator.
+			if end := strings.IndexByte(v, ','); end >= 0 {
+				return v[:end]
+			}
+			return v
+		}
+		var b strings.Builder
+		for k := 1; k < len(v); k++ {
+			if v[k] == '\\' && k+1 < len(v) {
+				k++
+				b.WriteByte(v[k])
+				continue
+			}
+			if v[k] == '"' {
+				break
+			}
+			b.WriteByte(v[k])
+		}
+		return b.String()
+	}
+}
+
+// mofUint64 extracts an unsigned integer property from a WMI MOF instance text — the form
+// SWbemObject.GetText_(1) produces and the form an "[out] string" parameter carrying an
+// embedded instance uses:
+//
+//	instance of Msvm_VirtualHardDiskSettingData
+//	{
+//	        MaxInternalSize = 136365211648;
+//	};
+//
+// The name must appear as a WHOLE identifier immediately followed by '=', so it is never
+// matched inside a longer property name, and the value may be quoted (MOF renders uint64
+// either way). Returns ok=false when the property is absent or carries no digits; the
+// caller MUST then report no value rather than a zero dressed up as a reading.
+func mofUint64(text, name string) (int64, bool) {
+	if name == "" {
+		return 0, false
+	}
+	for i := 0; i+len(name) <= len(text); {
+		j := strings.Index(text[i:], name)
+		if j < 0 {
+			return 0, false
+		}
+		at := i + j
+		i = at + len(name)
+		if at > 0 && isMOFIdentByte(text[at-1]) {
+			continue // a longer identifier that merely ends with `name`
+		}
+		k := i
+		for k < len(text) && (text[k] == ' ' || text[k] == '\t') {
+			k++
+		}
+		if k >= len(text) || text[k] != '=' {
+			continue
+		}
+		k++
+		for k < len(text) && (text[k] == ' ' || text[k] == '\t' || text[k] == '"') {
+			k++
+		}
+		start := k
+		for k < len(text) && text[k] >= '0' && text[k] <= '9' {
+			k++
+		}
+		if k == start {
+			continue
+		}
+		n, err := strconv.ParseInt(text[start:k], 10, 64)
+		if err != nil {
+			continue
+		}
+		return n, true
+	}
+	return 0, false
+}
+
+func isMOFIdentByte(c byte) bool {
+	return c == '_' || (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+// asciiLower lowercases A-Z and nothing else, so the result has EXACTLY the same byte
+// length as its input. refKey needs that guarantee because it locates a key in a lowered
+// copy and then reads the surrounding bytes out of the original string.
+func asciiLower(s string) string {
+	b := []byte(s)
+	for i := range b {
+		if b[i] >= 'A' && b[i] <= 'Z' {
+			b[i] += 'a' - 'A'
+		}
+	}
+	return string(b)
+}
+
+// inParamsClass returns the InParameters CLASS object of a WMI method, the template an
+// invocation spawns its in-parameters instance from. It is taken from the CLASS definition
+// (SWbemServices.Get(class)) rather than from a queried instance: an instance returned by
+// ExecQuery is not guaranteed to carry its class's method definitions, whereas the class
+// object always does. The same SWbemServices.Get route is what newVHDSettingsText and
+// newSwitchSettingsText already use in this file.
+//
+// Building in-parameters is the ONLY way to read a WMI method's OUT parameters from Go:
+// go-ole's late binding (oleutil.CallMethod) hands back nothing but the uint32 ReturnValue,
+// which is precisely how the VHD-size read came to parse a number for a property name.
+//
+// Returns nil when the class or the method cannot be reached — the caller must then give up
+// and report nothing. The caller MUST Release the returned object and MUST hold the COM lock.
+func (l *liveBackend) inParamsClass(class, method string) *ole.IDispatch {
+	if l.svc == nil {
+		return nil
+	}
+	clsRaw, err := oleutil.CallMethod(l.svc, "Get", class)
+	if err != nil || clsRaw.VT != ole.VT_DISPATCH {
+		return nil
+	}
+	cls := clsRaw.ToIDispatch()
+	if cls == nil {
+		return nil
+	}
+	defer cls.Release()
+	msRaw, err := cls.GetProperty("Methods_")
+	if err != nil || msRaw.VT != ole.VT_DISPATCH {
+		return nil
+	}
+	ms := msRaw.ToIDispatch()
+	if ms == nil {
+		return nil
+	}
+	defer ms.Release()
+	mRaw, err := oleutil.CallMethod(ms, "Item", method)
+	if err != nil || mRaw.VT != ole.VT_DISPATCH {
+		return nil
+	}
+	m := mRaw.ToIDispatch()
+	if m == nil {
+		return nil
+	}
+	defer m.Release()
+	// InParameters is independently reference-counted, so it outlives m and cls above.
+	ipRaw, err := m.GetProperty("InParameters")
+	if err != nil || ipRaw.VT != ole.VT_DISPATCH {
+		return nil
+	}
+	return ipRaw.ToIDispatch()
 }
 
 func propInt(obj *ole.IDispatch, name string) int64 {
@@ -472,9 +726,11 @@ func (l *liveBackend) listClusters() []*hypervCluster {
 			}
 			ids := nodeNames
 			if len(ids) == 0 {
-				// Fall back to the MSCluster_Cluster.Nodes array property only if the
-				// per-node query returned nothing.
-				ids = parseNodesArray(prop(o, "Nodes"))
+				// Fall back to the MSCluster_Cluster.Nodes ARRAY property only if the
+				// per-node query returned nothing. It is read with propStrings: Nodes is a
+				// string[], and prop() cannot decode a SAFEARRAY (it used to render this
+				// property as the literal "<nil>", so the fallback never produced a node).
+				ids = propStrings(o, "Nodes")
 			}
 			out = append(out, &hypervCluster{
 				ClusterID: name,
@@ -497,15 +753,29 @@ func (l *liveBackend) getCluster(name string) (*hypervCluster, bool) {
 	return nil, false
 }
 
-// hostResources reads the local host's logical-processor count (Msvm_Processor
-// instances) from the virtualization namespace. Returns (cores, memBytes); memBytes
-// is currently best-effort/0 (a real host-memory read needs root\cimv2 and is left
-// to the metrics path). Takes the COM lock itself.
+// hostResources reads the local host's REAL logical-processor count (one Msvm_Processor
+// instance per logical CPU, virtualization namespace) and its REAL installed memory
+// (root\cimv2 Win32_ComputerSystem.TotalPhysicalMemory, in bytes — the virtualization
+// namespace exposes no host-memory property, so cimv2 is the only source).
+//
+// memBytes used to be hardcoded 0, which surfaced as "0 GB of RAM" on every host card.
+// It stays 0 when root\cimv2 is unreachable: 0 means UNKNOWN here and nothing estimates it.
+// Takes the COM lock itself.
 func (l *liveBackend) hostResources() (cores int, memBytes int64) {
 	l.withCOM(func() {
 		procs := l.query("SELECT DeviceID FROM Msvm_Processor")
 		cores = len(procs)
 		for _, o := range procs {
+			o.Release()
+		}
+		svc := l.cimv2()
+		if svc == nil {
+			return
+		}
+		for _, o := range l.cimQuery(svc, "SELECT TotalPhysicalMemory FROM Win32_ComputerSystem") {
+			if memBytes == 0 {
+				memBytes = propInt(o, "TotalPhysicalMemory")
+			}
 			o.Release()
 		}
 	})
@@ -616,33 +886,267 @@ func clusterNodeState(state int) string {
 	}
 }
 
-// parseNodesArray parses the MSCluster_Cluster.Nodes array property as rendered by
-// prop() — a WMI string array typically comes back as "[node1 node2]" (space /
-// locale dependent). It is a FALLBACK used only when the MSCluster_Node query yields
-// no rows; the authoritative node list comes from MSCluster_Node.
-func parseNodesArray(s string) []string {
-	s = strings.Trim(s, "[]")
-	if s == "" {
+// --- VMs ---
+
+// vmScan is the lookup table ONE inventory pass builds up front and every VM in that pass
+// resolves against. It exists for a cost reason: filling in a NIC's switch, a guest's OS
+// name and a guest's IP addresses needs three more WMI classes, and reading them per VM
+// would have turned ListVMs on a 200-VM host into 600 extra round trips. Each class is
+// instead queried ONCE per pass (host-wide, or narrowed to a single VM on the GetVM path)
+// and joined in memory.
+//
+// Keys are lower-cased throughout: WMI capitalises GUIDs and InstanceIDs inconsistently
+// between classes on one and the same host.
+type vmScan struct {
+	// switchByPort maps an Msvm_SyntheticEthernetPortSettingData InstanceID to the GUID of
+	// the Msvm_VirtualEthernetSwitch its Msvm_EthernetPortAllocationSettingData binds it
+	// to. A MISSING key means the adapter is plugged into nothing — what Hyper-V Manager
+	// shows as "Not connected" — which is why NIC.Connected is derived from this map.
+	switchByPort map[string]string
+
+	// guestOS maps a VM GUID to the OSName its guest published through the Data Exchange
+	// integration service. Absent for a VM that is off, or whose integration services are
+	// not installed/enabled: those guests publish NOTHING and the field stays empty.
+	guestOS map[string]string
+
+	// guestNet holds the raw Msvm_GuestNetworkAdapterConfiguration rows; ipsFor joins them
+	// to a VM. Kept as rows rather than a map because the join is by GUID containment.
+	guestNet []guestNetRow
+
+	// vhdBytes memoises GetVirtualHardDiskSettingData per VHD path for the duration of the
+	// pass, so a disk attached to two settings, or re-read by a second VM, costs one call.
+	// A stored 0 memoises "the host would not tell us", so a failure is not retried either.
+	vhdBytes map[string]int64
+
+	// vhd is the image-management reader used for those reads, acquired at most once per
+	// pass (vhdTried guards the "we tried and this host has none" case) and released by
+	// close(). Sharing it is what keeps a per-disk read down to one WMI round trip.
+	vhd      *vhdReader
+	vhdTried bool
+
+	// defaultDir is the host's default VHD folder, used ONLY to decide whether a disk's
+	// folder is the pool listStorage publishes or some other folder.
+	defaultDir string
+}
+
+// guestNetRow is one Msvm_GuestNetworkAdapterConfiguration instance: the addresses a guest
+// reports for one adapter, plus the InstanceID they arrived under.
+type guestNetRow struct {
+	instanceID string // lower-cased
+	ips        []string
+}
+
+// close releases the COM objects the scan holds. MUST be called (with the COM lock held)
+// once the pass is over.
+func (sc *vmScan) close() {
+	if sc.vhd != nil {
+		sc.vhd.close()
+		sc.vhd = nil
+	}
+}
+
+// ipsFor returns the addresses the guest of vmID reports, deduplicated and in the order
+// WMI listed them. Rows are matched by GUID CONTAINMENT in the InstanceID (which reads
+// "Microsoft:GuestNetwork\<VM GUID>\<adapter GUID>") rather than by parsing that layout,
+// so a different id shape still resolves; a GUID is unique on a host, so containment
+// cannot attribute an address to the wrong VM. An empty result is the truthful answer for
+// a VM whose guest reports nothing.
+func (sc *vmScan) ipsFor(vmID string) []string {
+	key := strings.ToLower(strings.TrimSpace(vmID))
+	if key == "" {
 		return nil
 	}
-	parts := strings.FieldsFunc(s, func(r rune) bool {
-		return r == ' ' || r == ',' || r == ';' || r == '\t' || r == '\n'
-	})
 	var out []string
-	for _, p := range parts {
-		if p = strings.TrimSpace(p); p != "" {
-			out = append(out, p)
+	seen := map[string]bool{}
+	for _, row := range sc.guestNet {
+		if !strings.Contains(row.instanceID, key) {
+			continue
+		}
+		for _, ip := range row.ips {
+			ip = strings.TrimSpace(ip)
+			if ip == "" || seen[ip] {
+				continue
+			}
+			seen[ip] = true
+			out = append(out, ip)
 		}
 	}
 	return out
 }
 
-// --- VMs ---
+// storageIDFor maps a disk file to a storage id the API can resolve back to a real folder:
+// the defaultStorageID handle when the file lives in the host's default VHD folder (the
+// pool listStorage publishes), otherwise the containing folder itself — resolveStorageDir
+// accepts an absolute host path as a storage id, so both forms are genuine handles rather
+// than labels. Returns "" when there is no path to derive one from.
+func (sc *vmScan) storageIDFor(diskPath string) string {
+	if strings.TrimSpace(diskPath) == "" {
+		return ""
+	}
+	dir := filepath.Dir(diskPath)
+	if dir == "" || dir == "." {
+		return ""
+	}
+	if sc.defaultDir != "" && strings.EqualFold(filepath.Clean(dir), filepath.Clean(sc.defaultDir)) {
+		return defaultStorageID
+	}
+	return dir
+}
 
-// realVMSettings returns the realized Msvm_VirtualSystemSettingData objects (one per
-// actual VM), keyed by their owning VM's ConfigurationID (== Msvm_ComputerSystem.Name).
-// Caller must Release the returned objects.
-func (l *liveBackend) loadVM(o *ole.IDispatch) *hypervVM {
+// vhdSize returns a VHD's REAL virtual size in bytes, memoised for the pass. ok is false
+// when the host did not report one — the caller must then leave the size at 0 rather than
+// fall back to the file's allocated size, which for a dynamic VHDX is a small fraction of
+// its capacity and would be a fabricated capacity. Caller MUST hold the COM lock.
+func (sc *vmScan) vhdSize(l *liveBackend, vhdPath string) (int64, bool) {
+	key := strings.ToLower(strings.TrimSpace(vhdPath))
+	if key == "" {
+		return 0, false
+	}
+	if n, cached := sc.vhdBytes[key]; cached {
+		return n, n > 0
+	}
+	if !sc.vhdTried {
+		sc.vhdTried = true
+		sc.vhd = l.newVHDReaderLocked()
+	}
+	n := sc.vhd.maxSizeBytes(vhdPath) // nil-safe: a host with no image service reports 0
+	sc.vhdBytes[key] = n
+	return n, n > 0
+}
+
+// buildVMScanLocked runs the host-wide association queries a pass needs, ONCE.
+//
+// vmFilter narrows the two guest-side queries to a single VM when it is a real Hyper-V VM
+// GUID (the GetVM path, so GetVM — and GetMetrics/Console on top of it — does not pay for
+// a host-wide guest scan); pass "" to scan every VM (the ListVMs path). The port
+// allocations are always read host-wide: it is a single query whose result set is one row
+// per virtual NIC, and WMI offers no key to filter it on.
+//
+// The caller MUST hold the COM lock, and MUST call close() on the result.
+func (l *liveBackend) buildVMScanLocked(vmFilter string) *vmScan {
+	sc := &vmScan{
+		switchByPort: map[string]string{},
+		guestOS:      map[string]string{},
+		vhdBytes:     map[string]int64{},
+		defaultDir:   l.defaultVHDPathLocked(),
+	}
+	// scoped is only ever true for a value that passed safeVMID, i.e. hex digits and
+	// dashes: it carries no quote, no backslash and none of WQL's LIKE wildcards, so it is
+	// safe to embed in the filters below.
+	scoped := safeVMID.MatchString(vmFilter)
+
+	// (1) NIC -> virtual switch. An Msvm_EthernetPortAllocationSettingData is the "this
+	// port is plugged into that" object: Parent references the port's setting data (the
+	// VM's Msvm_SyntheticEthernetPortSettingData) and HostResource references what it is
+	// plugged into. Only the rows whose HostResource is an Msvm_VirtualEthernetSwitch are
+	// VM-side connections; the rows whose HostResource is an external/internal host port
+	// belong to a SWITCH and are handled by listSwitches.
+	for _, o := range l.query("SELECT InstanceID,Parent,HostResource FROM Msvm_EthernetPortAllocationSettingData") {
+		var switchID string
+		for _, hr := range propStrings(o, "HostResource") {
+			// The trailing '.' pins the class segment of the path, so this never matches
+			// Msvm_VirtualEthernetSwitchSettingData.
+			if strings.Contains(strings.ToLower(hr), "msvm_virtualethernetswitch.") {
+				switchID = refKey(hr, "Name")
+				break
+			}
+		}
+		if switchID != "" {
+			if parent := refKey(prop(o, "Parent"), "InstanceID"); parent != "" {
+				sc.switchByPort[strings.ToLower(parent)] = switchID
+			}
+		}
+		o.Release()
+	}
+
+	// (2) Guest OS name, published by the guest through the Data Exchange integration
+	// service and surfaced on Msvm_KvpExchangeComponent (SystemName == the VM GUID).
+	kvpWQL := "SELECT SystemName,GuestIntrinsicExchangeItems FROM Msvm_KvpExchangeComponent"
+	if scoped {
+		kvpWQL += fmt.Sprintf(" WHERE SystemName='%s'", wqlEscape(vmFilter))
+	}
+	for _, o := range l.query(kvpWQL) {
+		if sys := strings.ToLower(strings.TrimSpace(prop(o, "SystemName"))); sys != "" {
+			if osName := kvpItemValue(propStrings(o, "GuestIntrinsicExchangeItems"), "OSName"); osName != "" {
+				sc.guestOS[sys] = osName
+			}
+		}
+		o.Release()
+	}
+
+	// (3) Guest-reported addresses (Msvm_GuestNetworkAdapterConfiguration.IPAddresses).
+	netWQL := "SELECT InstanceID,IPAddresses FROM Msvm_GuestNetworkAdapterConfiguration"
+	if scoped {
+		netWQL += " WHERE InstanceID LIKE '%" + vmFilter + "%'"
+	}
+	for _, o := range l.query(netWQL) {
+		inst := strings.ToLower(strings.TrimSpace(prop(o, "InstanceID")))
+		ips := propStrings(o, "IPAddresses")
+		if inst != "" && len(ips) > 0 {
+			sc.guestNet = append(sc.guestNet, guestNetRow{instanceID: inst, ips: ips})
+		}
+		o.Release()
+	}
+	return sc
+}
+
+// kvpItem is one Msvm_KvpExchangeDataItem as the Data Exchange integration service
+// publishes it inside GuestIntrinsicExchangeItems: a CIM-XML <INSTANCE> whose PROPERTY
+// named "Name" carries the key ("OSName", "FullyQualifiedDomainName", "OSVersion", ...)
+// and whose PROPERTY named "Data" carries the value.
+type kvpItem struct {
+	Properties []struct {
+		Name  string `xml:"NAME,attr"`
+		Value string `xml:"VALUE"`
+	} `xml:"PROPERTY"`
+}
+
+// kvpItemValue returns the value a guest published for key, or "" when it published none.
+// The items are parsed as XML rather than string-scanned because their contents are
+// GUEST-controlled text. "" is a real answer here — a powered-off guest, or one without
+// the Data Exchange service, publishes nothing — and the caller must leave the field empty
+// instead of substituting anything.
+func kvpItemValue(items []string, key string) string {
+	for _, raw := range items {
+		var item kvpItem
+		if err := xml.Unmarshal([]byte(raw), &item); err != nil {
+			continue
+		}
+		var name, data string
+		var haveData bool
+		for _, p := range item.Properties {
+			switch p.Name {
+			case "Name":
+				name = p.Value
+			case "Data":
+				data, haveData = p.Value, true
+			}
+		}
+		if haveData && strings.EqualFold(strings.TrimSpace(name), key) {
+			return strings.TrimSpace(data)
+		}
+	}
+	return ""
+}
+
+// diskFormatFromPath derives a disk's format from its REAL file extension. An extension we
+// do not recognise (a pass-through physical disk has no file at all) yields "", which
+// hyperv.go's diskFormatOrDefault turns into the platform default — we assert nothing here.
+func diskFormatFromPath(p string) vp.DiskFormat {
+	switch strings.ToLower(filepath.Ext(strings.TrimSpace(p))) {
+	case ".vhd":
+		return vp.DiskVHD
+	case ".vhdx":
+		return vp.DiskVHDX
+	default:
+		return ""
+	}
+}
+
+// loadVM normalizes one Msvm_ComputerSystem row into a native VM struct and fills in
+// everything reachable from its setting data. sc is the pass-wide lookup table (see
+// vmScan) and MUST NOT be nil. Caller MUST hold the COM lock.
+func (l *liveBackend) loadVM(o *ole.IDispatch, sc *vmScan) *hypervVM {
 	vmID := prop(o, "Name") // GUID
 	vm := &hypervVM{
 		VMID:   vmID,
@@ -651,12 +1155,12 @@ func (l *liveBackend) loadVM(o *ole.IDispatch) *hypervVM {
 		HostID: l.hostID(),
 	}
 	// Associated settings: processor, memory, storage, NICs, generation, creation time.
-	l.populateSettings(vm, vmID)
+	l.populateSettings(vm, vmID, sc)
 	return vm
 }
 
 // populateSettings runs the standard "associators of the VM's setting data" reads.
-func (l *liveBackend) populateSettings(vm *hypervVM, vmID string) {
+func (l *liveBackend) populateSettings(vm *hypervVM, vmID string, sc *vmScan) {
 	// The VM's realized Msvm_VirtualSystemSettingData (ConfigurationID == vm GUID).
 	vssd := l.query(fmt.Sprintf(
 		"SELECT * FROM Msvm_VirtualSystemSettingData WHERE ConfigurationID='%s' AND VirtualSystemType='%s'",
@@ -691,25 +1195,76 @@ func (l *liveBackend) populateSettings(vm *hypervVM, vmID string) {
 	}
 	idx := 0
 	for _, d := range l.assocSettings(vssdPath, "Msvm_StorageAllocationSettingData") {
-		hr := prop(d, "HostResource") // VHDX path (a string array rendered)
-		vm.Disks = append(vm.Disks, hypervDisk{
+		// Msvm_StorageAllocationSettingData covers EVERY storage attachment, not just hard
+		// disks: a mounted ISO is ResourceSubType "Microsoft:Hyper-V:Virtual CD/DVD Disk".
+		// The contract's Disk carries no media flag, so listing an optical drive here would
+		// present an ISO as "Hard Drive N", a VHDX-formatted disk of unknown size — three
+		// false statements. Optical attachments are skipped instead of mislabelled; that is
+		// a known, deliberate gap (see the report accompanying this change).
+		if strings.Contains(strings.ToLower(prop(d, "ResourceSubType")), "cd/dvd") {
+			d.Release()
+			continue
+		}
+		// HostResource is a string ARRAY holding the backing file's path, so it MUST be
+		// read with propStrings — prop() cannot decode a SAFEARRAY and rendered this
+		// property as the literal "<nil>", which is what every disk used to carry as its
+		// path. A pass-through physical disk references an Msvm_DiskDrive instead of a
+		// file; it simply has no path and no size, and says so.
+		var diskPath string
+		for _, hr := range propStrings(d, "HostResource") {
+			if hr = strings.TrimSpace(hr); hr != "" {
+				diskPath = hr
+				break
+			}
+		}
+		disk := hypervDisk{
 			Index:  idx,
 			Label:  fmt.Sprintf("Hard Drive %d", idx),
-			Path:   strings.Trim(hr, "[]"),
-			Format: vp.DiskVHDX,
-		})
+			Path:   diskPath,
+			Format: diskFormatFromPath(diskPath),
+		}
+		if diskPath != "" {
+			disk.StorageID = sc.storageIDFor(diskPath)
+			// The REAL virtual capacity (MaxInternalSize), i.e. the size the guest sees —
+			// which for a dynamic VHDX is nothing like the file's size on disk. When the
+			// host will not report it the size stays 0 (UNKNOWN); it is never estimated.
+			if n, ok := sc.vhdSize(l, diskPath); ok {
+				disk.SizeBytes = n
+			}
+		}
+		vm.Disks = append(vm.Disks, disk)
 		idx++
 		d.Release()
 	}
 	nidx := 0
 	for _, n := range l.assocSettings(vssdPath, "Msvm_SyntheticEthernetPortSettingData") {
+		// The adapter itself does not know its network; the Msvm_EthernetPortAllocation-
+		// SettingData that references it as Parent does. That mapping was read once for the
+		// whole pass (vmScan.switchByPort), so resolving it costs no WMI round trip here.
+		switchID := sc.switchByPort[strings.ToLower(strings.TrimSpace(prop(n, "InstanceID")))]
 		vm.NICs = append(vm.NICs, hypervNIC{
-			Index:     nidx,
-			MAC:       prop(n, "Address"),
-			Connected: true,
+			Index:    nidx,
+			MAC:      prop(n, "Address"),
+			SwitchID: switchID,
+			// Connected is DERIVED, not assumed: an adapter is connected exactly when a
+			// port allocation binds it to a virtual switch, which is what Hyper-V Manager
+			// reports as its "Virtual switch" (and "Not connected" when there is none).
+			// It used to be hardcoded true, which claimed connectivity for adapters
+			// attached to nothing while NetworkID was empty — a self-contradicting pair.
+			Connected: switchID != "",
 		})
 		nidx++
 		n.Release()
+	}
+
+	// Guest-reported identity. BOTH stay empty unless the guest actually published them
+	// through the integration services: that is the honest representation of "the VM is
+	// off" / "no integration services", and the UI's guest rows then simply do not render.
+	if osName := sc.guestOS[strings.ToLower(strings.TrimSpace(vmID))]; osName != "" {
+		vm.GuestOS = osName
+	}
+	if ips := sc.ipsFor(vmID); len(ips) > 0 {
+		vm.GuestIPs = ips
 	}
 }
 
@@ -736,6 +1291,11 @@ func (l *liveBackend) listVMs() []*hypervVM {
 		// setting data: simplest robust filter is Caption == "Virtual Machine" /
 		// "Ordinateur virtuel", but locale-independent: exclude the host GUID.
 		hostGUID := l.hostGUID()
+		// ONE scan for the whole pass: the NIC-to-switch, guest-OS and guest-address tables
+		// are each read with a single host-wide query here and shared by every VM below, so
+		// these three reads cost 3 WMI round trips per ListVMs instead of 3 per VM.
+		sc := l.buildVMScanLocked("")
+		defer sc.close()
 		for _, o := range l.query("SELECT Name,ElementName,EnabledState,Description,Caption FROM Msvm_ComputerSystem") {
 			name := prop(o, "Name")
 			desc := prop(o, "Description")
@@ -747,7 +1307,7 @@ func (l *liveBackend) listVMs() []*hypervVM {
 				o.Release()
 				continue
 			}
-			out = append(out, l.loadVM(o))
+			out = append(out, l.loadVM(o, sc))
 			o.Release()
 		}
 	})
@@ -774,8 +1334,18 @@ func (l *liveBackend) getVM(vmID string) (*hypervVM, bool) {
 	l.withCOM(func() {
 		objs := l.query(fmt.Sprintf(
 			"SELECT Name,ElementName,EnabledState FROM Msvm_ComputerSystem WHERE Name='%s'", wqlEscape(vmID)))
+		if len(objs) == 0 {
+			return
+		}
+		// Scan narrowed to this VM: the guest-side queries carry a WHERE on the VM GUID, so
+		// GetVM — and Console/GetMetrics, which resolve their target through it — do not
+		// trigger a host-wide guest scan.
+		sc := l.buildVMScanLocked(vmID)
+		defer sc.close()
 		for _, o := range objs {
-			vm = l.loadVM(o)
+			if vm == nil {
+				vm = l.loadVM(o, sc)
+			}
 			o.Release()
 		}
 	})
@@ -811,15 +1381,22 @@ const defaultStorageID = "local-1"
 // than guess a path (there is no safe default: the folder is host-configurable).
 func (l *liveBackend) defaultVHDPath() string {
 	var dir string
-	l.withCOM(func() {
-		for _, o := range l.query(
-			"SELECT DefaultVirtualHardDiskPath FROM Msvm_VirtualSystemManagementServiceSettingData") {
-			if dir == "" {
-				dir = strings.TrimSpace(prop(o, "DefaultVirtualHardDiskPath"))
-			}
-			o.Release()
+	l.withCOM(func() { dir = l.defaultVHDPathLocked() })
+	return dir
+}
+
+// defaultVHDPathLocked is defaultVHDPath for callers that ALREADY hold the COM lock (the
+// inventory pass, which resolves each disk's storage id against this folder). Same
+// semantics, same "" on failure; the lock is not re-entrant, hence the split.
+func (l *liveBackend) defaultVHDPathLocked() string {
+	var dir string
+	for _, o := range l.query(
+		"SELECT DefaultVirtualHardDiskPath FROM Msvm_VirtualSystemManagementServiceSettingData") {
+		if dir == "" {
+			dir = strings.TrimSpace(prop(o, "DefaultVirtualHardDiskPath"))
 		}
-	})
+		o.Release()
+	}
 	return dir
 }
 
@@ -974,19 +1551,134 @@ func (l *liveBackend) cimQuery(svc *ole.IDispatch, wql string) []*ole.IDispatch 
 	return enumDispatch(res)
 }
 
+// listSwitches enumerates the host's virtual switches and derives each one's REAL kind and
+// management VLAN. Both used to be invented: Type was the literal "external" for EVERY
+// switch (so a Private or Internal switch was presented as bridged to the physical
+// network), and VLAN was always 0.
+//
+// Kind derivation — exactly what Hyper-V Manager calls the switch's connection type:
+//
+//   - a switch's own port allocations are Msvm_EthernetPortAllocationSettingData objects
+//     hanging off its Msvm_VirtualEthernetSwitchSettingData;
+//   - one whose HostResource references an Msvm_ExternalEthernetPort binds the switch to a
+//     PHYSICAL host NIC                       -> "external";
+//   - one whose HostResource references an Msvm_InternalEthernetPort exposes the switch to
+//     the management OS                       -> "internal";
+//   - neither                                 -> "private" (VM-to-VM only).
+//
+// External wins over internal, because an external switch that also shares with the
+// management OS legitimately has BOTH bindings.
+//
+// When a switch's setting data cannot be enumerated at all, the type is reported EMPTY
+// rather than guessed: "we could not determine it" is a different statement from "private",
+// and stating a kind nobody checked is the exact bug this replaces.
+//
+// VLAN: Hyper-V has no switch-wide VLAN — a VLAN lives on a PORT. What is reported is the
+// access VLAN of the switch's own management-OS port
+// (Msvm_EthernetSwitchPortVlanSettingData.AccessVlanId, OperationMode 1 = Access), i.e. the
+// "VLAN ID for the management operating system" field of the Virtual Switch Manager. A
+// switch with no management port, no VLAN, or a trunk/private-VLAN port reports 0, because
+// the contract's single integer cannot express a trunk without lying about it.
 func (l *liveBackend) listSwitches() []*hypervSwitch {
 	var out []*hypervSwitch
 	l.withCOM(func() {
 		for _, o := range l.query("SELECT Name,ElementName FROM Msvm_VirtualEthernetSwitch") {
-			out = append(out, &hypervSwitch{
+			sw := &hypervSwitch{
 				SwitchID: prop(o, "Name"),
 				Name:     prop(o, "ElementName"),
-				Type:     "external",
-			})
+			}
+			sw.Type, sw.VLAN = l.switchKindLocked(path(o))
+			out = append(out, sw)
 			o.Release()
 		}
 	})
 	return out
+}
+
+// switchKindLocked resolves one switch's connection type and management VLAN; see
+// listSwitches for the full derivation and for what an empty type means. Caller MUST hold
+// the COM lock. Cost: 1 query for the switch's settings, 1 for its port allocations, and 1
+// per management port — a host has a handful of switches, so this is not a hot path.
+func (l *liveBackend) switchKindLocked(swPath string) (string, int) {
+	if swPath == "" {
+		return "", 0
+	}
+	enumerated := false
+	external, internal := false, false
+	vlan := 0
+	for _, sd := range l.assocOf(swPath, "Msvm_VirtualEthernetSwitchSettingData") {
+		sdPath := path(sd)
+		sd.Release()
+		if sdPath == "" {
+			continue
+		}
+		enumerated = true
+		for _, b := range l.assocOf(sdPath, "Msvm_EthernetPortAllocationSettingData") {
+			isInternal := false
+			for _, hr := range propStrings(b, "HostResource") {
+				lower := strings.ToLower(hr)
+				// The trailing '.' pins the class segment of the object path.
+				if strings.Contains(lower, "msvm_externalethernetport.") {
+					external = true
+				}
+				if strings.Contains(lower, "msvm_internalethernetport.") {
+					internal, isInternal = true, true
+				}
+			}
+			if isInternal && vlan == 0 {
+				vlan = l.accessVLANLocked(path(b))
+			}
+			b.Release()
+		}
+	}
+	switch {
+	case external:
+		return "external", vlan
+	case internal:
+		return "internal", vlan
+	case enumerated:
+		return "private", vlan
+	default:
+		return "", 0
+	}
+}
+
+// accessVLANLocked reads the access VLAN configured on one switch port from the
+// Msvm_EthernetSwitchPortVlanSettingData feature setting associated with that port's
+// allocation. OperationMode 1 = Access, and AccessVlanId is then the VLAN id; modes 2
+// (Trunk) and 3 (Private VLAN) carry no single id the contract could represent, so they
+// report 0 — "no access VLAN", not "VLAN 0". Caller MUST hold the COM lock.
+func (l *liveBackend) accessVLANLocked(portPath string) int {
+	vlan := 0
+	for _, v := range l.assocOf(portPath, "Msvm_EthernetSwitchPortVlanSettingData") {
+		if vlan == 0 && int(propInt(v, "OperationMode")) == 1 {
+			if id := int(propInt(v, "AccessVlanId")); id > 0 {
+				vlan = id
+			}
+		}
+		v.Release()
+	}
+	return vlan
+}
+
+// assocOf runs an ASSOCIATORS OF query filtered by ResultClass ONLY. It deliberately does
+// not pin an AssocClass: the switch model's association names (Msvm_SettingsDefineState,
+// Msvm_VirtualEthernetSwitchSettingDataComponent) differ from the VM model's, and naming
+// the wrong one returns an empty set that would read as "this switch has no external port"
+// — i.e. it would turn a query mistake into a confident wrong answer. The caller MUST
+// Release every returned object and MUST hold the COM lock. nil on error.
+func (l *liveBackend) assocOf(objPath, resultClass string) []*ole.IDispatch {
+	if objPath == "" || l.svc == nil {
+		return nil
+	}
+	resRaw, err := oleutil.CallMethod(l.svc, "ExecQuery",
+		fmt.Sprintf("ASSOCIATORS OF {%s} WHERE ResultClass=%s", objPath, resultClass))
+	if err != nil {
+		return nil
+	}
+	res := resRaw.ToIDispatch()
+	defer res.Release()
+	return enumDispatch(res)
 }
 
 // --- lifecycle (writes via Msvm_VirtualSystemManagementService) ---
@@ -1146,28 +1838,69 @@ func (l *liveBackend) waitGone(vmID string, timeout time.Duration) {
 //	enabledStopped(3) -> 3 (Disabled)
 //	enabledSaved(32769) -> 32769 (Saved/Suspended)
 //	enabledPaused(9)    -> 32768 (Quiesce/Pause)
-func (l *liveBackend) setState(vmID string, s enabledState) {
-	requested := int(s)
+// setState satisfies the void core seam. It delegates to setStateErr and DROPS the
+// error, which is only acceptable because nothing reaches it: Provider.applyState
+// prefers the powerBackend seam below, and this backend implements it. It stays for
+// the seam's sake alone.
+func (l *liveBackend) setState(vmID string, s enabledState) { _ = l.setStateErr(vmID, s) }
+
+// requestedStateFor maps a normalized enabledState onto the Msvm_ComputerSystem
+// RequestStateChange RequestedState value (DMTF 2=Enabled, 3=Disabled, plus the
+// Hyper-V vendor range: 32768=Quiesce/paused, 32769=Saved).
+func requestedStateFor(s enabledState) int {
 	switch s {
 	case enabledRunning:
-		requested = 2
+		return 2
 	case enabledStopped:
-		requested = 3
+		return 3
 	case enabledSaved:
-		requested = 32769
+		return 32769
 	case enabledPaused:
-		requested = 32768
+		return 32768
 	}
+	return int(s)
+}
+
+// setStateErr applies the target EnabledState and PROPAGATES a refusal, satisfying the
+// powerBackend seam. Until this existed, this build called RequestStateChange and threw
+// the result away without ever reading ReturnValue, so a refused start/stop/save — a VM
+// already in that state, a host out of memory, a locked critical VM — was reported to
+// the operator as a successful task. That mattered most on the outbound agent, which
+// runs exactly this COM backend on the customer host. Mirrors resetVM below, which had
+// the correct shape all along.
+func (l *liveBackend) setStateErr(vmID string, s enabledState) error {
+	requested := requestedStateFor(s)
+	var callErr error
+	found := false
 	l.withCOM(func() {
 		objs := l.query(fmt.Sprintf("SELECT * FROM Msvm_ComputerSystem WHERE Name='%s'", wqlEscape(vmID)))
 		for _, o := range objs {
-			res, err := oleutil.CallMethod(o, "RequestStateChange", requested, nil)
-			if err == nil {
-				res.Clear()
+			if !found {
+				found = true
+				// RequestStateChange(RequestedState, out Job, TimeoutPeriod); the out-Job
+				// ByRef param cannot be bound through go-ole late binding, hence nil.
+				res, err := oleutil.CallMethod(o, "RequestStateChange", requested, nil)
+				if err != nil {
+					callErr = fmt.Errorf("hyperv: RequestStateChange(%d) on VM %s: %w", requested, vmID, err)
+				} else {
+					rv := int(res.Val)
+					res.Clear()
+					if rv != wmiCompleted && rv != wmiJobStarted {
+						callErr = fmt.Errorf("hyperv: power change on VM %s refused by Hyper-V: RequestStateChange(%d) ReturnValue=%d (%s)",
+							vmID, requested, rv, wmiReturnText(rv))
+					}
+				}
 			}
 			o.Release()
 		}
 	})
+	if callErr != nil {
+		return callErr
+	}
+	if !found {
+		return fmt.Errorf("hyperv: VM %s not found on this host", vmID)
+	}
+	return nil
 }
 
 // resetVM hard-resets a VM via Msvm_ComputerSystem.RequestStateChange(RequestedState=10
@@ -1538,7 +2271,17 @@ func (l *liveBackend) createSwitch(spec vp.NetworkSpec) (string, error) {
 	if callErr != nil {
 		return "", callErr
 	}
-	_ = kind // kind documents intent; minimal create yields a private/internal switch
+	// ReturnValue 4096 means "job started", NOT "switch exists". Resolving the id
+	// immediately therefore raced the job and, when it lost, returned an EMPTY id with a
+	// nil error — which the Provider turned into a succeeded task carrying no entity.
+	// Poll until the switch is really enumerable, and fail if it never is.
+	if newID == "" {
+		newID = l.waitSwitchPresent(spec.Name, 30*time.Second)
+	}
+	if newID == "" {
+		return "", fmt.Errorf("hyperv: switch %q was not created: DefineSystem reported ReturnValue=%d but no Msvm_VirtualEthernetSwitch with that ElementName exists 30s later (check the Hyper-V-VMMS event log for the job's failure)", spec.Name, wmiJobStarted)
+	}
+	_ = kind
 	return newID, nil
 }
 
@@ -1615,17 +2358,24 @@ func (l *liveBackend) destroySwitch(switchID string) (bool, error) {
 			return
 		}
 		// DestroySystem is async (4096 + Msvm_ConcreteJob); poll until the switch object
-		// disappears so callers that list immediately see a consistent result.
-		l.waitSwitchGone(switchID, 30*time.Second)
+		// disappears so callers that list immediately see a consistent result — and FAIL
+		// when it never does, rather than reporting a deletion that did not happen.
+		if !l.waitSwitchGone(switchID, 30*time.Second) {
+			callErr = fmt.Errorf("hyperv: switch %s was not deleted: DestroySystem reported ReturnValue=%d but the Msvm_VirtualEthernetSwitch is still present 30s later (a VM may still be attached — check the Hyper-V-VMMS event log)", switchID, rv)
+		}
 	})
 	return found, callErr
 }
 
 // waitSwitchGone polls (under the held COM lock) until no Msvm_VirtualEthernetSwitch
 // with the given Name/ElementName remains, or the deadline elapses.
-func (l *liveBackend) waitSwitchGone(switchID string, timeout time.Duration) {
+// waitSwitchGone polls until the switch disappears. It REPORTS whether it actually
+// disappeared: DestroySystem answers 4096 ("job started"), so returning without checking
+// meant a switch that was still there after the timeout — a job that failed — was
+// reported to the operator as deleted.
+func (l *liveBackend) waitSwitchGone(switchID string, timeout time.Duration) bool {
 	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
+	for {
 		objs := l.query(fmt.Sprintf(
 			"SELECT Name FROM Msvm_VirtualEthernetSwitch WHERE Name='%s' OR ElementName='%s'",
 			wqlEscape(switchID), wqlEscape(switchID)))
@@ -1634,7 +2384,27 @@ func (l *liveBackend) waitSwitchGone(switchID string, timeout time.Duration) {
 			o.Release()
 		}
 		if n == 0 {
-			return
+			return true
+		}
+		if !time.Now().Before(deadline) {
+			return false
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+}
+
+// waitSwitchPresent is the create-side counterpart: it polls until a switch with this
+// ElementName is enumerable and returns its Name (GUID), or "" on timeout.
+func (l *liveBackend) waitSwitchPresent(elementName string, timeout time.Duration) string {
+	deadline := time.Now().Add(timeout)
+	for {
+		var id string
+		l.withCOM(func() { id = l.switchIDByName(elementName) })
+		if id != "" {
+			return id
+		}
+		if !time.Now().Before(deadline) {
+			return ""
 		}
 		time.Sleep(250 * time.Millisecond)
 	}
@@ -1725,41 +2495,113 @@ func (p *Provider) ListVolumes(ctx context.Context, storageID string) ([]vp.Volu
 	return out, nil
 }
 
-// vhdMaxSizeGB reads a VHD/VHDX virtual size (MaxInternalSize) via
-// Msvm_ImageManagementService.GetVirtualHardDiskSettingData, returning GB (0 if absent).
+// vhdReader reads REAL VHD/VHDX geometry. It bundles the two COM objects such a read needs
+// — the Msvm_ImageManagementService instance the method runs on, and the InParameters class
+// its arguments are spawned from — so that a whole inventory pass acquires them ONCE and
+// each individual disk costs a single ExecMethod_ round trip.
+type vhdReader struct {
+	svc      *ole.IDispatch // Msvm_ImageManagementService instance
+	inParams *ole.IDispatch // GetVirtualHardDiskSettingData InParameters CLASS
+}
+
+// newVHDReaderLocked acquires a reader, or nil when this host exposes no image-management
+// service (the caller must then report NO disk sizes rather than invent any). Caller MUST
+// hold the COM lock and MUST call close() on a non-nil result.
+func (l *liveBackend) newVHDReaderLocked() *vhdReader {
+	svc := l.imageService()
+	if svc == nil {
+		return nil
+	}
+	in := l.inParamsClass("Msvm_ImageManagementService", "GetVirtualHardDiskSettingData")
+	if in == nil {
+		svc.Release()
+		return nil
+	}
+	return &vhdReader{svc: svc, inParams: in}
+}
+
+func (r *vhdReader) close() {
+	if r == nil {
+		return
+	}
+	if r.svc != nil {
+		r.svc.Release()
+		r.svc = nil
+	}
+	if r.inParams != nil {
+		r.inParams.Release()
+		r.inParams = nil
+	}
+}
+
+// maxSizeBytes returns a VHD/VHDX's REAL virtual size — MaxInternalSize, the capacity the
+// guest sees — via Msvm_ImageManagementService.GetVirtualHardDiskSettingData, the same WMI
+// method Get-VHD wraps. Returns 0 when the host does not answer: a pass-through physical
+// disk, a missing or exclusively-locked file, or an access denial. 0 means UNKNOWN and the
+// caller must report no capacity; substituting the file's allocated size would understate a
+// dynamic VHDX by an order of magnitude.
+//
+// The out parameters are read through SWbemObject.ExecMethod_, which hands back an
+// out-parameters object. That is the whole fix: the previous implementation invoked the
+// method with go-ole late binding, which yields ONLY the uint32 ReturnValue, and then
+// searched that integer for the text "MaxInternalSize" — a match that can never occur, so
+// this read had always returned 0 and every VM disk showed 0 GB.
+//
+// GetVirtualHardDiskSettingData(Path, out Job, out SettingData) declares SettingData as a
+// string carrying an embedded Msvm_VirtualHardDiskSettingData instance in MOF text; that is
+// where MaxInternalSize is parsed from. Only ReturnValue 0 (completed synchronously, which
+// is how this method behaves) yields a value — a 4096 "job started" leaves SettingData
+// unset, and reporting a size read out of an unset out parameter is exactly what must not
+// happen here. Caller MUST hold the COM lock.
+func (r *vhdReader) maxSizeBytes(vhdPath string) int64 {
+	if r == nil || r.svc == nil || r.inParams == nil || strings.TrimSpace(vhdPath) == "" {
+		return 0
+	}
+	inRaw, err := oleutil.CallMethod(r.inParams, "SpawnInstance_")
+	if err != nil || inRaw.VT != ole.VT_DISPATCH {
+		return 0
+	}
+	in := inRaw.ToIDispatch()
+	if in == nil {
+		return 0
+	}
+	defer in.Release()
+	if _, err := oleutil.PutProperty(in, "Path", vhdPath); err != nil {
+		return 0
+	}
+	outRaw, err := oleutil.CallMethod(r.svc, "ExecMethod_", "GetVirtualHardDiskSettingData", in)
+	if err != nil || outRaw.VT != ole.VT_DISPATCH {
+		return 0
+	}
+	out := outRaw.ToIDispatch()
+	if out == nil {
+		return 0
+	}
+	defer out.Release()
+	if rv := int(propInt(out, "ReturnValue")); rv != wmiCompleted {
+		return 0
+	}
+	n, ok := mofUint64(prop(out, "SettingData"), "MaxInternalSize")
+	if !ok || n <= 0 {
+		return 0
+	}
+	return n
+}
+
+// vhdMaxSizeGB is the one-off ListVolumes path: it acquires a vhdReader, uses it once and
+// drops it. The inventory pass does NOT use this — it goes through vmScan.vhdSize, which
+// keeps one reader for the whole pass and memoises results per path. 0 means the size is
+// UNKNOWN; ListVolumes documents its own fallback for that case.
 func (l *liveBackend) vhdMaxSizeGB(path string) float64 {
 	var gb float64
 	l.withCOM(func() {
-		svc := l.imageService()
-		if svc == nil {
+		r := l.newVHDReaderLocked()
+		if r == nil {
 			return
 		}
-		defer svc.Release()
-		// GetVirtualHardDiskSettingData(Path, out SettingData, out Job). go-ole late
-		// binding can't read the out param directly; instead query the VHD setting data
-		// is non-trivial, so we best-effort parse MaxInternalSize off the returned
-		// embedded instance text when available. If unavailable, geometry stays 0 and the
-		// caller falls back to the on-disk allocated size.
-		res, err := oleutil.CallMethod(svc, "GetVirtualHardDiskSettingData", path)
-		if err != nil {
-			return
-		}
-		defer res.Clear()
-		// Some providers surface the setting data as the method's string return payload.
-		txt := fmt.Sprintf("%v", res.Value())
-		if i := strings.Index(txt, "MaxInternalSize"); i >= 0 {
-			rest := txt[i:]
-			var n int64
-			for _, r := range rest {
-				if r >= '0' && r <= '9' {
-					n = n*10 + int64(r-'0')
-				} else if n > 0 {
-					break
-				}
-			}
-			if n > 0 {
-				gb = float64(n) / bytesPerGB
-			}
+		defer r.close()
+		if n := r.maxSizeBytes(path); n > 0 {
+			gb = float64(n) / bytesPerGB
 		}
 	})
 	return gb

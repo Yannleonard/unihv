@@ -24,10 +24,12 @@
 // Provider's normalization core (hyperv.go / provider.go) is reused unchanged: every
 // PowerShell result is mapped into the Hyper-V-native structs (hypervVM with an
 // enabledState int, hypervHost, hypervSwitch, ...) and normalized exactly like the WMI
-// path. Errors are surfaced the same way (inventory reads return empty on failure;
-// writes whose seam method has no error return record the last error, like the WMI
-// backend). The exception is resetVM, whose optional seam DOES return an error, so a
-// refused reset fails the task instead of being parked in lastErr.
+// path. Inventory reads return empty on failure. Writes reach the caller whenever an
+// optional error-returning seam exists — resetVM (resetBackend) and setStateErr
+// (powerBackend) both do, so a refused reset or a refused start/stop/save fails the task
+// instead of being parked in lastErr. The writes still bound to the void core seam
+// (createVM, destroyVM, createSnapshot) remain silent: their failure is only recorded in
+// lastErr, which nothing reads, and the Provider still returns a succeeded task for them.
 package hyperv
 
 import (
@@ -87,7 +89,23 @@ import (
 //     winrmBackend implements metricsBackend (Get-CimInstance
 //     Win32_PerfFormattedData_HyperV_* / Measure-VM over WinRM).
 //   - CapExport, whose live implementation is windows-only.
-const liveFullCaps = (FullCaps &^ vp.CapExport &^ vp.CapMetrics) | vp.CapConsole | vp.CapNativeConsole
+//   - CapMigrate. There is no Move-VM and no
+//     Msvm_VirtualSystemMigrationService.MigrateVirtualSystemToHost call in this backend.
+//     Provider.MigrateVM used to assign the target host onto the throwaway *hypervVM that
+//     listVMs rebuilds from CIM on every call and then report TaskSucceeded; it now
+//     hard-errors on any live backend. Advertising "migrate" promised a move that never
+//     happened, so the bit goes too. It returns when winrmBackend implements
+//     migrateBackend (provider.go).
+//   - CapReconfigureVM. Identical story: no ModifySystemSettings / ModifyResourceSettings
+//     call exists here, so the vCPU/memory/disk/NIC edits were written to a discarded
+//     struct. Returns when winrmBackend implements reconfigureBackend (provider.go).
+//
+// The last two are ALSO cleared centrally by liveHonestCaps in New() for every live
+// backend (that is what covers the windows build, whose liveFullCaps is a different
+// constant). Clearing them here as well is deliberate defence-in-depth and documentation:
+// this constant must never again promise something this file does not implement.
+const liveFullCaps = (FullCaps &^ vp.CapExport &^ vp.CapMetrics &^ vp.CapMigrate &^ vp.CapReconfigureVM) |
+	vp.CapConsole | vp.CapNativeConsole
 
 // winrmCallTimeout is the per-cmdlet WinRM deadline used for inventory/lifecycle calls
 // (the wmiBackend methods do not carry a context, so we create one internally).
@@ -269,8 +287,13 @@ func (w *winrmBackend) host() string {
 	return w.hostName
 }
 
-// setErr records the last backend error under the lock (used by write operations, whose
-// interface methods are void — the Provider returns a finished task either way).
+// setErr records the last backend error under the lock. It is DIAGNOSTICS ONLY: nothing
+// in the repository reads w.lastErr, so it must never be the sole report of a failure.
+// Power writes no longer rely on it (setStateErr returns the error, and resetVM already
+// did). What is still only recorded here — because those seam methods are void and their
+// widening is a separate wave — is createVM, destroyVM and createSnapshot, plus the
+// inventory reads, which return empty/nil on failure. Those three writes therefore STILL
+// report a succeeded task on a failed remote call; that gap is real and untouched here.
 func (w *winrmBackend) setErr(err error) {
 	w.mu.Lock()
 	w.lastErr = err
@@ -553,7 +576,29 @@ func (w *winrmBackend) destroyVM(vmID string) {
 	}
 }
 
+// setState satisfies the CORE wmiBackend seam, which has no error return. Every caller in
+// provider.go now goes through Provider.applyState, which prefers the optional
+// powerBackend seam (setStateErr below) that this backend implements — so on the WinRM
+// transport this void variant is effectively unreachable and no power failure is lost.
+// It remains because the interface requires it, and it delegates rather than duplicating.
+//
+// The dropped error is still recorded in w.lastErr by setStateErr (diagnostics only, see
+// setErr): the honest reporting path is the returned error, not that field.
 func (w *winrmBackend) setState(vmID string, s enabledState) {
+	_ = w.setStateErr(vmID, s)
+}
+
+// setStateErr applies a power state and RETURNS the failure, satisfying the optional
+// powerBackend seam (provider.go) that Provider.PowerOp / DeleteVM prefer.
+//
+// This is the fix for the audit's "racine commune" finding: the void setState above used
+// to park the failure in w.lastErr — a field read NOWHERE in the repository — so a
+// Start-VM refused by the host (VM already running, insufficient memory, guest refusing
+// the shutdown, expired WinRM credentials) still produced a TaskSucceeded and a green
+// toast in the UI. setStateScript throws on a cmdlet exception AND on a CIM
+// RequestStateChange ReturnValue outside {0, 4096}, runPS turns a PowerShell throw into a
+// non-zero exit code, so a refusal genuinely reaches this return.
+func (w *winrmBackend) setStateErr(vmID string, s enabledState) error {
 	ctx, cancel := w.ctx()
 	defer cancel()
 	// Map the package enabledState to the cmdlet line + the CIM RequestStateChange
@@ -563,10 +608,10 @@ func (w *winrmBackend) setState(vmID string, s enabledState) {
 	switch s {
 	case enabledRunning:
 		cmd = "Start-VM -Name $name" // resumes from Saved, starts from Off
-		cimState = 2                  // Enabled
+		cimState = 2                 // Enabled
 	case enabledStopped:
 		cmd = "Stop-VM -Name $name -Force"
-		cimState = 3                  // Disabled
+		cimState = 3 // Disabled
 	case enabledSaved:
 		cmd = "Save-VM -Name $name" // suspend: persist memory to disk (Saved/Suspended)
 		cimState = 32769            // Saved
@@ -574,12 +619,16 @@ func (w *winrmBackend) setState(vmID string, s enabledState) {
 		cmd = "Suspend-VM -Name $name"
 		cimState = 32768 // Paused
 	default:
-		return
+		// An unmapped target state is a programming error, not a host condition: say so
+		// rather than returning nil, which would claim a power change was applied.
+		return fmt.Errorf("hyperv winrm: unsupported target EnabledState %d for VM %s", int(s), vmID)
 	}
 	script := fmt.Sprintf(setStateScript, psQuote(vmID), cmd, cimState)
 	if _, err := w.runPS(ctx, script); err != nil {
 		w.setErr(err)
+		return fmt.Errorf("hyperv winrm: set power state %d on VM %s: %w", int(s), vmID, err)
 	}
+	return nil
 }
 
 // resetVM hard-resets a VM (satisfies the resetBackend seam in provider.go, used by
@@ -588,12 +637,13 @@ func (w *winrmBackend) setState(vmID string, s enabledState) {
 // PowerShell module is present, otherwise
 // Msvm_ComputerSystem.RequestStateChange(RequestedState=10 /* Reboot = hard reset */).
 //
-// Unlike setState above, the error is RETURNED rather than parked in w.lastErr: a reset
+// Like setStateErr above, the error is RETURNED rather than parked in w.lastErr: a reset
 // requested on a VM that is off is refused by Hyper-V (the cmdlet throws, the CIM
 // fallback returns 32775 "Invalid state for this operation") and the script's `throw`
 // makes runPS fail. PowerOp propagates that, so the task fails instead of reporting a
 // success for a reboot that never happened — which is what the old shared-with-Start
-// branch did.
+// branch did. It stays a SEPARATE seam because a reset is a transition, not a target
+// EnabledState setStateErr could carry.
 func (w *winrmBackend) resetVM(vmID string) error {
 	ctx, cancel := w.ctx()
 	defer cancel()
@@ -663,10 +713,17 @@ func (w *winrmBackend) setCurrentSnapshot(vmID, snapID string) bool {
 
 // compile-time assertions: *winrmBackend satisfies the core seam AND the optional
 // resetBackend seam (so Provider.PowerOp(reset) runs a REAL Restart-VM / RequestStateChange
-// here instead of hard-erroring).
+// here instead of hard-erroring) AND the optional powerBackend seam (so a refused
+// start/stop/save fails the task instead of vanishing into lastErr).
+//
+// It deliberately does NOT satisfy migrateBackend or reconfigureBackend: no Move-VM and no
+// ModifySystemSettings/ModifyResourceSettings call exists in this file, and liveHonestCaps
+// (provider.go) reads exactly these assertions' absence to clear CapMigrate /
+// CapReconfigureVM. Implementing either seam is what re-lights the matching UI affordance.
 var (
 	_ wmiBackend   = (*winrmBackend)(nil)
 	_ resetBackend = (*winrmBackend)(nil)
+	_ powerBackend = (*winrmBackend)(nil)
 )
 
 // ---------------------------------------------------------------------------

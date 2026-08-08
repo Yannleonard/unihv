@@ -37,11 +37,12 @@ const FullCaps = vp.CapListHosts | vp.CapListVMs | vp.CapGetVM | vp.CapListClust
 // dependency and the CGO_ENABLED=0 distroless image is unaffected.
 //
 // Operations the core seam cannot express because its methods return no error
-// (migration, reset) live on OPTIONAL seams a backend may additionally satisfy —
-// migrateBackend / resetBackend (live_vsphere.go), metricsBackend / eventBackend
-// (live_vsphere_metrics.go, live_vsphere_events.go), extBackend, failoverBackend,
-// placementBackend. The simBackend satisfies none of them, so the Provider can
-// always tell a live transport from the model.
+// (migration, reset, power transitions) live on OPTIONAL seams a backend may
+// additionally satisfy — migrateBackend / resetBackend / powerBackend
+// (live_vsphere.go), metricsBackend / eventBackend (live_vsphere_metrics.go,
+// live_vsphere_events.go), extBackend, failoverBackend, placementBackend. The
+// simBackend satisfies none of them, so the Provider can always tell a live transport
+// from the model.
 //
 // Methods operate in vSphere-native terms (managed-object refs, powerState tokens,
 // MB/KB/byte sizes); the Provider does all contract normalization and
@@ -65,6 +66,9 @@ type vsphereBackend interface {
 	// lifecycle
 	createVM(vm *vsphereVM) // create/register a new VM
 	destroyVM(moRef string) // delete a VM
+	// setPower returns nothing, so it CANNOT report a refusal. Provider.PowerOp
+	// therefore prefers the powerBackend seam (live_vsphere.go) and only falls back
+	// to this method for the in-memory model.
 	setPower(moRef string, s powerState)
 	vmsOnHost(hostRef string) int
 
@@ -315,7 +319,9 @@ func (p *Provider) PowerOp(ctx context.Context, vmID string, op vp.PowerOp) (*vp
 	switch op {
 	case vp.PowerStart, vp.PowerResume:
 		// PowerOnVM_Task (poweredOff -> poweredOn) / resume from suspend -> poweredOn.
-		p.backend.setPower(vmID, powerOn)
+		if err := p.applyPower(ctx, vmID, powerOn); err != nil {
+			return nil, err
+		}
 	case vp.PowerReset:
 		// ResetVM_Task is a HARD power-cycle, NOT a power-on: see resetVM below. It
 		// used to share the PowerStart branch, so a reset of an already-running VM
@@ -324,13 +330,48 @@ func (p *Provider) PowerOp(ctx context.Context, vmID string, op vp.PowerOp) (*vp
 			return nil, err
 		}
 	case vp.PowerStop:
-		// ShutdownGuest / PowerOffVM_Task -> poweredOff.
-		p.backend.setPower(vmID, powerOff)
+		// PowerOffVM_Task -> poweredOff.
+		if err := p.applyPower(ctx, vmID, powerOff); err != nil {
+			return nil, err
+		}
 	case vp.PowerSuspend:
 		// SuspendVM_Task -> suspended (memory state saved).
-		p.backend.setPower(vmID, powerSuspended)
+		if err := p.applyPower(ctx, vmID, powerSuspended); err != nil {
+			return nil, err
+		}
 	}
 	return p.finishTask("powerOp", vmID), nil
+}
+
+// applyPower drives the VM to a target vSphere power state and PROPAGATES the
+// hypervisor's answer, so start / stop / suspend are exactly as honest as reset
+// already was.
+//
+// Why this exists: the core vsphereBackend.setPower seam returns nothing, so the live
+// govmomi backend used to park a refused PowerOnVM_Task / PowerOffVM_Task /
+// SuspendVM_Task in liveBackend.lastErr — a field read NOWHERE in this repository —
+// and PowerOp went on to return a TaskSucceeded. A VM that vCenter refused to start
+// (InvalidPowerState, no resources, no permission) was reported as started (audit
+// 2026-08-08). The powerBackend seam (live_vsphere.go) exists to return that answer.
+//
+// The three branches mirror resetVM's: real transport when one is wired, a HARD error
+// on a live connection with no transport (never fall through to the model), and the
+// in-memory mutation for the sim/test backend only.
+func (p *Provider) applyPower(ctx context.Context, vmID string, s powerState) error {
+	if pb, wired := p.backend.(powerBackend); wired {
+		return pb.powerVM(ctx, vmID, s)
+	}
+	if _, isLive := p.backend.(*liveBackend); isLive {
+		// Defense-in-depth: the live govmomi backend does implement powerBackend
+		// (compile-time assertion in live_vsphere.go), so this is unreachable today.
+		// If it ever were reachable, a hard error is the only honest answer.
+		return fmt.Errorf("%w: esxi live power transition to %s not wired on this build",
+			vp.ErrUnsupported, s.raw())
+	}
+	// SIM/TEST backend only (never a live provider): the in-memory model IS the
+	// inventory, so setting the state is the entire operation and cannot fail.
+	p.backend.setPower(vmID, s)
+	return nil
 }
 
 // resetVM performs a hard power-cycle of a RUNNING VM (vSphere ResetVM_Task, i.e.
@@ -381,6 +422,14 @@ func (p *Provider) DeleteVM(ctx context.Context, vmID string, opts vp.DeleteOpti
 		return nil, vp.ErrConflict
 	}
 	// Force on a running VM powers it off first (PowerOffVM_Task).
+	//
+	// HONEST NOTE (2026-08-09): this call goes through the no-error seam, so a refused
+	// PowerOffVM_Task is discarded here, and destroyVM below discards its own error the
+	// same way — DeleteVM can still report a success for a VM vCenter did not delete
+	// (audit 2026-08-08 finding #15, plus DeleteOptions.DeleteDisks never honoured).
+	// That is a separate defect from the power-op propagation fixed above and is
+	// deliberately NOT patched half-way here: making the power-off honest while the
+	// destroy stays silent would only move the lie one line down.
 	if normalizeState(vm.Power) == vp.StateRunning && opts.Force {
 		p.backend.setPower(vmID, powerOff)
 	}

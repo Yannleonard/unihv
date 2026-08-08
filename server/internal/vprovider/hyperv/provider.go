@@ -40,8 +40,8 @@ func wqlEscape(s string) string {
 	return s
 }
 
-// FullCaps is the realistic Hyper-V capability set. Hyper-V (with Failover
-// Clustering) supports the entire contract: inventory reads (hosts/VMs/clusters/
+// FullCaps is the realistic Hyper-V PLATFORM capability set — what a Hyper-V host
+// with Failover Clustering can do: inventory reads (hosts/VMs/clusters/
 // CSV+SMB storage/virtual switches), GetVM, full lifecycle (New-VM / Start-VM /
 // Stop-VM / Restart-VM / Suspend(Save)-VM / Remove-VM / Set-VM), checkpoints +
 // revert (Checkpoint-VM / Restore-VMSnapshot), clone (Export-VM + Import-VM),
@@ -49,6 +49,12 @@ func wqlEscape(s string) string {
 // cluster topology (Failover Cluster), per-node state (MSCluster_Node), resource
 // metering metrics (Measure-VM) and the WMI event stream (Msvm_* __InstanceModification
 // events). All bits are therefore set.
+//
+// It is ALSO the matrix the in-memory WMI fake advertises verbatim, and there every bit
+// is genuinely backed because the model IS the system of record. It is NOT what a live
+// backend ends up advertising: New() clears, for a live backend, every bit whose
+// transport seam that backend does not implement (see liveHonestCaps) — today CapMigrate
+// and CapReconfigureVM, which NO Hyper-V transport in this package backs.
 const FullCaps = vp.CapListHosts | vp.CapListVMs | vp.CapGetVM | vp.CapListClusters |
 	vp.CapListStorage | vp.CapListNetworks | vp.CapCreateVM | vp.CapPowerStart |
 	vp.CapPowerStop | vp.CapPowerReset | vp.CapPowerSuspend | vp.CapDeleteVM |
@@ -89,6 +95,9 @@ type wmiBackend interface {
 	// lifecycle
 	createVM(vm *hypervVM) // New-VM / register
 	destroyVM(vmID string) // Remove-VM
+	// setState is the power-state write. It carries NO error return, so a refusal by
+	// the real hypervisor is invisible THROUGH THIS SEAM. Backends able to report one
+	// implement the optional powerBackend seam below, which Provider.PowerOp prefers.
 	setState(vmID string, s enabledState)
 	vmsOnHost(hostID string) int
 
@@ -115,6 +124,70 @@ type resetBackend interface {
 	resetVM(vmID string) error
 }
 
+// powerBackend is the OPTIONAL seam a wmiBackend may satisfy to perform a power-state
+// change whose FAILURE reaches the caller. The core wmiBackend.setState returns nothing,
+// so on a live transport a refused Start-VM / Stop-VM / Save-VM (the guest refuses to
+// shut down, the VM is already in that state, the WinRM credentials expired, ...) was
+// swallowed and Provider.PowerOp still handed back a TaskSucceeded. That is the
+// fake-success the capability audit flagged as the common root of findings 14/15/16
+// (docs/AUDIT-CAPABILITES-2026-08-08.md): live_winrm.go parked the failure in
+// w.lastErr, a field read NOWHERE in the repository.
+//
+// Implemented by BOTH live transports: the WinRM one (live_winrm.go — the
+// Linux-container production path selected by hvconnect/factory_other.go) and the
+// Windows COM/WMI one (live_windows.go, //go:build windows — the build the outbound
+// agent runs on the customer host). The COM backend discarded the
+// Msvm_ComputerSystem.RequestStateChange ReturnValue entirely until it grew setStateErr,
+// which meant a refused start/stop/save was reported as a succeeded task on precisely
+// the host this seam matters most for. The in-memory simBackend does not implement it and
+// does not need to: its model is the system of record, so a state write cannot fail —
+// and applyState refuses outright for any LIVE backend that lacks the seam, so a future
+// transport cannot regress into the silent path.
+type powerBackend interface {
+	// setStateErr applies the target EnabledState and returns the REAL transport or
+	// hypervisor error when the request is refused, so PowerOp can fail the task instead
+	// of reporting a power change that never happened.
+	setStateErr(vmID string, s enabledState) error
+}
+
+// migrateBackend is the OPTIONAL seam a wmiBackend may satisfy to perform a REAL Hyper-V
+// migration — Move-VM / Live Migration, i.e.
+// Msvm_VirtualSystemMigrationService.MigrateVirtualSystemToHost. NO Hyper-V transport in
+// this package implements it today (neither the COM/WMI backend nor the WinRM one), which
+// is exactly why Provider.MigrateVM hard-errors on any live backend and why New() clears
+// CapMigrate for live backends (liveHonestCaps).
+//
+// It is declared with an error return precisely because the core wmiBackend seam has
+// none: a migration that fails must be able to say so. The shape is copied verbatim from
+// the seam of the same name in esxi (live_vsphere.go, RelocateVM_Task) and xen
+// (live_xapi.go, VM.pool_migrate), so wiring a real Hyper-V transport later is a drop-in.
+type migrateBackend interface {
+	// migrateVM moves vmID onto targetHost (a Hyper-V host / failover-cluster node id),
+	// honouring opts.Live (Live Migration vs a quick/cold move) and opts.TargetStorage
+	// (storage migration). A transport error or a WMI ReturnValue refusal must surface as
+	// a mapped contract sentinel — never a fabricated success.
+	migrateVM(ctx context.Context, vmID, targetHost string, opts vp.MigrateOptions) error
+}
+
+// reconfigureBackend is the OPTIONAL seam a wmiBackend may satisfy to perform a REAL VM
+// reconfiguration: Msvm_VirtualSystemManagementService.ModifySystemSettings for the VM's
+// Msvm_VirtualSystemSettingData, plus ModifyResourceSettings / AddResourceSettings for
+// the vCPU (Msvm_ProcessorSettingData), memory (Msvm_MemorySettingData), VHDX
+// (Msvm_StorageAllocationSettingData) and synthetic-NIC
+// (Msvm_SyntheticEthernetPortSettingData) resources — the WMI behind Set-VM /
+// Add-VMHardDiskDrive / Add-VMNetworkAdapter.
+//
+// NO Hyper-V transport in this package implements it today, so Provider.ReconfigureVM
+// hard-errors on any live backend and New() clears CapReconfigureVM for live backends
+// (liveHonestCaps). Writing those WMI calls is a separate, later wave; the deliverable
+// here is only that the provider stops reporting a reconfiguration it never performed.
+type reconfigureBackend interface {
+	// reconfigureVM applies spec to vmID on the real host and returns the REAL error when
+	// the hypervisor refuses (e.g. a vCPU count above the host's logical processors, or a
+	// memory change on a running VM that has no Dynamic Memory).
+	reconfigureVM(ctx context.Context, vmID string, spec vp.VMReconfigureSpec) error
+}
+
 // Provider is the Microsoft Hyper-V HypervisorProvider. The core is CGO-free; the
 // Hyper-V/WMI-specific bits live behind the wmiBackend seam.
 type Provider struct {
@@ -133,8 +206,11 @@ type Provider struct {
 // Option configures a Provider.
 type Option func(*Provider)
 
-// WithCaps overrides the capability matrix (default: FullCaps). Used by tests to
-// confirm capability gating returns ErrUnsupported for undeclared operations.
+// WithCaps overrides the capability matrix (default: FullCaps). Used by tests to confirm
+// capability gating returns ErrUnsupported for undeclared operations, and by the live
+// constructors to pass their build-specific liveFullCaps. Note that New() may still
+// REMOVE bits from whatever is passed here (see liveHonestCaps): this option can narrow
+// the matrix, never make the provider promise more than the backend implements.
 func WithCaps(c vp.CapabilityMatrix) Option { return func(p *Provider) { p.caps = c } }
 
 // WithBackend injects a wmiBackend (default in the default build: a seeded in-memory
@@ -157,11 +233,73 @@ func New(id string, opts ...Option) *Provider {
 	if p.backend == nil {
 		p.backend = newSimBackend()
 	}
+	// Applied AFTER the options so it sees the final backend AND the final matrix
+	// (NewWinRM/NewLiveRemote pass WithCaps(liveFullCaps) + WithBackend together).
+	p.caps = liveHonestCaps(p.caps, p.backend)
 	return p
+}
+
+// liveHonestCaps clears, for a LIVE backend, every capability bit that no transport code
+// backs on this build. A capability bit is a PROMISE: the UI derives its affordances from
+// the token list (ui/src/lib/rbac.ts) and the API gates on the same bit, so advertising a
+// bit nothing implements produces an enabled button that fails on click. Removing the bit
+// greys the affordance out with a reason instead — the outcome the capability audit asks
+// for (docs/AUDIT-CAPABILITES-2026-08-08.md).
+//
+// This lives in the build-tag-free core deliberately, so it holds on BOTH builds without
+// either liveFullCaps constant having to know: the Windows COM/WMI backend
+// (live_windows.go, liveFullCaps = FullCaps | console/network/storage extras) and the
+// WinRM backend (live_winrm.go) are filtered by the same rule. The in-memory fake is
+// untouched — isLive()==false — because there the model IS the system of record, so its
+// migrate/reconfigure genuinely do what they say and the conformance suite keeps
+// exercising them.
+//
+// Cleared today, in both cases because the seam has ZERO implementations in this package:
+//   - CapMigrate — no migrateBackend: no Move-VM and no
+//     Msvm_VirtualSystemMigrationService call exists anywhere here.
+//   - CapReconfigureVM — no reconfigureBackend: no ModifySystemSettings /
+//     ModifyResourceSettings call exists anywhere here.
+//
+// Each bit comes back automatically the day a backend implements the matching seam; no
+// constant has to be edited.
+func liveHonestCaps(caps vp.CapabilityMatrix, b wmiBackend) vp.CapabilityMatrix {
+	if !b.isLive() {
+		return caps
+	}
+	if _, ok := b.(migrateBackend); !ok {
+		caps &^= vp.CapMigrate
+	}
+	if _, ok := b.(reconfigureBackend); !ok {
+		caps &^= vp.CapReconfigureVM
+	}
+	return caps
 }
 
 func (p *Provider) nextID(prefix string) string {
 	return fmt.Sprintf("%s-%d", prefix, atomic.AddInt64(&p.seq, 1))
+}
+
+// applyState performs a power-state write, PREFERRING the optional powerBackend seam so
+// a refusal by the real hypervisor reaches the caller instead of being discarded.
+//
+// A nil return means different things per backend, and the difference is deliberate, not
+// hidden: with powerBackend it means the host accepted the request (the WinRM script
+// throws on a non-zero RequestStateChange ReturnValue); without it — the in-memory fake,
+// where a state write cannot fail, and the Windows COM backend, which does not check its
+// ReturnValue yet — it means only that the call was ISSUED.
+func (p *Provider) applyState(vmID string, s enabledState) error {
+	if pb, ok := p.backend.(powerBackend); ok {
+		return pb.setStateErr(vmID, s)
+	}
+	// A LIVE backend without the seam would silently report success for a refused power
+	// change — the exact fabrication this seam exists to remove. Only the in-memory sim
+	// backend, whose setState cannot fail, is allowed through the void path. Mirrors the
+	// live-path guard esxi applies to its own optional seams.
+	if p.backend.isLive() {
+		return fmt.Errorf("hyperv: power change on VM %s refused: this live backend does not implement setStateErr, so a refusal could not be detected", vmID)
+	}
+	p.backend.setState(vmID, s)
+	return nil
 }
 
 // finishTask records a synchronous-but-async-shaped successful task.
@@ -250,16 +388,16 @@ func (p *Provider) GetVM(ctx context.Context, id string) (*vp.VMDetail, error) {
 	// Raw mirrors what a Hyper-V WMI inspect would surface (Msvm_ComputerSystem +
 	// associated setting data).
 	raw, _ := json.Marshal(map[string]any{
-		"__class":      "Msvm_ComputerSystem",
-		"Name":         vm.VMID,
-		"ElementName":  vm.Name,
-		"EnabledState": int(vm.State),
+		"__class":            "Msvm_ComputerSystem",
+		"Name":               vm.VMID,
+		"ElementName":        vm.Name,
+		"EnabledState":       int(vm.State),
 		"VirtualQuantityCPU": vm.VCPUs,
-		"MemoryMB":     vm.MemoryMB,
-		"Generation":   vm.Generation,
-		"GuestOS":      vm.GuestOS,
-		"HostName":     vm.HostID,
-		"ClusterName":  vm.ClusterID,
+		"MemoryMB":           vm.MemoryMB,
+		"Generation":         vm.Generation,
+		"GuestOS":            vm.GuestOS,
+		"HostName":           vm.HostID,
+		"ClusterName":        vm.ClusterID,
 	})
 	return &vp.VMDetail{VM: v, Raw: raw}, nil
 }
@@ -363,7 +501,9 @@ func (p *Provider) PowerOp(ctx context.Context, vmID string, op vp.PowerOp) (*vp
 	switch op {
 	case vp.PowerStart, vp.PowerResume:
 		// Start-VM / resume from Saved -> Enabled (running).
-		p.backend.setState(vmID, enabledRunning)
+		if err := p.applyState(vmID, enabledRunning); err != nil {
+			return nil, err
+		}
 	case vp.PowerReset:
 		// A reset is NOT a start. This branch used to be merged with PowerStart, which
 		// meant a reset on a RUNNING VM asked for the state it was already in:
@@ -387,10 +527,14 @@ func (p *Provider) PowerOp(ctx context.Context, vmID string, op vp.PowerOp) (*vp
 		p.backend.setState(vmID, enabledRunning)
 	case vp.PowerStop:
 		// Stop-VM (guest shutdown) / power off -> Disabled (stopped).
-		p.backend.setState(vmID, enabledStopped)
+		if err := p.applyState(vmID, enabledStopped); err != nil {
+			return nil, err
+		}
 	case vp.PowerSuspend:
 		// Suspend-VM / Save-VM -> Saved (memory state saved to disk).
-		p.backend.setState(vmID, enabledSaved)
+		if err := p.applyState(vmID, enabledSaved); err != nil {
+			return nil, err
+		}
 	}
 	return p.finishTask("powerOp", vmID), nil
 }
@@ -409,9 +553,15 @@ func (p *Provider) DeleteVM(ctx context.Context, vmID string, opts vp.DeleteOpti
 	if normalizeState(vm.State) == vp.StateRunning && !opts.Force {
 		return nil, vp.ErrConflict
 	}
-	// Force on a running VM stops it first (Stop-VM -Force).
+	// Force on a running VM stops it first (Stop-VM -Force). A REFUSED stop aborts the
+	// delete: Remove-VM / DestroySystem on a still-running VM fails anyway, and reporting
+	// a deletion that did not happen is the same fake success this provider is being
+	// cleaned of. Only the powerBackend transports can detect the refusal (see
+	// applyState); the others behave exactly as before.
 	if normalizeState(vm.State) == vp.StateRunning && opts.Force {
-		p.backend.setState(vmID, enabledStopped)
+		if err := p.applyState(vmID, enabledStopped); err != nil {
+			return nil, err
+		}
 	}
 	p.backend.destroyVM(vmID)
 	return p.finishTask("deleteVM", vmID), nil
@@ -425,16 +575,47 @@ func (p *Provider) ReconfigureVM(ctx context.Context, vmID string, spec vp.VMRec
 	if !ok {
 		return nil, vp.ErrNotFound
 	}
-	if spec.VCPUs != nil {
-		if *spec.VCPUs <= 0 {
-			return nil, vp.ErrInvalidSpec
+	// Spec validation runs BEFORE the transport gate so a nonsensical request stays a
+	// 422 ErrInvalidSpec rather than being reported as "unsupported".
+	if spec.VCPUs != nil && *spec.VCPUs <= 0 {
+		return nil, vp.ErrInvalidSpec
+	}
+	if spec.MemoryMB != nil && *spec.MemoryMB <= 0 {
+		return nil, vp.ErrInvalidSpec
+	}
+	// LIVE path: a real Hyper-V host is attached, so the reconfiguration must be written
+	// through the reconfigureBackend transport (ModifySystemSettings /
+	// ModifyResourceSettings). Until 2026-08-09 this method fell straight into the block
+	// below and mutated the *hypervVM returned by getVM — which on BOTH live backends is a
+	// throwaway struct rebuilt from WMI/CIM on every call (live_winrm.go listVMs,
+	// live_windows.go query). The mutation was discarded by the next read and the caller
+	// still received TaskSucceeded (audit finding §12).
+	//
+	// NO backend implements the seam yet, so on a live host this hard-errors — the same
+	// rule ExportVM (further down this file) is locked to by
+	// TestExportVM_LivePathNeverPlaceholder. New()
+	// additionally clears CapReconfigureVM for live backends, so in practice the cap gate
+	// at the top of this function fires first and the UI never offers the action; this
+	// branch is the defence-in-depth that guarantees no build can ever fake the write.
+	if rb, wired := p.backend.(reconfigureBackend); wired {
+		if err := rb.reconfigureVM(ctx, vmID, spec); err != nil {
+			return nil, err
 		}
+		return p.finishTask("reconfigureVM", vmID), nil
+	}
+	if p.backend.isLive() {
+		return nil, fmt.Errorf(
+			"%w: hyperv VM reconfiguration is not implemented on this build "+
+				"(Msvm_VirtualSystemManagementService ModifySystemSettings / ModifyResourceSettings); "+
+				"VM %s was NOT modified", vp.ErrUnsupported, vmID)
+	}
+	// SIM/TEST backend only (isLive()==false): the in-memory model IS the inventory and
+	// getVM hands back the model's own record, so mutating it here IS the reconfiguration
+	// and every subsequent read observes it.
+	if spec.VCPUs != nil {
 		vm.VCPUs = *spec.VCPUs
 	}
 	if spec.MemoryMB != nil {
-		if *spec.MemoryMB <= 0 {
-			return nil, vp.ErrInvalidSpec
-		}
 		vm.MemoryMB = *spec.MemoryMB
 	}
 	for i, d := range spec.AddDisks {
@@ -560,7 +741,36 @@ func (p *Provider) MigrateVM(ctx context.Context, vmID, targetHost string, opts 
 	if _, ok := p.backend.getHost(targetHost); !ok {
 		return nil, vp.ErrInvalidSpec
 	}
-	// Move-VM / Live Migration: re-place the VM on the target cluster node.
+	// LIVE path: a real Hyper-V host is attached, so the move must go through the
+	// migrateBackend transport (Move-VM / Live Migration, i.e.
+	// Msvm_VirtualSystemMigrationService.MigrateVirtualSystemToHost). Until 2026-08-09
+	// this method only assigned targetHost onto the record returned by getVM, which on
+	// BOTH live backends is a throwaway struct rebuilt from WMI/CIM on every call: the VM
+	// never moved, the next inventory read showed it on the original node, and the task
+	// was still reported TaskSucceeded (audit finding §4 — the same defect just fixed in
+	// esxi, xen and kvm).
+	//
+	// NO Hyper-V backend implements the seam yet, so on a live host this hard-errors —
+	// exactly like ExportVM just below, whose behaviour is locked by
+	// TestExportVM_LivePathNeverPlaceholder. New() also clears CapMigrate for live
+	// backends, so the cap gate at the top normally fires first and the UI greys the
+	// action out; this branch guarantees no build can fake the move even if a matrix is
+	// overridden.
+	if mb, wired := p.backend.(migrateBackend); wired {
+		if err := mb.migrateVM(ctx, vmID, targetHost, opts); err != nil {
+			return nil, err
+		}
+		return p.finishTask("migrate", vmID), nil
+	}
+	if p.backend.isLive() {
+		return nil, fmt.Errorf(
+			"%w: hyperv live migration is not implemented on this build "+
+				"(Move-VM / Msvm_VirtualSystemMigrationService.MigrateVirtualSystemToHost); "+
+				"VM %s was NOT moved to host %s", vp.ErrUnsupported, vmID, targetHost)
+	}
+	// SIM/TEST backend only (isLive()==false): the in-memory model IS the inventory, so
+	// re-placing the VM on the target node is the entire operation. getVM hands back the
+	// model's own record there, so the mutation is visible to every subsequent read.
 	vm.HostID = targetHost
 	return p.finishTask("migrate", vmID), nil
 }
@@ -744,18 +954,26 @@ func (p *Provider) StreamEvents(ctx context.Context) (<-chan vp.Event, error) {
 		return nil, vp.ErrUnsupported
 	}
 	ch := make(chan vp.Event, 8)
-	// LIVE path: the real WMI backend streams REAL events by polling the
+	// WATCH path: exactly ONE backend implements eventBackend — the Windows COM/WMI one
+	// (live_windows_metrics.go, //go:build windows). It streams REAL events by polling the
 	// Msvm_ComputerSystem EnabledState of every VM and emitting vm.state on real
 	// transitions (the same honest mechanism KVM uses).
 	if eb, ok := p.backend.(eventBackend); ok {
 		go eb.streamEvents(ctx, p.id, ch)
 		return ch, nil
 	}
-	// SIM/TEST path: emit one truthful vm.state event per VM reflecting its
-	// CURRENT state, then close. No fabricated heartbeat content. (the sim
-	// backend is a non-live model; a snapshot of real inventory state is the
-	// honest event surface — the live WMI backend takes the eventBackend path
-	// above for the real Msvm_ComputerSystem state-transition stream.)
+	// SNAPSHOT path: every OTHER backend — the in-memory fake AND, on the cross-platform
+	// build, the LIVE WinRM transport (live_winrm.go implements no eventBackend). The
+	// comment here used to claim the live backend always took the branch above; that is
+	// false on !windows, i.e. on the container build that manages the real customer host,
+	// which lands here.
+	//
+	// It emits one truthful vm.state event per VM reflecting its CURRENT state — read from
+	// the real host when the backend is live — and then CLOSES the channel. Nothing is
+	// fabricated: what is missing is the ongoing watch, not the truth of the samples. A
+	// continuous WinRM stream would need Register-CimIndicationEvent on
+	// Msvm_ComputerSystem __InstanceModificationEvent over a long-lived remote shell;
+	// until that exists this one-shot snapshot is the honest surface.
 	go func() {
 		defer close(ch)
 		now := time.Now().UTC()

@@ -98,6 +98,8 @@ const respVMGetAllRecords = `<?xml version="1.0"?>
  </struct></value></member>
 </struct></value></param></params></methodResponse>`
 
+// host.get_all_records: note the `metrics` member — a real host record carries the
+// host_metrics opaque ref, NOT a liveness flag. Liveness is resolved from that object.
 const respHostGetAllRecords = `<?xml version="1.0"?>
 <methodResponse><params><param><value><struct>
  <member><name>Status</name><value>Success</value></member>
@@ -106,6 +108,7 @@ const respHostGetAllRecords = `<?xml version="1.0"?>
     <member><name>uuid</name><value>host-uuid-0001</value></member>
     <member><name>name_label</name><value>xcp-host-1</value></member>
     <member><name>enabled</name><value><boolean>1</boolean></value></member>
+    <member><name>metrics</name><value>OpaqueRef:hostmetrics-aaaa</value></member>
     <member><name>software_version</name><value><struct>
        <member><name>product_version_text</name><value>8.3</value></member>
        <member><name>product_brand</name><value>XCP-ng</value></member>
@@ -117,6 +120,47 @@ const respHostGetAllRecords = `<?xml version="1.0"?>
     </struct></value></member>
   </struct></value></member>
  </struct></value></member>
+</struct></value></param></params></methodResponse>`
+
+// host_metrics.get_all_records: the REAL shape of the object a host record's `metrics`
+// field points at. `live` is the pool master's verdict on the host; memory_total /
+// memory_free are the host's real memory figures.
+const respHostMetricsGetAllRecords = `<?xml version="1.0"?>
+<methodResponse><params><param><value><struct>
+ <member><name>Status</name><value>Success</value></member>
+ <member><name>Value</name><value><struct>
+  <member><name>OpaqueRef:hostmetrics-aaaa</name><value><struct>
+    <member><name>uuid</name><value>hostmetrics-uuid-0001</value></member>
+    <member><name>live</name><value><boolean>1</boolean></value></member>
+    <member><name>memory_total</name><value>137438953472</value></member>
+    <member><name>memory_free</name><value>103079215104</value></member>
+  </struct></value></member>
+ </struct></value></member>
+</struct></value></param></params></methodResponse>`
+
+// Same record, but the master reports the host as NOT live (a dead pool member).
+const respHostMetricsDead = `<?xml version="1.0"?>
+<methodResponse><params><param><value><struct>
+ <member><name>Status</name><value>Success</value></member>
+ <member><name>Value</name><value><struct>
+  <member><name>OpaqueRef:hostmetrics-aaaa</name><value><struct>
+    <member><name>uuid</name><value>hostmetrics-uuid-0001</value></member>
+    <member><name>live</name><value><boolean>0</boolean></value></member>
+    <member><name>memory_total</name><value>137438953472</value></member>
+    <member><name>memory_free</name><value>0</value></member>
+  </struct></value></member>
+ </struct></value></member>
+</struct></value></param></params></methodResponse>`
+
+// A real XAPI Failure for a caller without the right RBAC role — what a restricted
+// account gets when it asks for host_metrics.
+const respPermissionDenied = `<?xml version="1.0"?>
+<methodResponse><params><param><value><struct>
+  <member><name>Status</name><value>Failure</value></member>
+  <member><name>ErrorDescription</name><value><array><data>
+    <value>PERMISSION_DENIED</value>
+    <value>host_metrics.get_all_records</value>
+  </data></array></value></member>
 </struct></value></param></params></methodResponse>`
 
 const respPoolGetAllRecords = `<?xml version="1.0"?>
@@ -226,6 +270,8 @@ func newXAPITestServer(t *testing.T) *httptest.Server {
 			io.WriteString(w, respVMGetAllRecords)
 		case "host.get_all_records":
 			io.WriteString(w, respHostGetAllRecords)
+		case "host_metrics.get_all_records":
+			io.WriteString(w, respHostMetricsGetAllRecords)
 		case "pool.get_all_records":
 			io.WriteString(w, respPoolGetAllRecords)
 		case "SR.get_all_records":
@@ -266,6 +312,94 @@ func methodNameOf(body string) string {
 		return ""
 	}
 	return body[i+len(open) : i+j]
+}
+
+// newXAPIHostMetricsServer serves the standard inventory but lets the caller choose the
+// host_metrics.get_all_records reply, which is what decides host liveness.
+func newXAPIHostMetricsServer(t *testing.T, hostMetricsReply string) *httptest.Server {
+	t.Helper()
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		w.Header().Set("Content-Type", "text/xml")
+		switch methodNameOf(string(body)) {
+		case "session.login_with_password":
+			io.WriteString(w, respSessionLogin)
+		case "host.get_all_records":
+			io.WriteString(w, respHostGetAllRecords)
+		case "host_metrics.get_all_records":
+			io.WriteString(w, hostMetricsReply)
+		case "VM.get_all_records":
+			io.WriteString(w, respVMGetAllRecords)
+		case "pool.get_all_records":
+			io.WriteString(w, respPoolGetAllRecords)
+		default:
+			io.WriteString(w, respVoidSuccess)
+		}
+	}))
+}
+
+// TestLiveXAPI_HostLiveness_DeadHostIsReportedDown proves a pool member the master
+// reports as NOT live (host_metrics.live=0) surfaces as NodeDown. Before 2026-08-09
+// parseHostRecord hardcoded Live=true, so vp.NodeDown was literally unreachable and a
+// dead host read as healthy (audit 2026-08-08, finding #4).
+func TestLiveXAPI_HostLiveness_DeadHostIsReportedDown(t *testing.T) {
+	srv := newXAPIHostMetricsServer(t, respHostMetricsDead)
+	defer srv.Close()
+
+	be, err := newLiveBackend(srv.URL, "root", "pass", true)
+	if err != nil {
+		t.Fatalf("newLiveBackend: %v", err)
+	}
+	p := New("xen-host-dead", WithBackend(be))
+	defer p.Close()
+
+	hosts, err := p.ListHosts(context.Background())
+	if err != nil {
+		t.Fatalf("ListHosts: %v", err)
+	}
+	if len(hosts) != 1 {
+		t.Fatalf("expected 1 host, got %d", len(hosts))
+	}
+	if hosts[0].State != vp.NodeDown {
+		t.Errorf("host state=%q with host_metrics.live=0, want down", hosts[0].State)
+	}
+}
+
+// TestLiveXAPI_HostLiveness_UnreadableMetricsIsUnknownNotUp is the anti-fake-health
+// guard: when host_metrics cannot be read (here: PERMISSION_DENIED), the provider must
+// say UNKNOWN. Reporting "up" would be inventing a health verdict it never obtained.
+func TestLiveXAPI_HostLiveness_UnreadableMetricsIsUnknownNotUp(t *testing.T) {
+	srv := newXAPIHostMetricsServer(t, respPermissionDenied)
+	defer srv.Close()
+
+	be, err := newLiveBackend(srv.URL, "root", "pass", true)
+	if err != nil {
+		t.Fatalf("newLiveBackend: %v", err)
+	}
+	p := New("xen-host-unknown", WithBackend(be))
+	defer p.Close()
+
+	hosts, err := p.ListHosts(context.Background())
+	if err != nil {
+		t.Fatalf("ListHosts: %v", err)
+	}
+	if len(hosts) != 1 {
+		t.Fatalf("expected 1 host, got %d", len(hosts))
+	}
+	if hosts[0].State == vp.NodeUp {
+		t.Fatal("host reported UP while host_metrics was unreadable — that is a fabricated health verdict")
+	}
+	if hosts[0].State != vp.NodeUnknown {
+		t.Errorf("host state=%q with unreadable host_metrics, want unknown", hosts[0].State)
+	}
+	// NodeState goes through the same normalization, so it must agree.
+	ns, err := p.NodeState(context.Background(), hosts[0].ID)
+	if err != nil {
+		t.Fatalf("NodeState: %v", err)
+	}
+	if ns.State != vp.NodeUnknown {
+		t.Errorf("NodeState=%q with unreadable host_metrics, want unknown", ns.State)
+	}
 }
 
 // TestLiveXAPI_RealClientPath_WireProtocol drives the real XAPI XML-RPC client
@@ -310,6 +444,16 @@ func TestLiveXAPI_RealClientPath_WireProtocol(t *testing.T) {
 	}
 	if hosts[0].CPUCores != 24 {
 		t.Errorf("host cpu cores decode: got %d want 24", hosts[0].CPUCores)
+	}
+	// Liveness comes from the host_metrics object the host record points at (live=1 in
+	// the recorded response), NOT from an optimistic default. Memory comes from the
+	// same record: 137438953472 B total / 103079215104 B free = 131072 MiB / 32768 used.
+	if hosts[0].State != vp.NodeUp {
+		t.Errorf("host state=%q want up (host_metrics.live=1)", hosts[0].State)
+	}
+	if hosts[0].MemoryMB != 131072 || hosts[0].MemUsedMB != 32768 {
+		t.Errorf("host memory decode: total=%d used=%d want 131072/32768 (host_metrics)",
+			hosts[0].MemoryMB, hosts[0].MemUsedMB)
 	}
 
 	clusters, err := p.ListClusters(ctx)

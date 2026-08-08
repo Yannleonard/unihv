@@ -39,11 +39,11 @@ const FullCaps = vp.CapListHosts | vp.CapListVMs | vp.CapGetVM | vp.CapListClust
 // encoding/xml only.
 //
 // Operations the core seam cannot express because its methods return no error
-// (migration, reset) live on OPTIONAL seams a backend may additionally satisfy —
-// migrateBackend / resetBackend (live_xapi.go), metricsBackend / eventBackend
-// (live_xapi_metrics.go), extBackend (live_xapi_storage.go). The simBackend
-// satisfies none of them, so the Provider can always tell a live transport from
-// the model.
+// (migration, reset, power transitions) live on OPTIONAL seams a backend may
+// additionally satisfy — migrateBackend / resetBackend / powerBackend (live_xapi.go),
+// metricsBackend / eventBackend (live_xapi_metrics.go), extBackend
+// (live_xapi_storage.go). The simBackend satisfies none of them, so the Provider can
+// always tell a live transport from the model.
 //
 // Methods operate in XAPI-native terms (opaque refs, power_state tokens, byte
 // sizes, a pool grouping hosts); the Provider does all contract normalization and
@@ -63,8 +63,11 @@ type xapiBackend interface {
 	listNetworks() []*xapiNetwork
 
 	// lifecycle
-	createVM(v *xapiVM) // VM.create
+	createVM(v *xapiVM)   // VM.create
 	destroyVM(ref string) // VM.destroy
+	// setPowerState returns nothing, so it CANNOT report a refusal. Provider.PowerOp
+	// therefore prefers the powerBackend seam (live_xapi.go) and only falls back to
+	// this method for the in-memory model.
 	setPowerState(ref string, s xapiPowerState)
 	vmsOnHost(hostRef string) int
 
@@ -343,7 +346,9 @@ func (p *Provider) PowerOp(ctx context.Context, vmID string, op vp.PowerOp) (*vp
 	switch op {
 	case vp.PowerStart, vp.PowerResume:
 		// start: VM.start (Halted->Running); resume: VM.resume (Suspended->Running).
-		p.backend.setPowerState(vmID, psRunning)
+		if err := p.applyPower(ctx, vmID, psRunning); err != nil {
+			return nil, err
+		}
 	case vp.PowerReset:
 		// VM.hard_reboot is a power-cycle, not a start: see resetVM below. It used to
 		// share the PowerStart branch, so a reset of an already-Running VM changed
@@ -353,12 +358,46 @@ func (p *Provider) PowerOp(ctx context.Context, vmID string, op vp.PowerOp) (*vp
 		}
 	case vp.PowerStop:
 		// VM.clean_shutdown / hard_shutdown -> Halted.
-		p.backend.setPowerState(vmID, psHalted)
+		if err := p.applyPower(ctx, vmID, psHalted); err != nil {
+			return nil, err
+		}
 	case vp.PowerSuspend:
 		// VM.suspend -> Suspended (whole-VM state saved to disk).
-		p.backend.setPowerState(vmID, psSuspended)
+		if err := p.applyPower(ctx, vmID, psSuspended); err != nil {
+			return nil, err
+		}
 	}
 	return p.finishTask("powerOp", vmID), nil
+}
+
+// applyPower drives the VM to a target XAPI power_state and PROPAGATES the pool's
+// answer, so start / stop / suspend are exactly as honest as reset already was.
+//
+// Why this exists: the core xapiBackend.setPowerState seam returns nothing, so the live
+// XML-RPC backend used to park a refused VM.start / VM.clean_shutdown / VM.suspend in
+// liveBackend.lastErr — a field read NOWHERE in this repository — and PowerOp went on to
+// return a TaskSucceeded. A VM the pool refused to start (VM_BAD_POWER_STATE,
+// HOST_NOT_ENOUGH_FREE_MEMORY) was reported as started (audit 2026-08-08). The
+// powerBackend seam (live_xapi.go) exists to return that answer.
+//
+// The three branches mirror resetVM's: real transport when one is wired, a HARD error on
+// a live session with no transport (never fall through to the model), and the in-memory
+// mutation for the sim/test backend only.
+func (p *Provider) applyPower(ctx context.Context, vmID string, s xapiPowerState) error {
+	if pb, wired := p.backend.(powerBackend); wired {
+		return pb.powerVM(ctx, vmID, s)
+	}
+	if _, isLive := p.backend.(*liveBackend); isLive {
+		// Defense-in-depth: the live XAPI backend does implement powerBackend
+		// (compile-time assertion in live_xapi.go), so this is unreachable today. If it
+		// ever were reachable, a hard error is the only honest answer.
+		return fmt.Errorf("%w: xen live power transition to %s not wired on this build",
+			vp.ErrUnsupported, string(s))
+	}
+	// SIM/TEST backend only (never a live provider): the in-memory model IS the
+	// inventory, so setting the power_state is the entire operation and cannot fail.
+	p.backend.setPowerState(vmID, s)
+	return nil
 }
 
 // resetVM power-cycles a RUNNING VM via the XAPI VM.hard_reboot call (the API
@@ -409,7 +448,16 @@ func (p *Provider) DeleteVM(ctx context.Context, vmID string, opts vp.DeleteOpti
 	if normalizeState(v.PowerState) == vp.StateRunning && !opts.Force {
 		return nil, vp.ErrConflict
 	}
-	// Force on a running VM hard-shuts it down first (VM.hard_shutdown).
+	// Force on a running VM shuts it down first (VM.clean_shutdown, falling back to
+	// VM.hard_shutdown).
+	//
+	// HONEST NOTE (2026-08-09): this call goes through the no-error seam, so a refused
+	// shutdown is discarded here, and destroyVM below discards its own error the same
+	// way — DeleteVM can still report a success for a VM XAPI did not destroy (audit
+	// 2026-08-08 finding #15, plus DeleteOptions.DeleteDisks never honoured: the VDIs
+	// survive). That is a separate defect from the power-op propagation fixed above and
+	// is deliberately NOT patched half-way here: making the shutdown honest while the
+	// destroy stays silent would only move the lie one line down.
 	if normalizeState(v.PowerState) == vp.StateRunning && opts.Force {
 		p.backend.setPowerState(vmID, psHalted)
 	}

@@ -14,7 +14,9 @@
 //   session  : session.login_with_password(user, pass, "", "") -> session ref;
 //              session.logout
 //   inventory: VM.get_all_records / host.get_all_records / pool.get_all_records /
-//              SR.get_all_records / network.get_all_records
+//              SR.get_all_records / network.get_all_records ;
+//              host_metrics.get_all_records (real host liveness + memory, resolved
+//              from the `metrics` ref each host record carries)
 //   lifecycle: VM.start / VM.clean_shutdown / VM.hard_shutdown / VM.hard_reboot /
 //              VM.suspend / VM.resume ; VM.destroy
 //   snapshots: VM.snapshot / VM.revert (snapshots are themselves VM objects)
@@ -213,6 +215,19 @@ func (b *liveBackend) callSessionCtx(ctx context.Context, method string, rest ..
 
 // --- inventory (*.get_all_records) ---
 
+// listHosts reads host.get_all_records and then RESOLVES REAL LIVENESS from the
+// host_metrics objects those records point at.
+//
+// Why the second call: a XAPI host record has no "is this host alive" field. It carries
+// a `metrics` opaque ref to a host_metrics object whose `live` field is the pool
+// master's verdict (and whose memory_total/memory_free are the host's real memory
+// figures). One host_metrics.get_all_records covers the whole pool, so this costs a
+// single extra XML-RPC round-trip regardless of pool size.
+//
+// If that call fails, or a host's metrics object is missing from the answer, the host
+// is left with LiveKnown=false and normalizeHost reports NodeUnknown. It is NEVER
+// assumed live — that assumption is exactly what made a dead pool member read as
+// healthy before 2026-08-09 (audit 2026-08-08, finding #4).
 func (b *liveBackend) listHosts() []*xapiHost {
 	val, err := b.callSession("host.get_all_records")
 	if err != nil {
@@ -223,7 +238,35 @@ func (b *liveBackend) listHosts() []*xapiHost {
 	for ref, rec := range val.structMap() {
 		out = append(out, parseHostRecord(ref, rec))
 	}
+	b.resolveHostLiveness(out)
 	return out
+}
+
+// resolveHostLiveness fills Live/LiveKnown (+ real memory) on every host whose
+// host_metrics record can be read, via host_metrics.get_all_records keyed by the
+// metrics opaque ref each host record carries. Hosts whose metrics record is absent or
+// unreadable keep LiveKnown=false — an honest "unknown", never an optimistic "up".
+func (b *liveBackend) resolveHostLiveness(hosts []*xapiHost) {
+	if len(hosts) == 0 {
+		return
+	}
+	val, err := b.callSession("host_metrics.get_all_records")
+	if err != nil {
+		b.fail(err)
+		return // liveness stays unknown for every host: reported as NodeUnknown
+	}
+	byRef := val.structMap()
+	if len(byRef) == 0 {
+		return
+	}
+	for _, h := range hosts {
+		if h.MetricsRef == "" {
+			continue // host record carried no metrics ref -> liveness unknown
+		}
+		if rec, ok := byRef[h.MetricsRef]; ok {
+			applyHostMetricsRecord(h, rec)
+		}
+	}
 }
 
 func (b *liveBackend) getHost(ref string) (*xapiHost, bool) {
@@ -353,27 +396,73 @@ func (b *liveBackend) destroyVM(ref string) {
 	}
 }
 
+// setPowerState is the core xapiBackend seam method, which by construction returns no
+// error. It delegates to powerVM and DISCARDS the answer — powerVM has already recorded
+// the failure via fail(), which is what flips healthy() on a transport error, but the
+// caller of this method has no way to learn the pool refused.
+//
+// NOTHING should call this when it needs to know whether the pool obeyed:
+// Provider.PowerOp takes the powerBackend seam precisely so a refused VM.start /
+// VM.clean_shutdown / VM.suspend can no longer be reported as a succeeded task. The
+// remaining caller inside this package is DeleteVM's force shutdown (xen.go), which
+// still discards the answer — see the honest note there.
 func (b *liveBackend) setPowerState(ref string, s xapiPowerState) {
-	var err error
+	_ = b.powerVM(context.Background(), ref, s)
+}
+
+// powerVM drives ref to the requested XAPI power_state with the OFFICIAL XenAPI calls
+// and RETURNS what the pool answered, mapped to a contract sentinel by mapXapiErr
+// (typically VM_BAD_POWER_STATE -> ErrConflict). It satisfies the powerBackend seam
+// consumed by Provider.PowerOp.
+//
+// Two-call branches and what their outcome means:
+//
+//   - psRunning: XAPI has no single "power on" call — a Suspended VM needs VM.resume
+//     and a Halted one needs VM.start. We try VM.resume first and fall back to VM.start,
+//     so the error returned is the SECOND call's: if both fault (e.g. the VM is already
+//     Running) the caller gets that fault, not silence.
+//   - psHalted: VM.clean_shutdown asks the guest via the PV drivers; when that faults
+//     (no tools installed, guest ignoring the request) we fall back to VM.hard_shutdown.
+//     Returning nil there is truthful — the VM really did stop, just abruptly. Only a
+//     failed hard_shutdown is reported as a failure.
+//
+// b.fail() is called on the error actually returned (never on the benign first-probe
+// fault of a two-call branch): it is what marks the backend unhealthy on a
+// connection-level failure. The difference with the pre-2026-08-09 code is that the
+// error is ALSO returned, so the caller can no longer report a success the pool refused.
+func (b *liveBackend) powerVM(ctx context.Context, ref string, s xapiPowerState) error {
 	switch s {
 	case psRunning:
-		// Resume if suspended, else start. Try resume first; on a bad-power-state
-		// fault fall back to start (Halted -> Running).
-		_, rerr := b.callSession("VM.resume", xmlrpcString(ref), xmlrpcBool(false), xmlrpcBool(false))
-		if rerr != nil {
-			_, err = b.callSession("VM.start", xmlrpcString(ref), xmlrpcBool(false), xmlrpcBool(false))
+		if _, rerr := b.callSessionCtx(ctx, "VM.resume",
+			xmlrpcString(ref), xmlrpcBool(false), xmlrpcBool(false)); rerr == nil {
+			return nil
 		}
+		if _, err := b.callSessionCtx(ctx, "VM.start",
+			xmlrpcString(ref), xmlrpcBool(false), xmlrpcBool(false)); err != nil {
+			b.fail(err)
+			return mapXapiErr(err)
+		}
+		return nil
 	case psHalted:
-		// Graceful clean_shutdown; if that faults, hard_shutdown.
-		_, serr := b.callSession("VM.clean_shutdown", xmlrpcString(ref))
-		if serr != nil {
-			_, err = b.callSession("VM.hard_shutdown", xmlrpcString(ref))
+		if _, serr := b.callSessionCtx(ctx, "VM.clean_shutdown", xmlrpcString(ref)); serr == nil {
+			return nil
 		}
+		if _, err := b.callSessionCtx(ctx, "VM.hard_shutdown", xmlrpcString(ref)); err != nil {
+			b.fail(err)
+			return mapXapiErr(err)
+		}
+		return nil
 	case psSuspended:
-		_, err = b.callSession("VM.suspend", xmlrpcString(ref))
-	}
-	if err != nil {
-		b.fail(err)
+		if _, err := b.callSessionCtx(ctx, "VM.suspend", xmlrpcString(ref)); err != nil {
+			b.fail(err)
+			return mapXapiErr(err)
+		}
+		return nil
+	default:
+		// No XenAPI call drives a VM to Paused via this seam (VM.pause exists but is
+		// not part of the contract's PowerOp set), and a reset is VM.hard_reboot,
+		// served by resetVM below. Refusing beats doing nothing and reporting OK.
+		return fmt.Errorf("%w: xen: no power transition for target state %q", vp.ErrInvalidSpec, string(s))
 	}
 }
 
@@ -434,7 +523,23 @@ func (b *liveBackend) setCurrentSnapshot(ref, snapID string) bool {
 	return true
 }
 
-// --- optional seams consumed by the Provider (migration / reset) ---
+// --- optional seams consumed by the Provider (migration / reset / power) ---
+
+// powerBackend is the OPTIONAL seam an xapiBackend may satisfy to perform a REAL power
+// transition AND report what the pool answered. It exists for exactly the same reason
+// as migrateBackend / resetBackend: the core xapiBackend.setPowerState returns nothing,
+// so a VM.start / VM.clean_shutdown / VM.suspend the pool REFUSED (VM_BAD_POWER_STATE,
+// HOST_NOT_ENOUGH_FREE_MEMORY, OPERATION_NOT_ALLOWED) used to be parked in
+// liveBackend.lastErr — a field read NOWHERE in this repository — while PowerOp still
+// handed the caller a TaskSucceeded (audit 2026-08-08, "racine commune" of findings
+// 14/15/16 applied to xen.go:43-70). The live XML-RPC backend implements it; the
+// simBackend does NOT, so Provider.PowerOp only touches the in-memory model for the sim
+// and takes this transport for anything live.
+type powerBackend interface {
+	// powerVM drives vmID to the target XAPI power_state and returns the pool's answer
+	// mapped to a contract sentinel — never a fabricated success.
+	powerVM(ctx context.Context, vmID string, s xapiPowerState) error
+}
 
 // migrateBackend is the OPTIONAL seam an xapiBackend may satisfy to perform a REAL
 // XenMotion. The live XML-RPC backend implements it; the simBackend does NOT, so
@@ -599,9 +704,10 @@ func (b *liveBackend) callCtx(ctx context.Context, method string, params ...xmlr
 }
 
 // compile-time assertions: the live backend satisfies the core seam plus the
-// migration / reset seams the Provider consults before it will touch its model.
+// migration / reset / power seams the Provider consults before it will touch its model.
 var (
 	_ xapiBackend    = (*liveBackend)(nil)
 	_ migrateBackend = (*liveBackend)(nil)
 	_ resetBackend   = (*liveBackend)(nil)
+	_ powerBackend   = (*liveBackend)(nil)
 )
