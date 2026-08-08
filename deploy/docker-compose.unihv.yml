@@ -2,8 +2,16 @@
 # UniHV — one-command deployment (app + PostgreSQL + Redis).
 #
 #   export CASTOR_SECRET_KEY=$(openssl rand -hex 32)        # 64 hex chars = 32 bytes
-#   docker compose -f deploy/docker-compose.unihv.yml up -d --build
+#   docker compose --env-file .env -f deploy/docker-compose.unihv.yml up -d --build
 #   # open http://localhost:8080  -> first-run "create admin" (bootstrap) screen
+#
+# --env-file .env is REQUIRED, not cosmetic: compose reads its default .env from the
+# directory of THIS file (deploy/), not from the repo root where .env actually lives.
+# Without the flag UNIHV_AGENT_GATEWAY_BIND_IP falls back to 127.0.0.1 and the agent
+# gateway silently binds to loopback — outbound Windows Hyper-V agents can then no
+# longer reach it, with nothing in the logs saying why. Do NOT use
+# --project-directory instead: it fixes the .env lookup but resolves `build.context:
+# ..` one level too high.
 #
 # UniHV is the unified multi-hypervisor (KVM/Hyper-V/Xen/ESXi) + multi-orchestrator
 # (Docker/Swarm/K8s) console built on the Castor socle. The app image bundles the
@@ -17,6 +25,16 @@
 #   is ever loaded by the server — only real hypervisors you register.
 # =============================================================================
 
+# Pin the compose project name instead of letting it default to the parent folder
+# ("deploy"). Any OTHER stack whose compose file also lives in a "deploy/" folder
+# would otherwise share this project namespace, and `up` on either file would treat
+# the other's same-named services as stale and RECREATE them. That is not
+# hypothetical: it happened on 2026-08-08, when deploying UniHV replaced a
+# neighbouring stack's postgres/redis containers (its data volumes survived, but its
+# API lost both backends until they were recreated). A project name is the only thing
+# that isolates two compose files from each other.
+name: unihv
+
 services:
   unihv:
     build:
@@ -29,29 +47,49 @@ services:
     container_name: unihv
     hostname: unihv
     restart: unless-stopped
-    depends_on:
-      postgres:
-        condition: service_healthy
-      redis:
-        condition: service_started
+    # No depends_on: the server runs on the embedded SQLite store (see D-003), so it
+    # must not wait for — or pull up — the postgres/redis services below, which are
+    # provisioned for future wiring and gated behind the "db-future" profile.
     ports:
       - "8080:8080"
+      # Dedicated TLS 1.3 gateway for outbound Windows Hyper-V agents. No
+      # process listens here unless UNIHV_AGENT_GATEWAY_ADDR is explicitly set.
+      - "${UNIHV_AGENT_GATEWAY_BIND_IP:-127.0.0.1}:${UNIHV_AGENT_GATEWAY_PORT:-9443}:9443"
     environment:
       CASTOR_SECRET_KEY: "${CASTOR_SECRET_KEY:?set CASTOR_SECRET_KEY (openssl rand -hex 32) before compose up}"
       CASTOR_HTTP_ADDR: ":8080"
       CASTOR_DB_PATH: "/data/unihv.db"
-      # Unified inventory store (ADR D-003). UNIHV_DB_DRIVER=postgres uses the DSN.
-      UNIHV_DB_DRIVER: "${UNIHV_DB_DRIVER:-postgres}"
+      # Unified inventory store (ADR D-003). Default = sqlite (backward-compat,
+      # zero-config). Set UNIHV_DB_DRIVER=postgres to use PostgreSQL — BUT the
+      # legacy migrations (0001-0011) use SQLite-specific AUTOINCREMENT/BLOB syntax
+      # and must be translated to PG (GENERATED ALWAYS AS IDENTITY, BYTEA) first.
+      # Until then, postgres is provisioned but the app falls back to sqlite.
+      UNIHV_DB_DRIVER: "${UNIHV_DB_DRIVER:-sqlite}"
       UNIHV_POSTGRES_DSN: "postgres://unihv:${POSTGRES_PASSWORD:-unihv}@postgres:5432/unihv?sslmode=disable"
       UNIHV_REDIS_ADDR: "redis:6379"
       # Demo hypervisors populate the console out of the box. Disable in production
       # and register real KVM/Hyper-V/Xen/ESXi connections.
       # Integrated VM console bridge (VNC for KVM/ESXi/Xen, RDP for Hyper-V) via guacd.
       UNIHV_GUACD_ADDR: "guacd:4822"
+      # Keep disabled until a private VPN route exists. Never expose this port
+      # publicly; the URL must use the UniHV machine's VPN DNS name or address.
+      UNIHV_AGENT_GATEWAY_ADDR: "${UNIHV_AGENT_GATEWAY_ADDR:-}"
+      UNIHV_AGENT_GATEWAY_PUBLIC_URL: "${UNIHV_AGENT_GATEWAY_PUBLIC_URL:-}"
+      UNIHV_AGENT_PKI_DIR: "/data/agent-pki"
+      # Kubernetes provider: read the kubeconfig mounted from the host (enables
+      # Helm chart repos, K8s workloads, namespaces, PVCs). Requires Kubernetes
+      # enabled in Docker Desktop (Settings → Kubernetes → Enable).
+      CASTOR_KUBECONFIG: "/kube/config-unihv"
       CASTOR_SELF_CONTAINER_ID: "unihv"
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
       - unihv-data:/data
+      # Kubernetes kubeconfig — enables Helm + K8s workload management. After
+      # enabling Kubernetes in Docker Desktop (Settings → Kubernetes), this mounts
+      # the host kubeconfig into the container. CASTOR_KUBECONFIG points the
+      # K8s provider at it. Set KUBECONFIG_HOST in your shell if your kubeconfig
+      # lives elsewhere (default: the Docker Desktop standard location).
+      - ${KUBECONFIG_HOST:-C:/Users/yleon/.kube}:/kube:ro
     # Run directly as the non-root runtime user (uid:gid 65532). This makes the
     # entrypoint take its already-non-root path (no in-container privilege-drop
     # re-exec), which is compatible with no-new-privileges + cap_drop ALL. The
@@ -80,9 +118,14 @@ services:
         max-size: "10m"
         max-file: "3"
 
+  # NOTE: postgres est provisionné mais NON câblé par le code Go (SQLite est utilisé
+  # en production aujourd'hui). Voir docs/DECISIONS.md D-003. Gardé sous le profil
+  # "db-future" pour préparer le câblage sans démarrer un conteneur inutile à chaque
+  # `up` :  docker compose -f deploy/docker-compose.unihv.yml --profile db-future up -d
   postgres:
     image: postgres:15-alpine
     container_name: unihv-postgres
+    profiles: ["db-future"]
     restart: unless-stopped
     environment:
       POSTGRES_USER: unihv
@@ -102,9 +145,13 @@ services:
         max-size: "10m"
         max-file: "3"
 
+  # NOTE: redis est provisionné mais NON câblé par le code Go (aucun client
+  # go-redis n'est importé ; sessions/cache/tâches async reposent sur le store
+  # SQLite natif). Voir docs/DECISIONS.md D-003. Même profil "db-future" que postgres.
   redis:
     image: redis:7-alpine
     container_name: unihv-redis
+    profiles: ["db-future"]
     restart: unless-stopped
     command: ["redis-server", "--save", "60", "1", "--loglevel", "warning"]
     volumes:
