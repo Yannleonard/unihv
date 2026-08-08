@@ -73,15 +73,28 @@ type liveBackend struct {
 	hostRefs map[string]types.ManagedObjectReference
 }
 
+// LiveCaps is FullCaps plus the extension capability bits the REAL govmomi
+// backend fulfils: storage/ISO write (VirtualDiskManager + Datastore.Upload),
+// network write (HostNetworkSystem AddVirtualSwitch/AddPortGroup), HA failover
+// (VirtualMachine.Relocate) and DRS placement recommendations
+// (ClusterComputeResource.Recommendation). The sim-backed esxi.New keeps plain
+// FullCaps (no live backend behind it), so the default provider does NOT advertise
+// these bits and the extension methods return ErrUnsupported.
+const LiveCaps = FullCaps | vp.CapStorageWrite | vp.CapNetworkWrite |
+	vp.CapFailover | vp.CapDRSPlacement
+
 // NewLive constructs a Provider backed by a REAL vSphere connection. endpoint is the
 // vCenter/ESXi SDK URL ("vcenter.lab.local" or "https://vcenter/sdk"); user/pass are
 // the SOAP credentials; insecure skips TLS verification (lab/self-signed certs).
+// The live backend additionally services the storage/network extension contract
+// against the real vSphere API, so the live provider advertises LiveCaps (FullCaps
+// + CapStorageWrite + CapNetworkWrite).
 func NewLive(id, endpoint, user, pass string, insecure bool, opts ...Option) (*Provider, error) {
 	be, err := newLiveBackend(context.Background(), endpoint, user, pass, insecure)
 	if err != nil {
 		return nil, err
 	}
-	opts = append(opts, WithBackend(be))
+	opts = append(opts, WithBackend(be), WithCaps(LiveCaps))
 	return New(id, opts...), nil
 }
 
@@ -629,19 +642,79 @@ func (b *liveBackend) vmObject(moRef string) (*vim25.Client, *object.VirtualMach
 	return c.Client, object.NewVirtualMachine(c.Client, ref), true
 }
 
-// migrate performs a real vMotion / relocate to the target host (official
-// VirtualMachine.Relocate, RelocateVM_Task). Exposed beyond the vsphereBackend seam
-// for completeness; the provider's MigrateVM updates the model and calls this.
-func (b *liveBackend) migrate(moRef, targetHost string, live bool) error {
-	_, vm, ok := b.vmObject(moRef)
+// --- optional seams consumed by the Provider (migration / reset) ---
+
+// migrateBackend is the OPTIONAL seam a vsphereBackend may satisfy to perform a
+// REAL migration (vMotion / cold relocate). The live govmomi backend implements
+// it; the simBackend does NOT, so Provider.MigrateVM re-places the VM inside the
+// in-memory model for the sim and takes this transport for anything live. It is
+// declared with an error return precisely because the core vsphereBackend seam has
+// none: a migration that fails must be able to say so.
+type migrateBackend interface {
+	// migrateVM relocates vmID onto targetHost (a HostSystem moRef), honouring
+	// opts.TargetStorage (a Datastore moRef) when set. A transport or vim fault
+	// surfaces as a mapped contract sentinel — never a fabricated success.
+	migrateVM(ctx context.Context, vmID, targetHost string, opts vp.MigrateOptions) error
+}
+
+// resetBackend is the OPTIONAL seam a vsphereBackend may satisfy to perform a REAL
+// hard power-cycle (ResetVM_Task). The live govmomi backend implements it; the
+// simBackend does NOT, so Provider.PowerOp(PowerReset) only touches the in-memory
+// model for the sim and takes this transport for anything live.
+type resetBackend interface {
+	// resetVM hard power-cycles vmID. The caller has already verified the VM is
+	// powered on (vSphere faults with InvalidPowerState otherwise).
+	resetVM(ctx context.Context, vmID string) error
+}
+
+// migrateVM performs a REAL vMotion / relocate onto the target host (official
+// object.VirtualMachine.Relocate -> RelocateVM_Task). It satisfies the
+// migrateBackend seam consumed by Provider.MigrateVM. vMotion can take a long time,
+// so the task wait is capped at 30 minutes (same bound as failoverVM), rooted in the
+// caller's ctx so an API cancellation still aborts it.
+//
+// opts.Live is intentionally NOT translated into a parameter: RelocateVM_Task has no
+// live/cold switch — vSphere derives it from the VM's power state (powered-on =>
+// live vMotion, powered-off => cold relocate). Claiming to honour the flag would be
+// a fiction; the caller gets whatever the host can actually do.
+func (b *liveBackend) migrateVM(ctx context.Context, vmID, targetHost string, opts vp.MigrateOptions) error {
+	_, vm, ok := b.vmObject(vmID)
 	if !ok {
 		return vp.ErrNotFound
 	}
 	hostRef := types.ManagedObjectReference{Type: "HostSystem", Value: targetHost}
 	spec := types.VirtualMachineRelocateSpec{Host: &hostRef}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
+	if ds := strings.TrimSpace(opts.TargetStorage); ds != "" {
+		// A target datastore makes this a combined compute+storage vMotion: the VM
+		// home and its disks move too. TargetStorage carries the Datastore moRef that
+		// ListStorage reports as StoragePool.ID.
+		dsRef := types.ManagedObjectReference{Type: "Datastore", Value: ds}
+		spec.Datastore = &dsRef
+	}
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Minute)
 	defer cancel()
 	t, err := vm.Relocate(ctx, spec, types.VirtualMachineMovePriorityDefaultPriority)
+	if err != nil {
+		return mapVimErr(err)
+	}
+	if _, err := t.WaitForResult(ctx, nil); err != nil {
+		return mapVimErr(err)
+	}
+	return nil
+}
+
+// resetVM performs a REAL hard power-cycle via object.VirtualMachine.Reset
+// (ResetVM_Task). It satisfies the resetBackend seam consumed by Provider.PowerOp.
+// A vim fault (typically InvalidPowerState on a VM that is not powered on) surfaces
+// as a mapped contract sentinel — never a fabricated success.
+func (b *liveBackend) resetVM(ctx context.Context, vmID string) error {
+	_, vm, ok := b.vmObject(vmID)
+	if !ok {
+		return vp.ErrNotFound
+	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+	defer cancel()
+	t, err := vm.Reset(ctx)
 	if err != nil {
 		return mapVimErr(err)
 	}
@@ -925,4 +998,10 @@ func mapVimErr(err error) error {
 	return err
 }
 
-var _ vsphereBackend = (*liveBackend)(nil)
+// compile-time assertions: the live backend satisfies the core seam plus the
+// migration / reset seams the Provider consults before it will touch its model.
+var (
+	_ vsphereBackend = (*liveBackend)(nil)
+	_ migrateBackend = (*liveBackend)(nil)
+	_ resetBackend   = (*liveBackend)(nil)
+)

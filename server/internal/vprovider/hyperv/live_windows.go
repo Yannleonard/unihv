@@ -27,8 +27,13 @@
 //	Msvm_SyntheticEthernetPortSettingData     - synthetic NICs (Address, Connection).
 //	Msvm_VirtualEthernetSwitch                - virtual switches -> vp.Network.
 //	Msvm_VirtualSystemManagementService       - DefineSystem (create), DestroySystem
-//	                                            (delete), RequestStateChange (power, on
-//	                                            Msvm_ComputerSystem).
+//	                                            (delete), RequestStateChange (power +
+//	                                            reset, on Msvm_ComputerSystem).
+//	Msvm_VirtualSystemManagementServiceSettingData - DefaultVirtualHardDiskPath: the
+//	                                            host's REAL default VHD folder, reported
+//	                                            as the storage pool (listStorage), whose
+//	                                            capacity comes from root\cimv2
+//	                                            Win32_LogicalDisk.
 //	Msvm_VirtualSystemSnapshotService         - CreateSnapshot / ApplySnapshot.
 //	MSCluster_* (root\MSCluster, best effort) - failover cluster nodes; absent on a
 //	                                            standalone host (modeled as 1 logical host).
@@ -52,9 +57,12 @@ import (
 )
 
 // liveFullCaps is the live (Windows) capability set: the core FullCaps PLUS the
-// extension bits (console / network write / storage write) that only the real WMI
-// backend implements (the cross-platform sim-backed Provider does NOT advertise
-// these, so the type assertion + cap bit gate them correctly).
+// extension bits (console / network write / storage write) that only THIS backend
+// implements — vp.ConsoleProvider, vp.NetworkWriter and vp.StorageProvider are all
+// defined further down this windows-tagged file. Neither the cross-platform sim-backed
+// Provider nor the WinRM backend advertises them (live_winrm.go defines its own, smaller
+// liveFullCaps for exactly that reason), so the API's type assertion + cap-bit gate
+// behave correctly on every build.
 const liveFullCaps = FullCaps | vp.CapConsole | vp.CapNativeConsole | vp.CapNetworkWrite | vp.CapStorageWrite
 
 var stderr = os.Stderr
@@ -74,6 +82,13 @@ const (
 	wmiCompleted  = 0
 	wmiJobStarted = 4096
 )
+
+// wmiRequestedStateReboot is the Msvm_ComputerSystem.RequestStateChange RequestedState
+// value "Reboot" (10): the Hyper-V HARD RESET / power-cycle of a running VM — what
+// Restart-VM -Force performs. The neighbouring value "Reset" (11) is documented by
+// Microsoft as "for future use" and is rejected by the Hyper-V WMI provider, so 10 is
+// the one that actually resets a VM.
+const wmiRequestedStateReboot = 10
 
 // liveBackend holds a live COM/WMI connection to the local Hyper-V host's
 // root\virtualization\v2 namespace. It is NOT goroutine-safe at the COM level, so all
@@ -779,16 +794,184 @@ func (l *liveBackend) vmsOnHost(hostID string) int {
 
 // --- storage / switches ---
 
+// defaultStorageID is the stable handle for the host's default VHD folder pool. It is
+// deliberately NOT the folder path: this identifier is part of the outbound Hyper-V
+// agent's RPC contract — server/cmd/hyperv-agent/main_windows.go rejects any other
+// storage id both for iso.cache (:589) and for a create_vm disk (:759), and this file is
+// the provider the agent itself runs (main_windows.go instantiates hyperv.NewLive). The
+// handle says nothing about the host; everything descriptive in the pool below (Name,
+// Path, Type, capacity, accessibility) is READ from the host, and the handle is resolved
+// back to the real folder by resolveStorageDir, which every StorageProvider method uses.
+const defaultStorageID = "local-1"
+
+// defaultVHDPath reads the host's configured default virtual-hard-disk folder from
+// Msvm_VirtualSystemManagementServiceSettingData.DefaultVirtualHardDiskPath — the value
+// Get-VMHost surfaces as VirtualHardDiskPath, and the folder Hyper-V Manager offers by
+// default. Returns "" when it cannot be read; callers must then report nothing rather
+// than guess a path (there is no safe default: the folder is host-configurable).
+func (l *liveBackend) defaultVHDPath() string {
+	var dir string
+	l.withCOM(func() {
+		for _, o := range l.query(
+			"SELECT DefaultVirtualHardDiskPath FROM Msvm_VirtualSystemManagementServiceSettingData") {
+			if dir == "" {
+				dir = strings.TrimSpace(prop(o, "DefaultVirtualHardDiskPath"))
+			}
+			o.Release()
+		}
+	})
+	return dir
+}
+
+// listStorage reports the host's REAL default virtual-hard-disk location as a storage
+// pool. Hyper-V has no "storage pool" object to enumerate; what the host actually owns is
+// the management service's configured default VHD folder, so that is what we describe.
+//
+// This function previously ran NO query at all and returned a literal
+// {local-1, "Local VM Storage", local, Accessible:true} — a pool nothing had looked at,
+// asserted as accessible without a single check, on a host that may well not have that
+// folder. Everything below now comes from the host: the path from
+// Msvm_VirtualSystemManagementServiceSettingData, the type from the shape of that path
+// (UNC share vs Cluster Shared Volume vs local disk), capacity/free from the volume that
+// carries it (root\cimv2 Win32_LogicalDisk), and Accessible from an ACTUAL existence
+// check. When the path cannot be read we return an EMPTY list: listStorage carries no
+// error through the wmiBackend seam, and an empty inventory is how every read failure
+// honestly surfaces here (same as listClusters on a standalone host).
+//
+// Known gap, deliberately NOT invented: Cluster Shared Volumes and SMB 3.0 VM stores are
+// not enumerated (that needs MSCluster_Resource / Get-VMHost -SharedStoragePath), so a
+// clustered host under-reports its pools rather than fabricating them.
 func (l *liveBackend) listStorage() []*hypervStorage {
-	// Hyper-V default VHD store; standalone host has no CSV. We surface the default
-	// virtual-hard-disk path as a local pool (best effort, capacity unknown here).
+	dir := l.defaultVHDPath()
+	if dir == "" {
+		return nil
+	}
+	// Capacity/free and the existence check run OUTSIDE the COM block above — each helper
+	// takes the COM lock itself. 0/0 means UNKNOWN (e.g. a UNC path, whose free space
+	// lives on a remote file server and has no Win32_LogicalDisk instance here), never
+	// "empty".
+	capacity, free := l.volumeCapacity(dir)
 	return []*hypervStorage{{
-		StorageID:  "local-1",
-		Name:       "Local VM Storage",
-		Type:       "local",
-		HostIDs:    []string{l.hostID()},
-		Accessible: true,
+		StorageID:     defaultStorageID,
+		Name:          dir,
+		Type:          storagePathType(dir),
+		Path:          dir,
+		CapacityBytes: capacity,
+		FreeBytes:     free,
+		HostIDs:       []string{l.hostID()},
+		Accessible:    l.pathExists(dir),
 	}}
+}
+
+// resolveStorageDir turns a storageID coming from the API into a REAL host folder. Two
+// forms are accepted and nothing else:
+//
+//   - the defaultStorageID handle -> the host's configured default VHD folder;
+//   - an absolute host path (including a UNC share) -> itself, so a caller can browse or
+//     provision into any folder the host owns, which is what StoragePool.Path advertises.
+//
+// Anything else — in particular a RELATIVE path — resolves to "" so the caller answers
+// ErrInvalidSpec. That matters: filepath.Join(storageID, name) on an unresolvable id used
+// to silently produce a path relative to the SERVER process's working directory, i.e.
+// create/upload/delete operated on the wrong place entirely while reporting success.
+func (l *liveBackend) resolveStorageDir(storageID string) string {
+	s := strings.TrimSpace(storageID)
+	switch {
+	case s == "":
+		return ""
+	case strings.EqualFold(s, defaultStorageID):
+		return l.defaultVHDPath()
+	case filepath.IsAbs(s) || strings.HasPrefix(s, `\\`):
+		return s
+	default:
+		return ""
+	}
+}
+
+// storagePathType classifies a Hyper-V storage path by its real shape: a UNC path is an
+// SMB 3.0 VM store, a path under C:\ClusterStorage is a Cluster Shared Volume, anything
+// else is a local disk. This is a derivation from a real value, not a guess about the
+// host's storage topology.
+func storagePathType(p string) string {
+	switch {
+	case strings.HasPrefix(p, `\\`):
+		return "smb"
+	case strings.Contains(strings.ToLower(p), `\clusterstorage\`):
+		return "csv"
+	default:
+		return "local"
+	}
+}
+
+// pathExists reports whether a folder REALLY exists on the host this backend is talking
+// to. Local connection: a direct os.Stat — the windows build runs ON the Hyper-V host,
+// the same assumption ListVolumes / UploadISO / liveExportVM already make. Remote (DCOM)
+// connection: a CIM_Directory lookup in root\cimv2 ON THE REMOTE HOST, since this
+// process's filesystem says nothing about it. If neither check can run we report false:
+// "could not verify" is reported as NOT accessible, never the reverse.
+func (l *liveBackend) pathExists(dir string) bool {
+	if isLocalServer(l.computerName) {
+		st, err := os.Stat(dir)
+		return err == nil && st.IsDir()
+	}
+	found := false
+	l.withCOM(func() {
+		svc := l.cimv2()
+		if svc == nil {
+			return
+		}
+		objs := l.cimQuery(svc, fmt.Sprintf("SELECT Name FROM CIM_Directory WHERE Name='%s'", wqlEscape(dir)))
+		found = len(objs) > 0
+		for _, o := range objs {
+			o.Release()
+		}
+	})
+	return found
+}
+
+// volumeCapacity reads the REAL size/free bytes of the volume carrying dir from
+// root\cimv2 Win32_LogicalDisk (Size / FreeSpace, both in bytes) on the connected host.
+// It only applies to a drive-letter path ("C:\..."); a UNC path is served by a remote
+// file server and has no Win32_LogicalDisk instance here, so it returns 0/0 meaning
+// UNKNOWN. Nothing is estimated.
+func (l *liveBackend) volumeCapacity(dir string) (capacity, free int64) {
+	if len(dir) < 2 || dir[1] != ':' {
+		return 0, 0
+	}
+	drive := strings.ToUpper(dir[:2]) // "C:" — Win32_LogicalDisk.DeviceID
+	l.withCOM(func() {
+		svc := l.cimv2()
+		if svc == nil {
+			return
+		}
+		for _, o := range l.cimQuery(svc, fmt.Sprintf(
+			"SELECT Size,FreeSpace FROM Win32_LogicalDisk WHERE DeviceID='%s'", wqlEscape(drive))) {
+			if capacity == 0 {
+				capacity = propInt(o, "Size")
+				free = propInt(o, "FreeSpace")
+			}
+			o.Release()
+		}
+	})
+	return capacity, free
+}
+
+// cimQuery runs a WQL query against the lazily-connected root\cimv2 SWbemServices
+// (cimv2(), live_windows_metrics.go) and returns the result objects; the caller MUST
+// Release each. Like query()/clusterQuery()/perfQuery() it takes NO COM lock of its own —
+// callers run it inside a withCOM block. Returns nil on error (namespace unreachable),
+// which callers must treat as "unknown", never as a zero/true value.
+func (l *liveBackend) cimQuery(svc *ole.IDispatch, wql string) []*ole.IDispatch {
+	if svc == nil {
+		return nil
+	}
+	resRaw, err := oleutil.CallMethod(svc, "ExecQuery", wql)
+	if err != nil {
+		return nil
+	}
+	res := resRaw.ToIDispatch()
+	defer res.Release()
+	return enumDispatch(res)
 }
 
 func (l *liveBackend) listSwitches() []*hypervSwitch {
@@ -987,6 +1170,82 @@ func (l *liveBackend) setState(vmID string, s enabledState) {
 	})
 }
 
+// resetVM hard-resets a VM via Msvm_ComputerSystem.RequestStateChange(RequestedState=10
+// /* Reboot */) — the WMI equivalent of Restart-VM -Force. It satisfies the resetBackend
+// seam (provider.go) that Provider.PowerOp uses for vp.PowerReset.
+//
+// Unlike setState above (whose seam has no error return, so it discards the WMI outcome),
+// this method CHECKS the ReturnValue and reports it. That is the whole point: a reset
+// requested on a VM that is off, or on a VM whose worker refuses, comes back as
+// ReturnValue 32775 ("Invalid state for this operation") and MUST surface as a failed
+// task — before this existed, PowerReset was routed to the Start branch and reported
+// success while nothing rebooted.
+func (l *liveBackend) resetVM(vmID string) error {
+	var callErr error
+	found := false
+	l.withCOM(func() {
+		objs := l.query(fmt.Sprintf("SELECT * FROM Msvm_ComputerSystem WHERE Name='%s'", wqlEscape(vmID)))
+		for _, o := range objs {
+			if !found {
+				found = true
+				// RequestStateChange(RequestedState, out Job, TimeoutPeriod); the out-Job
+				// ByRef param cannot be bound through go-ole late binding, hence nil.
+				res, err := oleutil.CallMethod(o, "RequestStateChange", wmiRequestedStateReboot, nil)
+				if err != nil {
+					callErr = fmt.Errorf("hyperv: RequestStateChange(Reboot) on VM %s: %w", vmID, err)
+				} else {
+					rv := int(res.Val)
+					res.Clear()
+					if rv != wmiCompleted && rv != wmiJobStarted {
+						callErr = fmt.Errorf("hyperv: reset of VM %s refused by Hyper-V: RequestStateChange(Reboot) ReturnValue=%d (%s)",
+							vmID, rv, wmiReturnText(rv))
+					}
+				}
+			}
+			o.Release()
+		}
+	})
+	if callErr != nil {
+		return callErr
+	}
+	if !found {
+		return vp.ErrNotFound
+	}
+	return nil
+}
+
+// wmiReturnText names the common Msvm_* method ReturnValue codes so a refused call
+// produces an actionable message instead of a bare integer (root\virtualization\v2
+// method return values, MSDN "Msvm_ComputerSystem::RequestStateChange").
+func wmiReturnText(rv int) string {
+	switch rv {
+	case 32768:
+		return "Failed"
+	case 32769:
+		return "Access Denied"
+	case 32770:
+		return "Not Supported"
+	case 32771:
+		return "Status is unknown"
+	case 32772:
+		return "Timeout"
+	case 32773:
+		return "Invalid parameter"
+	case 32774:
+		return "System is in use"
+	case 32775:
+		return "Invalid state for this operation (is the VM running?)"
+	case 32776:
+		return "Incorrect data type"
+	case 32777:
+		return "System is not available"
+	case 32778:
+		return "Out of memory"
+	default:
+		return "unmapped WMI return value"
+	}
+}
+
 // --- snapshots (Msvm_VirtualSystemSnapshotService) ---
 
 func (l *liveBackend) listSnapshots(vmID string) []vp.Snapshot {
@@ -1110,7 +1369,13 @@ func parseCIMDate(s string) int64 {
 	return t.Unix()
 }
 
-var _ wmiBackend = (*liveBackend)(nil)
+// compile-time assertions: the live WMI backend satisfies the core seam AND the
+// optional resetBackend seam (so Provider.PowerOp(reset) performs a REAL power-cycle
+// here instead of hard-erroring).
+var (
+	_ wmiBackend   = (*liveBackend)(nil)
+	_ resetBackend = (*liveBackend)(nil)
+)
 
 // =============================================================================
 // EXTENSION FEATURES (live/Windows only): graphical console, virtual-switch
@@ -1377,8 +1642,11 @@ func (l *liveBackend) waitSwitchGone(switchID string, timeout time.Duration) {
 
 // --- StorageProvider (Msvm_ImageManagementService + host FS) ---
 //
-// For Hyper-V, a StorageProvider "storageID" is a HOST FOLDER PATH (e.g.
-// C:\Hyper-V\Virtual Hard Disks). VHD/VHDX images are created via
+// For Hyper-V, a StorageProvider "storageID" designates a HOST FOLDER: either an
+// absolute path (e.g. C:\Hyper-V\Virtual Hard Disks) or the defaultStorageID handle that
+// listStorage publishes, which resolveStorageDir resolves to the host's configured
+// default VHD folder. A relative id is REJECTED (ErrInvalidSpec) rather than joined onto
+// the server process's working directory. VHD/VHDX images are created via
 // Msvm_ImageManagementService.CreateVirtualHardDisk; ISOs are streamed to disk via the
 // host filesystem (the UniHV node runs on the Hyper-V host and has local FS access).
 // Listing enumerates *.vhdx/*.vhd (disks) and *.iso (IsISO) under the folder, reading
@@ -1407,7 +1675,9 @@ func (p *Provider) ListVolumes(ctx context.Context, storageID string) ([]vp.Volu
 	if !ok {
 		return nil, vp.ErrUnsupported
 	}
-	dir := strings.TrimSpace(storageID)
+	// storageID is either the default-pool handle or an absolute host folder; anything
+	// else (empty, relative) is not a place on this host — see resolveStorageDir.
+	dir := be.resolveStorageDir(storageID)
 	if dir == "" {
 		return nil, vp.ErrInvalidSpec
 	}
@@ -1505,14 +1775,15 @@ func (p *Provider) CreateVolume(ctx context.Context, spec vp.VolumeSpec) (*vp.Ta
 	if !ok {
 		return nil, vp.ErrUnsupported
 	}
-	if strings.TrimSpace(spec.Name) == "" || spec.CapacityGB <= 0 || strings.TrimSpace(spec.StorageID) == "" {
+	dir := be.resolveStorageDir(spec.StorageID)
+	if strings.TrimSpace(spec.Name) == "" || spec.CapacityGB <= 0 || dir == "" {
 		return nil, vp.ErrInvalidSpec
 	}
 	name := spec.Name
 	if strings.ToLower(filepath.Ext(name)) != ".vhdx" && strings.ToLower(filepath.Ext(name)) != ".vhd" {
 		name += ".vhdx"
 	}
-	full := filepath.Join(spec.StorageID, name)
+	full := filepath.Join(dir, name)
 	if err := be.createVHD(full, int64(spec.CapacityGB*bytesPerGB)); err != nil {
 		return nil, err
 	}
@@ -1608,12 +1879,17 @@ func (p *Provider) DeleteVolume(ctx context.Context, storageID, volumeID string)
 	if !p.caps.Has(vp.CapStorageWrite) {
 		return nil, vp.ErrUnsupported
 	}
-	if _, ok := p.live(); !ok {
+	be, ok := p.live()
+	if !ok {
 		return nil, vp.ErrUnsupported
 	}
 	full := volumeID
 	if !filepath.IsAbs(full) {
-		full = filepath.Join(storageID, volumeID)
+		dir := be.resolveStorageDir(storageID)
+		if dir == "" {
+			return nil, vp.ErrInvalidSpec
+		}
+		full = filepath.Join(dir, volumeID)
 	}
 	if _, err := os.Stat(full); err != nil {
 		if os.IsNotExist(err) {
@@ -1643,16 +1919,18 @@ func (p *Provider) UploadISO(ctx context.Context, storageID, name string, size i
 	if !p.caps.Has(vp.CapStorageWrite) {
 		return nil, vp.ErrUnsupported
 	}
-	if _, ok := p.live(); !ok {
+	be, ok := p.live()
+	if !ok {
 		return nil, vp.ErrUnsupported
 	}
-	if strings.TrimSpace(name) == "" || strings.TrimSpace(storageID) == "" {
+	dir := be.resolveStorageDir(storageID)
+	if strings.TrimSpace(name) == "" || dir == "" {
 		return nil, vp.ErrInvalidSpec
 	}
 	if strings.ToLower(filepath.Ext(name)) != ".iso" {
 		name += ".iso"
 	}
-	full := filepath.Join(storageID, name)
+	full := filepath.Join(dir, name)
 	f, err := os.Create(full)
 	if err != nil {
 		return nil, err

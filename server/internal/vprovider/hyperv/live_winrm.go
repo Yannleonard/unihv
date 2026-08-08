@@ -25,7 +25,9 @@
 // PowerShell result is mapped into the Hyper-V-native structs (hypervVM with an
 // enabledState int, hypervHost, hypervSwitch, ...) and normalized exactly like the WMI
 // path. Errors are surfaced the same way (inventory reads return empty on failure;
-// writes record the last error, like the WMI backend).
+// writes whose seam method has no error return record the last error, like the WMI
+// backend). The exception is resetVM, whose optional seam DOES return an error, so a
+// refused reset fails the task instead of being parked in lastErr.
 package hyperv
 
 import (
@@ -43,10 +45,49 @@ import (
 	vp "github.com/gtek-it/castor/server/internal/vprovider"
 )
 
-// liveFullCaps mirrors the Windows live backend's capability set (defined there under
-// the windows build tag). Both files carry mutually-exclusive build tags
-// (windows vs !windows), so the constant is defined exactly once per build.
-const liveFullCaps = FullCaps | vp.CapConsole | vp.CapNativeConsole | vp.CapNetworkWrite | vp.CapStorageWrite
+// liveFullCaps is the WinRM (non-Windows) live capability set. Both this file and
+// live_windows.go define the constant under mutually-exclusive build tags, so exactly
+// one definition exists per build — but the two sets are deliberately NOT identical.
+//
+// A capability bit is a PROMISE that the code behind it exists on THIS build. The API
+// gates every extension on BOTH the interface assertion and the bit
+// (server/internal/api/vm_ext.go, console.go); a bit whose implementation is
+// windows-only therefore lights up the UI affordance and then fails the type assertion
+// with an HTTP 405 — the user clicks an enabled button and is told "method not allowed".
+// This constant used to be a copy of the windows one and did exactly that.
+//
+// NOT advertised here (each implementation is //go:build windows only):
+//   - CapExport — cleared from FullCaps below. The real VHDX streamer is installed into
+//     liveExportHook by live_windows.go; on this build ExportVM's live path hard-errors
+//     (provider.go), so the bit promised a backup/V2V that can never run.
+//   - CapNetworkWrite — never added (the windows set adds it): vp.NetworkWriter
+//     (CreateNetwork/DeleteNetwork via Msvm_VirtualEthernetSwitchManagementService)
+//     exists only in live_windows.go.
+//   - CapStorageWrite — never added: vp.StorageProvider (ListVolumes/CreateVolume/
+//     DeleteVolume/UploadISO via Msvm_ImageManagementService + host FS) exists only in
+//     live_windows.go, and its host-filesystem access is meaningless from a container.
+//
+// KEPT deliberately:
+//   - CapConsole, even though vp.ConsoleProvider is windows-only. The UI derives the
+//     entire Console TAB from the "console" token (ui/src/lib/rbac.ts gateVMConsole,
+//     consumed by ui/src/views/VirtualMachineDetail.tsx), and the console that really
+//     works on this build is the NATIVE one (live_winrm_console.go): the WebSocket
+//     handler prefers NativeConsoleProvider whenever CapNativeConsole is set
+//     (server/internal/api/console.go). Dropping "console" would hide the tab and kill a
+//     REAL, working console. The only casualty is the REST GET /vms/{id}/console
+//     endpoint, which 405s here — the native panel never calls it.
+//
+// NOT advertised:
+//   - CapMetrics. The synthetic series this path used to return is gone, and GetMetrics
+//     now hard-errors here — but keeping the bit only to obtain a nicer error message
+//     defeats the whole point of the capability model. The UI gates the Monitor tab on
+//     the "metrics" token (ui/src/lib/rbac.ts gateVMMetrics) and polls it every 10s with
+//     no enabled guard, so advertising it produced six errors a minute behind a chart
+//     that can never draw. Grey the tab out BEFORE the click; the bit returns the day
+//     winrmBackend implements metricsBackend (Get-CimInstance
+//     Win32_PerfFormattedData_HyperV_* / Measure-VM over WinRM).
+//   - CapExport, whose live implementation is windows-only.
+const liveFullCaps = (FullCaps &^ vp.CapExport &^ vp.CapMetrics) | vp.CapConsole | vp.CapNativeConsole
 
 // winrmCallTimeout is the per-cmdlet WinRM deadline used for inventory/lifecycle calls
 // (the wmiBackend methods do not carry a context, so we create one internally).
@@ -541,6 +582,31 @@ func (w *winrmBackend) setState(vmID string, s enabledState) {
 	}
 }
 
+// resetVM hard-resets a VM (satisfies the resetBackend seam in provider.go, used by
+// Provider.PowerOp for vp.PowerReset). It reuses setStateScript, which prefers the
+// cmdlet and falls back to CIM: `Restart-VM -Name $name -Force` when the Hyper-V
+// PowerShell module is present, otherwise
+// Msvm_ComputerSystem.RequestStateChange(RequestedState=10 /* Reboot = hard reset */).
+//
+// Unlike setState above, the error is RETURNED rather than parked in w.lastErr: a reset
+// requested on a VM that is off is refused by Hyper-V (the cmdlet throws, the CIM
+// fallback returns 32775 "Invalid state for this operation") and the script's `throw`
+// makes runPS fail. PowerOp propagates that, so the task fails instead of reporting a
+// success for a reboot that never happened — which is what the old shared-with-Start
+// branch did.
+func (w *winrmBackend) resetVM(vmID string) error {
+	ctx, cancel := w.ctx()
+	defer cancel()
+	// 10 = Msvm_ComputerSystem RequestedState "Reboot" (hard reset). Value 11 ("Reset")
+	// is documented as for-future-use and rejected by the Hyper-V WMI provider.
+	script := fmt.Sprintf(setStateScript, psQuote(vmID), "Restart-VM -Name $name -Force", 10)
+	if _, err := w.runPS(ctx, script); err != nil {
+		w.setErr(err)
+		return fmt.Errorf("hyperv winrm: reset VM %s: %w", vmID, err)
+	}
+	return nil
+}
+
 // --- wmiBackend: checkpoints (Hyper-V snapshots) ---
 
 func (w *winrmBackend) listSnapshots(vmID string) []vp.Snapshot {
@@ -595,8 +661,13 @@ func (w *winrmBackend) setCurrentSnapshot(vmID, snapID string) bool {
 	return true
 }
 
-// compile-time assertion: *winrmBackend satisfies wmiBackend.
-var _ wmiBackend = (*winrmBackend)(nil)
+// compile-time assertions: *winrmBackend satisfies the core seam AND the optional
+// resetBackend seam (so Provider.PowerOp(reset) runs a REAL Restart-VM / RequestStateChange
+// here instead of hard-erroring).
+var (
+	_ wmiBackend   = (*winrmBackend)(nil)
+	_ resetBackend = (*winrmBackend)(nil)
+)
 
 // ---------------------------------------------------------------------------
 // PowerShell scripts (run remotely; each is wrapped by RunPSWithContext in

@@ -5,12 +5,12 @@
 // vSphere-native data (VirtualMachine, HostSystem, ClusterComputeResource,
 // Datastore, port group/Network, snapshots, managed-object refs and
 // poweredOn/poweredOff/suspended power states) into the vprovider contract
-// entities, and a pluggable backend (vsphereBackend) that the default build
-// satisfies with an in-memory simulator (the moral equivalent of vcsim, faked in
-// Go — see sim_backend.go). Real vSphere transport via the pure-Go govmomi SDK is
-// sketched behind the `//go:build vsphere_live` tag (live.go) and is NOT imported
-// by the default build — keeping the distroless CGO_ENABLED=0 image intact and
-// go.mod free of govmomi (this is route (b) from the brief).
+// entities, and a pluggable backend (vsphereBackend) that esxi.New satisfies with
+// an in-memory simulator (the moral equivalent of vcsim, faked in Go — see
+// sim_backend.go). Real vSphere transport is IMPLEMENTED, not sketched:
+// live_vsphere.go drives the official vSphere SOAP API through the pure-Go govmomi
+// SDK and is built unconditionally (no build tag). govmomi being CGO-free, the
+// distroless CGO_ENABLED=0 image is unaffected; esxi.NewLive selects that backend.
 package esxi
 
 import (

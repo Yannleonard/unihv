@@ -14,9 +14,10 @@
 //                DomainGetXMLDesc (parsed for vCPU/mem/disks/NICs/firmware),
 //                ConnectListAllStoragePools + StoragePoolGetInfo +
 //                StoragePoolGetXMLDesc, ConnectListAllNetworks + NetworkGetXMLDesc
-//   lifecycle  : DomainCreate, DomainShutdown/DomainDestroy, DomainReset,
-//                DomainSuspend, DomainResume, DomainDefineXML, DomainUndefineFlags,
-//                DomainSetVcpusFlags, DomainSetMemoryFlags
+//   lifecycle  : DomainCreate, DomainShutdown/DomainDestroy, DomainReset (ONLY on
+//                the explicit PowerReset path, never as a "start" fallback),
+//                DomainSuspend, DomainResume, DomainPmWakeup, DomainDefineXML,
+//                DomainUndefineFlags, DomainSetVcpusFlags, DomainSetMemoryFlags
 //   snapshots  : DomainSnapshotCreateXML, DomainListAllSnapshots,
 //                DomainRevertToSnapshot
 //   migrate    : DomainMigratePerform3Params (URI-based live/offline migration)
@@ -49,13 +50,15 @@ import (
 type liveBackend struct {
 	endpoint string
 
-	mu      sync.RWMutex
-	l       *libvirt.Libvirt
-	conn    net.Conn
-	ver     string
-	nodeID  string // logical host id == hostname (KVM has no native host id)
-	healthOK bool
-	lastErr error
+	mu        sync.RWMutex
+	domainsMu sync.Mutex // serialize multi-RPC domain snapshots on one libvirt connection
+	l         *libvirt.Libvirt
+	conn      net.Conn
+	ver       string
+	nodeID    string // logical host id == hostname (KVM has no native host id)
+	healthOK    bool
+	lastErr     error
+	inventoryErr error
 
 	// handle cache: UUID(string) -> libvirt native handle, refreshed on list.
 	domHandles  map[string]libvirt.Domain
@@ -188,6 +191,18 @@ func (b *liveBackend) fail(err error) {
 	b.mu.Unlock()
 }
 
+func (b *liveBackend) setInventoryError(err error) {
+	b.mu.Lock()
+	b.inventoryErr = err
+	b.mu.Unlock()
+}
+
+func (b *liveBackend) inventoryError() error {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return b.inventoryErr
+}
+
 // isTransportError reports a connection-level failure (not a logical libvirt
 // API error which carries a libvirt.Error code).
 func isTransportError(err error) bool {
@@ -272,6 +287,9 @@ func (b *liveBackend) getNode(id string) (*libvirtNode, bool) {
 }
 
 func (b *liveBackend) listDomains() []*libvirtDomain {
+	b.domainsMu.Lock()
+	defer b.domainsMu.Unlock()
+	b.setInventoryError(nil)
 	b.mu.RLock()
 	l := b.l
 	nodeID := b.nodeID
@@ -283,6 +301,7 @@ func (b *liveBackend) listDomains() []*libvirtDomain {
 	doms, _, err := l.ConnectListAllDomains(1, 0)
 	if err != nil {
 		b.fail(err)
+		b.setInventoryError(err)
 		return nil
 	}
 	out := make([]*libvirtDomain, 0, len(doms))
@@ -308,11 +327,14 @@ func (b *liveBackend) describeDomain(l *libvirt.Libvirt, d libvirt.Domain, nodeI
 	state, _, err := l.DomainGetState(d, 0)
 	if err != nil {
 		b.fail(err)
+		b.setInventoryError(fmt.Errorf("describe domain %q state: %w", d.Name, err))
 		return nil
 	}
 	_, maxMem, _, nVCPU, _, err := l.DomainGetInfo(d)
 	if err != nil {
 		b.fail(err)
+		b.setInventoryError(fmt.Errorf("describe domain %q resources: %w", d.Name, err))
+		return nil
 	}
 	ld := &libvirtDomain{
 		UUID:     uuid,
@@ -327,6 +349,8 @@ func (b *liveBackend) describeDomain(l *libvirt.Libvirt, d libvirt.Domain, nodeI
 		applyDomainXML(ld, xmlDesc)
 	} else {
 		b.fail(err)
+		b.setInventoryError(fmt.Errorf("describe domain %q XML: %w", d.Name, err))
+		return nil
 	}
 	// Best-effort guest IPs: prefer the qemu-guest-agent, fall back to the DHCP
 	// lease source, then ARP. ALL of these fail silently when the guest is off or
@@ -581,15 +605,34 @@ func (b *liveBackend) setDomainState(uuid string, s libvirtState) error {
 	var err error
 	switch s {
 	case domRunning:
-		// Resume a paused/pmsuspended domain; otherwise start it. Reset handled by
-		// the provider's PowerReset which also routes here as domRunning, so prefer
-		// a graceful path: try resume, fall back to create.
+		// Bring the domain INTO the running state and do nothing else. Reading the
+		// current libvirt state first (DomainGetState) is what keeps that promise:
+		//
+		//   - paused          -> DomainResume (virDomainResume): un-pause the vCPUs.
+		//   - pmsuspended     -> DomainPmWakeup (virDomainPMWakeup): the guest is in
+		//                        S3/S4, so neither Resume nor Create applies.
+		//   - running/blocked -> NO-OP SUCCESS. The domain is ALREADY in the requested
+		//                        state, so a Start has nothing left to do. This branch
+		//                        used to call DomainReset ("already running -> treat as
+		//                        reset"), which power-cycles a live guest with no ACPI
+		//                        event and no filesystem flush — data loss reported to
+		//                        the user as a successful start. A real reset is now
+		//                        ONLY reachable through PowerReset -> resetDomain.
+		//   - anything else   -> DomainCreate (virDomainCreate): boot the shut-off /
+		//                        crashed domain.
+		//
+		// When the state read itself fails we do NOT guess a destructive action:
+		// DomainCreate is the safe fallback (libvirt rejects it harmlessly with
+		// "domain is already running" if the read was merely stale).
 		cur, _, sErr := l.DomainGetState(dom, 0)
-		if sErr == nil && libvirtState(cur) == domPaused {
+		switch {
+		case sErr == nil && libvirtState(cur) == domPaused:
 			err = l.DomainResume(dom)
-		} else if sErr == nil && (libvirtState(cur) == domRunning || libvirtState(cur) == domBlocked) {
-			err = l.DomainReset(dom, 0) // already running -> treat as reset
-		} else {
+		case sErr == nil && libvirtState(cur) == domPMSuspended:
+			err = l.DomainPmWakeup(dom, 0)
+		case sErr == nil && (libvirtState(cur) == domRunning || libvirtState(cur) == domBlocked):
+			return nil
+		default:
 			err = l.DomainCreate(dom)
 		}
 	case domShutoff:
@@ -602,6 +645,42 @@ func (b *liveBackend) setDomainState(uuid string, s libvirtState) error {
 		err = l.DomainSuspend(dom)
 	}
 	if err != nil {
+		b.fail(err)
+		return mapLibvirtErr(err)
+	}
+	return nil
+}
+
+// resetDomain performs a REAL hard reset of a RUNNING domain (virDomainReset, via
+// DomainReset). This is the destructive power-cycle a user explicitly asks for with
+// PowerReset: the guest gets no ACPI event and no chance to flush its filesystems,
+// exactly like pressing the reset button on a physical machine. It lives in its own
+// backend method precisely so it can NEVER be reached as a side effect of a Start
+// (see setDomainState's domRunning case).
+//
+// Precondition: the domain must be RUNNING (or BLOCKED, which is "running but waiting
+// on a resource"). libvirt would itself reject a reset on a shut-off domain, but we
+// check first so the caller gets an ErrConflict naming the ACTUAL state rather than an
+// opaque libvirt "operation invalid in this state" error.
+func (b *liveBackend) resetDomain(uuid string) error {
+	l, dom, ok := b.domainHandle(uuid)
+	if !ok {
+		if l == nil {
+			return errNoConn
+		}
+		return vp.ErrNotFound
+	}
+	cur, _, sErr := l.DomainGetState(dom, 0)
+	if sErr != nil {
+		// We refuse to reset blind: without a confirmed running state a DomainReset
+		// could be a no-op or could hard-cycle the wrong thing. Surface the read error.
+		b.fail(sErr)
+		return mapLibvirtErr(sErr)
+	}
+	if s := libvirtState(cur); s != domRunning && s != domBlocked {
+		return fmt.Errorf("%w: cannot reset a domain that is %q; a reset power-cycles a RUNNING guest (start it instead)", vp.ErrConflict, s.raw())
+	}
+	if err := l.DomainReset(dom, 0); err != nil {
 		b.fail(err)
 		return mapLibvirtErr(err)
 	}
@@ -933,21 +1012,47 @@ func (b *liveBackend) guestShutdown(uuid string) (bool, error) {
 	}
 	// 1) Guest-agent driven clean shutdown.
 	if err := l.DomainShutdownFlags(dom, libvirt.DomainShutdownGuestAgent); err == nil {
-		return true, nil
+		if waitDomainStopped(l, dom, 8*time.Second) {
+			return true, nil
+		}
 	}
 	// 2) ACPI power button (works without the agent if the guest has acpid).
 	if err := l.DomainShutdownFlags(dom, libvirt.DomainShutdownAcpiPowerBtn); err == nil {
-		return false, nil
+		if waitDomainStopped(l, dom, 8*time.Second) {
+			return false, nil
+		}
 	}
 	// 3) Plain shutdown (libvirt picks a method), else hard destroy.
 	if err := l.DomainShutdown(dom); err == nil {
-		return false, nil
+		if waitDomainStopped(l, dom, 4*time.Second) {
+			return false, nil
+		}
 	}
 	if err := l.DomainDestroy(dom); err != nil {
 		b.fail(err)
 		return false, mapLibvirtErr(err)
 	}
+	if !waitDomainStopped(l, dom, 2*time.Second) {
+		return false, fmt.Errorf("kvm: domain %q accepted shutdown requests but remained running", dom.Name)
+	}
 	return false, nil
+}
+
+// waitDomainStopped waits for an asynchronous libvirt shutdown request to reach
+// a terminal state. A successful DomainShutdown* RPC only means the request was
+// accepted; returning success before this check creates a false-success task.
+func waitDomainStopped(l *libvirt.Libvirt, dom libvirt.Domain, timeout time.Duration) bool {
+	deadline := time.Now().Add(timeout)
+	for {
+		state, _, err := l.DomainGetState(dom, 0)
+		if err == nil && (libvirtState(state) == domShutoff || libvirtState(state) == domCrashed) {
+			return true
+		}
+		if time.Now().After(deadline) {
+			return false
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
 }
 
 // typedParamString extracts the string value out of a libvirt TypedParamValue
@@ -1069,9 +1174,17 @@ func (b *liveBackend) clusterName() string {
 	return "kvm-live"
 }
 
-// migrate performs a real libvirt migration to a destination URI using the
-// official params-based migrate (DomainMigratePerform3Params). Exposed beyond the
-// libvirtBackend seam for completeness; the provider's MigrateVM uses the model.
+// migrate performs a REAL libvirt migration to a destination libvirtd URI using the
+// official params-based migrate (DomainMigratePerform3Params).
+//
+// It is the OPTIONAL hostMigrator seam (kvm.go), and its presence is how MigrateVM
+// recognizes "a real hypervisor is behind this backend". It is NOT currently reached
+// with a target host id, because that translation does not exist: one libvirt
+// connection == one host (listNodes returns exactly the connected node), libvirt has
+// no cluster object, and the provider therefore has no inventory mapping a logical
+// host id to a peer libvirtd URI. MigrateVM refuses a cross-host request on this
+// backend rather than inventing one — see MigrateVM in kvm.go. Wiring a real
+// cross-host migration means giving the provider that URI, then calling this.
 func (b *liveBackend) migrate(uuid, destURI string, live bool) error {
 	l, dom, ok := b.domainHandle(uuid)
 	if !ok {
@@ -1215,6 +1328,10 @@ func errorAs(err error, target *libvirt.Error) bool {
 
 var _ libvirtBackend = (*liveBackend)(nil)
 var _ extBackend = (*liveBackend)(nil)
+
+// The live backend is the one backend that can perform a genuine libvirt migration,
+// so it is the marker MigrateVM uses to refuse a model-only "migration".
+var _ hostMigrator = (*liveBackend)(nil)
 
 // =============================================================================
 // extension surface (console / network write / storage write) over the REAL

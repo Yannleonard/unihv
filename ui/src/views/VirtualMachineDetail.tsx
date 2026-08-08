@@ -8,6 +8,12 @@
 // "Edit settings" (hardware + options) with Edit affordances opening the
 // existing Reconfigure drawer; Permissions surfaces effective RBAC bindings;
 // Snapshots/Console/Inspect unchanged. Header carries the lifecycle buttons.
+//
+// Capability gating (ADR-002): Monitor and Snapshots read endpoints that return
+// ErrUnsupported -> HTTP 405 on providers lacking CapMetrics / CapSnapshot, so
+// their tabs are greyed out with the reason instead of polling a dead endpoint;
+// Console is omitted outright when its gate is closed. Every Edit affordance in
+// Configure carries the gate of the mutation it opens (reconfigure vs hot-plug).
 
 import { useMemo, useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
@@ -28,7 +34,16 @@ import { StatsChart } from "../components/StatsChart";
 import { ResourceGauge } from "../components/ResourceGauge";
 import { ConsolePanel } from "../components/ConsolePanel";
 import { InspectTab } from "./workload/InspectTab";
-import { gateVMAction, gateVMConsole, gateVMHotPlug, gateVMDiskResize, gateVMGuestAgent } from "../lib/rbac";
+import {
+  gateVMAction,
+  gateVMConsole,
+  gateVMHotPlug,
+  gateVMDiskResize,
+  gateVMGuestAgent,
+  gateVMMetrics,
+  gateVMSnapshotList,
+  type GateResult,
+} from "../lib/rbac";
 import { formatBytes, formatDateTime, shortId, timeAgo, humanizeAction } from "../lib/format";
 import {
   IconVM,
@@ -100,13 +115,30 @@ export function VirtualMachineDetail() {
   // The graphical console tab is shown only when the provider exposes a console
   // AND the user holds vm.console (same gate as the old modal button).
   const consoleGate = gateVMConsole(caps, permissions);
+  // Monitor calls GetMetrics on a 10s poll: without CapMetrics that is an HTTP 405
+  // every 10 seconds behind a chart that can never draw. Grey the tab out with the
+  // reason instead — and stop the Summary gauges from polling too (see below).
+  const metricsGate = gateVMMetrics(caps, permissions);
+  // Snapshots LISTING needs the provider's snapshot capability (ListSnapshots
+  // returns ErrUnsupported -> 405 otherwise). The create/revert/delete actions
+  // inside the panel keep their own gateVMAction("snapshot") gates on top.
+  const snapshotsGate = gateVMSnapshotList(caps, permissions);
+  // VMActions renders its "Manage Snapshots" menu entry whenever this handler is
+  // supplied and hard-codes that entry's gate open, so withhold the handler rather
+  // than offering a jump to a tab whose list endpoint answers 405 (same shape as
+  // onConsole below).
+  const manageSnapshots = snapshotsGate.allowed ? () => setTab("snapshots") : undefined;
 
-  const tabs: { key: TabKey; label: string; icon: JSX.Element }[] = [
+  // A tab carrying a closed `gate` is rendered greyed-out with the reason as its
+  // tooltip (ADR-002 grey-out-before-click), never hidden-then-405. Console is the
+  // exception: it is omitted entirely, since a console the provider cannot serve
+  // has nothing to show and the Summary vignette already explains its absence.
+  const tabs: { key: TabKey; label: string; icon: JSX.Element; gate?: GateResult }[] = [
     { key: "summary", label: "Summary", icon: <IconDashboard size={15} /> },
-    { key: "monitor", label: "Monitor", icon: <IconStats size={15} /> },
+    { key: "monitor", label: "Monitor", icon: <IconStats size={15} />, gate: metricsGate },
     { key: "configure", label: "Configure", icon: <IconEdit size={15} /> },
     { key: "permissions", label: "Permissions", icon: <IconShield size={15} /> },
-    { key: "snapshots", label: "Snapshots", icon: <IconSnapshot size={15} /> },
+    { key: "snapshots", label: "Snapshots", icon: <IconSnapshot size={15} />, gate: snapshotsGate },
     ...(consoleGate.allowed
       ? [{ key: "console" as const, label: "Console", icon: <IconConsole size={15} /> }]
       : []),
@@ -142,7 +174,7 @@ export function VirtualMachineDetail() {
             size="md"
             onPower={actions.runPower}
             onSnapshot={actions.triggerSnapshot}
-            onManageSnapshots={() => setTab("snapshots")}
+            onManageSnapshots={manageSnapshots}
             onClone={actions.triggerClone}
             onReconfigure={actions.triggerReconfigure}
             onMigrate={actions.triggerMigrate}
@@ -159,14 +191,23 @@ export function VirtualMachineDetail() {
       />
 
       <div className="tabs">
-        {tabs.map((t) => (
-          <button key={t.key} className={`tab${tab === t.key ? " active" : ""}`} onClick={() => setTab(t.key)}>
-            <span className="row" style={{ gap: 6 }}>
-              {t.icon}
-              {t.label}
-            </span>
-          </button>
-        ))}
+        {tabs.map((t) => {
+          const blocked = !!t.gate && !t.gate.allowed;
+          return (
+            <button
+              key={t.key}
+              className={`tab${tab === t.key ? " active" : ""}`}
+              disabled={blocked}
+              title={blocked ? t.gate!.reason : undefined}
+              onClick={() => setTab(t.key)}
+            >
+              <span className="row" style={{ gap: 6 }}>
+                {t.icon}
+                {t.label}
+              </span>
+            </button>
+          );
+        })}
       </div>
 
       <div>
@@ -176,6 +217,7 @@ export function VirtualMachineDetail() {
             vmId={vmId}
             detail={detail}
             guestAgent={gateVMGuestAgent(caps, permissions)}
+            metricsAllowed={metricsGate.allowed}
             consoleAllowed={consoleGate.allowed}
             onLaunchConsole={() => setTab("console")}
             hotPlug={gateVMHotPlug(caps, permissions)}
@@ -184,7 +226,9 @@ export function VirtualMachineDetail() {
             detachBusyId={actions.detachBusyId}
           />
         )}
-        {tab === "snapshots" && (
+        {/* Both panels are mounted only when their gate is open, so no query fires
+            against an endpoint the provider answers with 405. */}
+        {tab === "snapshots" && snapshotsGate.allowed && (
           <SnapshotsPanel
             pid={pid}
             vmId={vmId}
@@ -194,10 +238,11 @@ export function VirtualMachineDetail() {
             onDelete={(snap) => actions.triggerDeleteSnapshot(detail, snap)}
           />
         )}
-        {tab === "monitor" && <MetricsPanel pid={pid} vmId={vmId} detail={detail} />}
+        {tab === "monitor" && metricsGate.allowed && <MetricsPanel pid={pid} vmId={vmId} detail={detail} />}
         {tab === "configure" && (
           <ConfigurePanel
             detail={detail}
+            reconfigure={gateVMAction("reconfigure", caps, permissions)}
             hotPlug={gateVMHotPlug(caps, permissions)}
             diskResize={gateVMDiskResize(caps, permissions)}
             onReconfigure={() => actions.triggerReconfigure(detail)}
@@ -209,7 +254,7 @@ export function VirtualMachineDetail() {
         )}
         {tab === "permissions" && <PermissionsPanel detail={detail} />}
         {/* Mounted only when active so no console socket opens in the background. */}
-        {tab === "console" && consoleGate.allowed && <ConsolePanel pid={pid} vmId={vmId} />}
+        {tab === "console" && consoleGate.allowed && <ConsolePanel pid={pid} vmId={vmId} native={caps?.includes("native_console") ?? false} />}
         {tab === "inspect" && <InspectTab raw={detail.raw} />}
       </div>
 
@@ -230,6 +275,7 @@ function VMSummary({
   vmId,
   detail,
   guestAgent,
+  metricsAllowed,
   consoleAllowed,
   onLaunchConsole,
   hotPlug,
@@ -241,6 +287,7 @@ function VMSummary({
   vmId: string;
   detail: import("../lib/types").VMDetail;
   guestAgent: import("../lib/rbac").GateResult;
+  metricsAllowed: boolean;
   consoleAllowed: boolean;
   onLaunchConsole: () => void;
   hotPlug: import("../lib/rbac").GateResult;
@@ -261,14 +308,18 @@ function VMSummary({
   // Prefer the live guest-agent IPs; fall back to the normalized VMDetail list.
   const guestIps = guest?.ipAddresses?.length ? guest.ipAddresses : detail.ipAddresses ?? [];
 
-  // Latest metrics sample drives the CPU + memory gauges (best-effort: 0 if none).
-  const metricsQ = useVMMetrics(pid, vmId);
+  // Latest metrics sample drives the CPU + memory gauges. Only queried when the
+  // provider advertises CapMetrics — GetMetrics returns ErrUnsupported (405)
+  // otherwise, and this query polls every 10s. With no sample we say so rather
+  // than drawing a 0% gauge, which would assert an idle VM we never measured.
+  const metricsQ = useVMMetrics(pid, vmId, metricsAllowed);
   const samples = metricsQ.data?.samples ?? [];
   const last = samples.length ? samples[samples.length - 1] : undefined;
+  const measured = !!last;
   const cpuPct = last?.cpuPercent ?? 0;
   const memUsed = last?.memUsageBytes ?? 0;
   const memCap = last?.memLimitBytes && last.memLimitBytes > 0 ? last.memLimitBytes : detail.memoryMb * 1024 * 1024;
-  const memPct = memCap > 0 ? (memUsed / memCap) * 100 : 0;
+  const memPct = measured && memCap > 0 ? (memUsed / memCap) * 100 : 0;
 
   // Storage gauge from the sum of disk capacities (used/free are not reported per
   // disk, so we show provisioned capacity as the gauge total — honest and useful).
@@ -438,8 +489,14 @@ function VMSummary({
               <ResourceGauge
                 label="CPU"
                 icon={<IconCpu size={15} />}
-                percent={cpuPct}
-                usedLabel={`${cpuPct.toFixed(0)}% used`}
+                percent={measured ? cpuPct : 0}
+                usedLabel={
+                  measured
+                    ? `${cpuPct.toFixed(0)}% used`
+                    : metricsAllowed
+                      ? "no sample yet"
+                      : "not reported"
+                }
                 capacityLabel={`${detail.vcpus} vCPU`}
                 baseColor="var(--accent)"
               />
@@ -447,7 +504,13 @@ function VMSummary({
                 label="Memory"
                 icon={<IconMemory size={15} />}
                 percent={memPct}
-                usedLabel={`${formatBytes(memUsed, 0)} used`}
+                usedLabel={
+                  measured
+                    ? `${formatBytes(memUsed, 0)} used`
+                    : metricsAllowed
+                      ? "no sample yet"
+                      : "not reported"
+                }
                 capacityLabel={`${formatBytes(memCap, 0)} total`}
                 baseColor="var(--success)"
               />
@@ -955,6 +1018,7 @@ function VMEventsCard({ detail }: { detail: VMDetail }) {
 
 function ConfigurePanel({
   detail,
+  reconfigure,
   hotPlug,
   diskResize,
   onReconfigure,
@@ -964,6 +1028,7 @@ function ConfigurePanel({
   onResizeDisk,
 }: {
   detail: VMDetail;
+  reconfigure: import("../lib/rbac").GateResult;
   hotPlug: import("../lib/rbac").GateResult;
   diskResize?: import("../lib/rbac").GateResult;
   onReconfigure: () => void;
@@ -1022,16 +1087,26 @@ function ConfigurePanel({
     { key: "connected", header: "Connected", cell: (n) => <span className="text-xs">{n.connected ? "Yes" : "No"}</span> },
   ];
 
-  const editBtn = (label: string, onClick: () => void, gated = false) =>
-    gated && !hotPlug.allowed ? (
-      <ActionButton size="sm" variant="ghost" disabled tooltip={hotPlug.reason}>
-        <IconEdit size={14} /> {label}
-      </ActionButton>
-    ) : (
-      <ActionButton size="sm" variant="ghost" onClick={onClick}>
-        <IconEdit size={14} /> {label}
-      </ActionButton>
-    );
+  // Every Edit affordance in this panel takes its gate EXPLICITLY. The previous
+  // `gated = false` shorthand defaulted to ungated and, when set, always tested
+  // hot-plug — so the two "Edit Settings" buttons stayed enabled on providers
+  // without CapReconfigureVM (a 405 on click) while the header button in
+  // VMActions.tsx was correctly gated on gateVMAction("reconfigure").
+  const editBtn = (label: string, onClick: () => void, gate: import("../lib/rbac").GateResult) => (
+    <CapabilityGate gate={gate}>
+      {(allowed, reason) => (
+        <ActionButton
+          size="sm"
+          variant="ghost"
+          disabled={!allowed}
+          tooltip={allowed ? undefined : reason}
+          onClick={onClick}
+        >
+          <IconEdit size={14} /> {label}
+        </ActionButton>
+      )}
+    </CapabilityGate>
+  );
 
   return (
     <div className="col" style={{ gap: "var(--sp-5)" }}>
@@ -1039,7 +1114,7 @@ function ConfigurePanel({
       <div className="card">
         <div className="card-header">
           <span className="card-title">VM Hardware</span>
-          {editBtn("Edit Settings", onReconfigure)}
+          {editBtn("Edit Settings", onReconfigure, reconfigure)}
         </div>
         <div className="card-body">
           <dl className="dl">
@@ -1061,7 +1136,7 @@ function ConfigurePanel({
           <span className="card-title">Hard disks</span>
           <span className="row" style={{ gap: "var(--sp-2)" }}>
             <span className="text-xs muted">{disks.length}</span>
-            {editBtn("Add disk", onAddDisk, true)}
+            {editBtn("Add disk", onAddDisk, hotPlug)}
           </span>
         </div>
         <div className="card-body" style={{ padding: 0 }}>
@@ -1075,7 +1150,7 @@ function ConfigurePanel({
           <span className="card-title">Network adapters</span>
           <span className="row" style={{ gap: "var(--sp-2)" }}>
             <span className="text-xs muted">{nics.length}</span>
-            {editBtn("Add adapter", onAddNic, true)}
+            {editBtn("Add adapter", onAddNic, hotPlug)}
           </span>
         </div>
         <div className="card-body" style={{ padding: 0 }}>
@@ -1087,7 +1162,7 @@ function ConfigurePanel({
       <div className="card">
         <div className="card-header">
           <span className="card-title">VM Options</span>
-          {editBtn("Edit Settings", onReconfigure)}
+          {editBtn("Edit Settings", onReconfigure, reconfigure)}
         </div>
         <div className="card-body">
           <dl className="dl">
@@ -1102,7 +1177,7 @@ function ConfigurePanel({
             <dt>Boot order</dt>
             <dd className="text-sm muted">Disk → Network (hypervisor default)</dd>
             <dt><span className="row" style={{ gap: 6 }}><IconDisc size={14} /> Boot ISO</span></dt>
-            <dd>{editBtn("Mount ISO", onMountIso, true)}</dd>
+            <dd>{editBtn("Mount ISO", onMountIso, hotPlug)}</dd>
           </dl>
         </div>
       </div>

@@ -17,11 +17,18 @@ import (
 
 // FullCaps is the realistic libvirt/KVM capability set. libvirt/QEMU supports the
 // entire contract: inventory reads, full lifecycle, snapshots/revert, clone
-// (virt-clone), migration (virDomainMigrate), disk export for V2V (qemu-img),
-// per-domain metrics and the event stream. KVM has no NATIVE cluster object, but
-// this provider models ONE logical cluster grouping its hosts, so it legitimately
-// declares CapListClusters + CapClusterTopology + CapNodeState (see D-005 / prompt
-// item 4). All bits are therefore set.
+// (virt-clone), migration, disk export for V2V (qemu-img), per-domain metrics and the
+// event stream. KVM has no NATIVE cluster object, but this provider models ONE
+// logical cluster grouping its hosts, so it legitimately declares CapListClusters +
+// CapClusterTopology + CapNodeState (see D-005 / prompt item 4). All bits are
+// therefore set.
+//
+// CapMigrate caveat: the bit is REAL for the in-memory backend (where moving a domain
+// between the modelled hosts is the whole system of record) and for the degenerate
+// "migrate to the host it is already on" case. A CROSS-HOST migration against a real
+// libvirtd is NOT wired — the provider cannot resolve a peer libvirtd URI from a
+// logical host id — and MigrateVM returns a clear error there instead of pretending.
+// See MigrateVM.
 const FullCaps = vp.CapListHosts | vp.CapListVMs | vp.CapGetVM | vp.CapListClusters |
 	vp.CapListStorage | vp.CapListNetworks | vp.CapCreateVM | vp.CapPowerStart |
 	vp.CapPowerStop | vp.CapPowerReset | vp.CapPowerSuspend | vp.CapDeleteVM |
@@ -56,7 +63,15 @@ type libvirtBackend interface {
 	// returns nil.
 	defineDomain(d *libvirtDomain) error // create/define a new domain
 	undefineDomain(uuid string) error    // delete a domain
+	// setDomainState drives the domain TOWARD state s. Requesting the state a domain
+	// is already in is a no-op success — in particular a start on a running domain
+	// must NOT reset it (see resetDomain).
 	setDomainState(uuid string, s libvirtState) error
+	// resetDomain hard power-cycles a RUNNING domain (virDomainReset). It is separate
+	// from setDomainState because it is destructive: the guest gets no ACPI event and
+	// no filesystem flush, so it must only ever run when the caller explicitly asked
+	// for a reset. Returns ErrConflict when the domain is not running.
+	resetDomain(uuid string) error
 	// reconfigureDomain applies a vCPU and/or memory change to the persistent
 	// (CONFIG) definition and, when the domain is live, to the running instance.
 	// vcpus / memMB are nil when that field is unchanged.
@@ -80,6 +95,14 @@ type libvirtBackend interface {
 
 	// identity
 	clusterName() string
+}
+
+// inventoryErrorBackend is implemented by live transports whose legacy backend
+// seam cannot return read errors directly. It prevents an RPC failure from being
+// presented to API callers as a successful empty inventory. The simulator does
+// not implement it because its in-memory reads cannot fail.
+type inventoryErrorBackend interface {
+	inventoryError() error
 }
 
 // extBackend is the OPTIONAL extension seam a libvirtBackend may also satisfy to
@@ -254,6 +277,11 @@ func (p *Provider) ListVMs(ctx context.Context, opts vp.ListOptions) ([]vp.VM, e
 		return nil, vp.ErrUnsupported
 	}
 	doms := p.backend.listDomains()
+	if reporter, ok := p.backend.(inventoryErrorBackend); ok {
+		if err := reporter.inventoryError(); err != nil {
+			return nil, fmt.Errorf("kvm: list virtual machines: %w", err)
+		}
+	}
 	out := make([]vp.VM, 0, len(doms))
 	for _, d := range doms {
 		v := p.normalizeDomain(d)
@@ -441,9 +469,19 @@ func (p *Provider) PowerOp(ctx context.Context, vmID string, op vp.PowerOp) (*vp
 	}
 	var err error
 	switch op {
-	case vp.PowerStart, vp.PowerResume, vp.PowerReset:
-		// start: shutoff->running; resume: paused->running; reset: hard reboot.
+	case vp.PowerStart, vp.PowerResume:
+		// start: shutoff->running (DomainCreate); resume: paused->running
+		// (DomainResume) or pmsuspended->running (DomainPmWakeup). A start/resume on a
+		// domain that is ALREADY running is a no-op success: it is in the requested
+		// state. It must NOT be silently upgraded to a reset — that would hard
+		// power-cycle a live guest and report it as a successful start.
 		err = p.backend.setDomainState(vmID, domRunning)
+	case vp.PowerReset:
+		// reset: a REAL hard power-cycle (virDomainReset) of a RUNNING domain, with no
+		// ACPI event and no filesystem flush. It has its own backend call so it can
+		// only ever happen when the caller explicitly asked for it. Resetting a
+		// non-running domain is a conflict, not an implicit start.
+		err = p.backend.resetDomain(vmID)
 	case vp.PowerStop:
 		// Graceful shutdown: prefer the qemu-guest-agent path (clean OS shutdown)
 		// when the live backend + CapGuestAgent are available, falling back to ACPI
@@ -693,6 +731,29 @@ func cpuTopologyVCPUs(c *vp.CPUSpec) int {
 
 // --- migration ---
 
+// hostMigrator is the OPTIONAL seam a libvirtBackend satisfies when it is backed by a
+// REAL libvirtd connection capable of a genuine domain migration
+// (DomainMigratePerform3Params). Its presence is how MigrateVM distinguishes the two
+// worlds it can be called in:
+//
+//   - backend does NOT implement it (the in-memory sim): the model IS the system of
+//     record, so re-pointing the domain's HostID genuinely moves it.
+//   - backend DOES implement it (liveBackend): a real hypervisor is behind this, and
+//     re-pointing a struct field would report a migration that never happened.
+type hostMigrator interface {
+	migrate(uuid, destURI string, live bool) error
+}
+
+// MigrateVM moves a domain to targetHost.
+//
+// Honest behaviour on a REAL libvirt connection: one libvirt connection == one host
+// (liveBackend.listNodes returns exactly the connected node), so the only target that
+// resolves is the host the domain is already on — which is a genuine no-op and is
+// reported as such. A cross-host request cannot be honoured because libvirt migration
+// needs a destination libvirtd URI (qemu+ssh://…/system) and the provider has no
+// inventory mapping a logical host id to a peer libvirtd endpoint. Rather than
+// silently rewriting the in-memory HostID and calling that a migration, we return a
+// clear error saying the wiring does not exist.
 func (p *Provider) MigrateVM(ctx context.Context, vmID, targetHost string, opts vp.MigrateOptions) (*vp.Task, error) {
 	if !p.caps.Has(vp.CapMigrate) {
 		return nil, vp.ErrUnsupported
@@ -704,6 +765,18 @@ func (p *Provider) MigrateVM(ctx context.Context, vmID, targetHost string, opts 
 	if _, ok := p.backend.getNode(targetHost); !ok {
 		return nil, vp.ErrInvalidSpec
 	}
+	// Already on the requested host: nothing to move, and saying so is the truth.
+	if d.HostID == targetHost {
+		t := p.finishTask("migrate", vmID)
+		t.Message = fmt.Sprintf("already on host %s; no migration performed", targetHost)
+		return t, nil
+	}
+	if _, live := p.backend.(hostMigrator); live {
+		return nil, fmt.Errorf("%w: cross-host migration is not wired for libvirt — no destination libvirtd URI is known for host %q (one libvirt connection manages one host)", vp.ErrUnsupported, targetHost)
+	}
+	// In-memory (sim) backend ONLY: the model is the system of record, so this IS the
+	// move. Unreachable once a real libvirt connection is attached (that backend
+	// implements hostMigrator and was rejected above).
 	d.HostID = targetHost
 	return p.finishTask("migrate", vmID), nil
 }

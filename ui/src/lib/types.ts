@@ -1117,10 +1117,35 @@ export interface HvConnInput {
   enabled?: boolean;
 }
 
+export type HyperVAgentStatus = "connected" | "disconnected" | "revoked";
+
+export interface HyperVAgent {
+  id: string;
+  name: string;
+  certFingerprint: string;
+  certExpiresAt: number;
+  status: HyperVAgentStatus;
+  version?: string;
+  capabilities: string;
+  lastSeenAt?: number;
+  lastError?: string;
+  revokedAt?: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface HyperVAgentEnrollment {
+  agentId: string;
+  token: string;
+  url: string;
+  expiresAt: string;
+  caCert: string;
+}
+
 // StorageBackendType selects which pluggable storage backend a row targets:
-// SAN/NAS (nfs|iscsi|smb, realized as a libvirt pool) or a cloud object store
-// (azureblob|s3, for images/ISO/backups).
-export type StorageBackendType = "nfs" | "iscsi" | "smb" | "azureblob" | "s3";
+// Local filesystem, SAN/NAS (nfs|iscsi|smb, realized as a libvirt pool), or a
+// cloud object store (azureblob|s3, for images/ISO/backups).
+export type StorageBackendType = "local" | "nfs" | "iscsi" | "smb" | "azureblob" | "s3";
 
 // StorageBackendStatus reflects the last connectivity probe result.
 export type StorageBackendStatus = "pending" | "connected" | "error";
@@ -1188,8 +1213,10 @@ export type VMCapability =
   | "metrics"
   | "events"
   | "console"
+  | "native_console"
   | "network_write"
   | "storage_write"
+  | "shared_iso" // provider pulls a shared ISO itself (Hyper-V agent); NOT storage_write
   | "hotplug"
   | "disk_resize"
   | "guest_agent"
@@ -1253,6 +1280,26 @@ export interface VMProvider {
   id: string;
   kind: string;
   capabilities: VMCapability[];
+}
+
+export interface ISOReplica {
+  isoId: string;
+  providerId: string;
+  storageId: string;
+  volumeId?: string;
+  nativePath?: string;
+  status: "syncing" | "ready" | "error";
+  lastError?: string;
+  updatedAt: number;
+}
+
+export interface ISOArtifact {
+  id: string;
+  name: string;
+  sizeBytes: number;
+  sha256: string;
+  createdAt: number;
+  replicas: ISOReplica[];
 }
 
 // One snapshot in a VM's snapshot tree (matches vprovider.Snapshot).

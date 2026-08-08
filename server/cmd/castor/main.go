@@ -11,15 +11,18 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
 
+	"github.com/gtek-it/castor/server/internal/agentgateway"
 	"github.com/gtek-it/castor/server/internal/api"
 	"github.com/gtek-it/castor/server/internal/authz"
 	"github.com/gtek-it/castor/server/internal/cache"
@@ -31,6 +34,7 @@ import (
 	"github.com/gtek-it/castor/server/internal/store"
 	"github.com/gtek-it/castor/server/internal/version"
 	"github.com/gtek-it/castor/server/internal/vprovider"
+	"github.com/gtek-it/castor/server/internal/vprovider/hypervagent"
 )
 
 func main() {
@@ -196,11 +200,73 @@ func run() error {
 	}
 	guard := authz.NewGuard(st, selfID, selfResolved)
 
+	// The native Hyper-V agent gateway is opt-in and uses its own TLS 1.3 mTLS
+	// listener. Its PKI is generated on durable storage; client private keys are
+	// always generated on Windows and never cross this process.
+	agentManager, err := agentgateway.New(cfg, st)
+	if err != nil {
+		return err
+	}
+	var agentGateway *agentgateway.Gateway
+	if agentManager != nil {
+		agentGateway, err = agentManager.NewGateway()
+		if err != nil {
+			return err
+		}
+		// An agent provider exists for exactly as long as its mTLS session does.
+		// Register on connect, DEREGISTER on disconnect: a provider left behind
+		// after the agent drops is a ghost — it stays in GET /vm/providers, it
+		// silently loses its console capability bits (Capabilities() consults the
+		// live session), and every read against it fails. The UI must stop
+		// offering a host that is not there rather than offer it and error.
+		agentGateway.SetOnConnect(func(agentID string) {
+			vreg.Register(hypervagent.New(agentID, agentGateway))
+			log.Printf("castor: Hyper-V agent %s connected; hypervisor provider registered", short(agentID))
+		})
+		// The id keeps meaning something after deregistration: api.resolveVMProvider
+		// looks it up in hyperv_agents and answers 503 "agent disconnected" rather
+		// than a bare 404, so the operator is told the truth about their host.
+		agentGateway.SetOnDisconnect(func(agentID string) {
+			p, ok := vreg.Deregister(agentID)
+			if !ok {
+				return
+			}
+			if cerr := p.Close(); cerr != nil {
+				log.Printf("castor: Hyper-V agent %s provider close: %v", short(agentID), cerr)
+			}
+			log.Printf("castor: Hyper-V agent %s disconnected; hypervisor provider deregistered", short(agentID))
+		})
+		agentGateway.SetISOOpener(func(ctx context.Context, id string) (*store.ISOArtifact, io.ReadCloser, error) {
+			a, err := st.GetISOArtifact(ctx, id)
+			if err != nil {
+				return nil, nil, err
+			}
+			root := filepath.Dir(cfg.DBPath)
+			if root == "" || root == "." {
+				root = "/data"
+			}
+			f, err := os.Open(filepath.Join(root, "iso-library", a.FileName))
+			if err != nil {
+				return nil, nil, err
+			}
+			return a, f, nil
+		})
+	}
+
 	// 6. API server + router (REST + WS + embedded UI).
 	apiServer := api.NewServer(cfg, st, azDeps, guard, mgr, reg, vreg)
+	apiServer.SetAgentManager(agentManager)
 	// Connect + register all enabled persisted hypervisor connections (real
 	// providers: KVM/libvirt, Hyper-V/WMI, ESXi/govmomi, Xen/XAPI). Best-effort.
 	apiServer.LoadHypervisorConnections(rootCtx)
+	// Connect + register all persisted container endpoints (remote Docker TCP+TLS /
+	// SSH / Kubernetes kubeconfig multi-cluster). Best-effort — mirrors the
+	// hypervisor connection loader above.
+	apiServer.LoadContainerEndpoints(rootCtx)
+	// Connect + register all persisted enterprise storage backends (TrueNAS / NetApp /
+	// Ceph) and physical network devices (OVS / HAProxy / switches). Best-effort.
+	apiServer.LoadStorageEnterpriseBackends(rootCtx)
+	apiServer.LoadNetworkDevices(rootCtx)
 	// Start the cross-hypervisor replication (DR) engine and resume enabled policies
 	// (scheduled V2V cycles + RPO tracking). After connections so providers exist.
 	apiServer.LoadReplicationPolicies(rootCtx)
@@ -225,13 +291,20 @@ func run() error {
 	// Background session housekeeping.
 	go runSessionGC(rootCtx, st)
 
-	errCh := make(chan error, 1)
+	errCh := make(chan error, 2)
 	go func() {
 		log.Printf("castor: listening on %s", cfg.HTTPAddr)
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err
 		}
 	}()
+	if agentGateway != nil {
+		go func() {
+			if err := agentGateway.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				errCh <- err
+			}
+		}()
+	}
 
 	select {
 	case <-rootCtx.Done():
@@ -246,6 +319,11 @@ func run() error {
 	if err := srv.Shutdown(shutdownCtx); err != nil {
 		log.Printf("castor: graceful shutdown error: %v", err)
 		_ = srv.Close()
+	}
+	if agentGateway != nil {
+		if err := agentGateway.Shutdown(shutdownCtx); err != nil {
+			log.Printf("castor: agent gateway graceful shutdown error: %v", err)
+		}
 	}
 	log.Printf("castor: stopped")
 	return nil

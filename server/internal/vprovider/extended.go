@@ -385,6 +385,15 @@ const (
 	// conflated the two capabilities — a provider advertising one appeared to
 	// advertise the other. Keep this the highest bit so it never collides.
 	CapNativeConsole CapabilityMatrix = 1 << 45
+	// CapSharedISO declares that the provider can materialize a shared ISO on its own
+	// (SharedISOProvider) instead of having the API stream an io.Reader into it.
+	// It is DELIBERATELY separate from CapStorageWrite: an outbound Hyper-V agent can
+	// pull an ISO by id over the mTLS gateway and verify its digest without
+	// implementing any of ListVolumes/CreateVolume/DeleteVolume/UploadISO. Gating ISO
+	// sync on CapStorageWrite conflated the two and silently disabled a real, working
+	// feature the day the agent provider stopped advertising a storage bit it never
+	// honoured.
+	CapSharedISO CapabilityMatrix = 1 << 46
 )
 
 // extTokens maps the extension capability bits to wire tokens (appended to the
@@ -395,6 +404,7 @@ var extTokens = []struct {
 }{
 	{CapConsole, "console"},
 	{CapNativeConsole, "native_console"},
+	{CapSharedISO, "shared_iso"},
 	{CapNetworkWrite, "network_write"},
 	{CapStorageWrite, "storage_write"},
 	{CapHotPlug, "hotplug"},

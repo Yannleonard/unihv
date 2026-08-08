@@ -58,6 +58,13 @@ type liveBackend struct {
 	lastErr  error
 }
 
+// LiveCaps is FullCaps plus the extension capability bits the REAL XAPI backend
+// fulfils: storage/ISO write (VDI.create/destroy + HTTP import) and network write
+// (network.create/destroy). The sim-backed xen.New keeps plain FullCaps (no
+// extBackend behind it), so the default provider does NOT advertise these bits and
+// the extension methods return ErrUnsupported.
+const LiveCaps = FullCaps | vp.CapStorageWrite | vp.CapNetworkWrite
+
 // NewLive constructs a Provider backed by a REAL XAPI session. endpoint is the pool
 // master URL ("https://xcp-master.example.com" or with a trailing "/"); user/pass are
 // the XAPI credentials; insecure skips TLS verification (lab/self-signed certs).
@@ -66,7 +73,9 @@ func NewLive(id, endpoint, user, pass string, insecure bool, opts ...Option) (*P
 	if err != nil {
 		return nil, err
 	}
-	opts = append(opts, WithBackend(be))
+	// The live XAPI backend services the storage/network extension contract
+	// (VDI.create/destroy, network.create/destroy), so advertise LiveCaps.
+	opts = append(opts, WithBackend(be), WithCaps(LiveCaps))
 	return New(id, opts...), nil
 }
 
@@ -184,13 +193,22 @@ func (b *liveBackend) close() error {
 	return nil
 }
 
-// callSession invokes an XAPI method whose FIRST argument is the session ref.
+// callSession invokes an XAPI method whose FIRST argument is the session ref. It
+// carries no caller context (the seam methods it serves have none), so the request
+// is bound to the http.Client timeout only.
 func (b *liveBackend) callSession(method string, rest ...xmlrpcValue) (*xmlrpcValue, error) {
+	return b.callSessionCtx(context.Background(), method, rest...)
+}
+
+// callSessionCtx is callSession bound to a caller context, so an API cancellation
+// aborts the in-flight XML-RPC request. Used by the seam methods that DO receive a
+// ctx (migrateVM, resetVM).
+func (b *liveBackend) callSessionCtx(ctx context.Context, method string, rest ...xmlrpcValue) (*xmlrpcValue, error) {
 	b.mu.RLock()
 	sess := b.session
 	b.mu.RUnlock()
 	args := append([]xmlrpcValue{xmlrpcString(sess)}, rest...)
-	return b.call(method, args...)
+	return b.callCtx(ctx, method, args...)
 }
 
 // --- inventory (*.get_all_records) ---
@@ -416,12 +434,62 @@ func (b *liveBackend) setCurrentSnapshot(ref, snapID string) bool {
 	return true
 }
 
-// migrate performs a real XenMotion via VM.pool_migrate(vm, host, options). Exposed
-// beyond the xapiBackend seam for completeness; the provider's MigrateVM updates the
-// model and may call this.
-func (b *liveBackend) migrate(ref, targetHost string) error {
-	opts := xmlrpcStruct(map[string]xmlrpcValue{"live": xmlrpcString("true")})
-	if _, err := b.callSession("VM.pool_migrate", xmlrpcString(ref), xmlrpcString(targetHost), opts); err != nil {
+// --- optional seams consumed by the Provider (migration / reset) ---
+
+// migrateBackend is the OPTIONAL seam an xapiBackend may satisfy to perform a REAL
+// XenMotion. The live XML-RPC backend implements it; the simBackend does NOT, so
+// Provider.MigrateVM re-places the VM inside the in-memory model for the sim and
+// takes this transport for anything live. It is declared with an error return
+// precisely because the core xapiBackend seam has none: a migration that fails must
+// be able to say so.
+type migrateBackend interface {
+	// migrateVM moves vmID onto targetHost (a host opaque ref). A transport error or
+	// XAPI Failure surfaces as a mapped contract sentinel — never a fabricated
+	// success.
+	migrateVM(ctx context.Context, vmID, targetHost string, opts vp.MigrateOptions) error
+}
+
+// resetBackend is the OPTIONAL seam an xapiBackend may satisfy to perform a REAL
+// hard power-cycle (VM.hard_reboot). The live XML-RPC backend implements it; the
+// simBackend does NOT, so Provider.PowerOp(PowerReset) only touches the in-memory
+// model for the sim and takes this transport for anything live.
+type resetBackend interface {
+	// resetVM hard-reboots vmID. The caller has already verified the VM is Running
+	// (XAPI faults with VM_BAD_POWER_STATE otherwise).
+	resetVM(ctx context.Context, vmID string) error
+}
+
+// migrateVM performs a REAL XenMotion via VM.pool_migrate(vm, host, options). It
+// satisfies the migrateBackend seam consumed by Provider.MigrateVM.
+//
+// opts.Live is passed straight into XAPI's own "live" option key — the exact knob
+// `xe vm-migrate live=…` sets — so XAPI, not this code, decides the mechanics. We
+// make no claim about them.
+//
+// opts.TargetStorage is REFUSED rather than ignored: moving a VM's VDIs to another
+// SR is VM.migrate_send (storage XenMotion), which needs a full VDI/VIF destination
+// map and a network receive-token from the destination host. That transport is not
+// implemented here, and pool_migrate cannot change SR — silently migrating the VM
+// while leaving its disks on the old SR would be a fake success.
+func (b *liveBackend) migrateVM(ctx context.Context, vmID, targetHost string, opts vp.MigrateOptions) error {
+	if strings.TrimSpace(opts.TargetStorage) != "" {
+		return fmt.Errorf("%w: xen storage migration needs VM.migrate_send (not implemented); VM.pool_migrate cannot change SR",
+			vp.ErrUnsupported)
+	}
+	xopts := xmlrpcStruct(map[string]xmlrpcValue{"live": xmlrpcString(strconv.FormatBool(opts.Live))})
+	if _, err := b.callSessionCtx(ctx, "VM.pool_migrate",
+		xmlrpcString(vmID), xmlrpcString(targetHost), xopts); err != nil {
+		return mapXapiErr(err)
+	}
+	return nil
+}
+
+// resetVM performs a REAL hard power-cycle via VM.hard_reboot (the API behind
+// `xe vm-reboot --force`). It satisfies the resetBackend seam consumed by
+// Provider.PowerOp. An XAPI Failure (typically VM_BAD_POWER_STATE on a VM that is
+// not Running) surfaces as a mapped contract sentinel — never a fabricated success.
+func (b *liveBackend) resetVM(ctx context.Context, vmID string) error {
+	if _, err := b.callSessionCtx(ctx, "VM.hard_reboot", xmlrpcString(vmID)); err != nil {
 		return mapXapiErr(err)
 	}
 	return nil
@@ -500,11 +568,17 @@ func (b *liveBackend) exportStream(ctx context.Context, vmUUID string) (io.ReadC
 // call POSTs an XML-RPC methodCall to the XAPI endpoint and returns the decoded XAPI
 // response value (the inner value of the {Status,Value} struct), or an *xapiFault.
 func (b *liveBackend) call(method string, params ...xmlrpcValue) (*xmlrpcValue, error) {
+	return b.callCtx(context.Background(), method, params...)
+}
+
+// callCtx is call bound to a caller context so an API cancellation aborts the
+// in-flight request.
+func (b *liveBackend) callCtx(ctx context.Context, method string, params ...xmlrpcValue) (*xmlrpcValue, error) {
 	body, err := encodeMethodCall(method, params)
 	if err != nil {
 		return nil, err
 	}
-	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, b.url, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, b.url, bytes.NewReader(body))
 	if err != nil {
 		return nil, err
 	}
@@ -524,4 +598,10 @@ func (b *liveBackend) call(method string, params ...xmlrpcValue) (*xmlrpcValue, 
 	return decodeMethodResponse(raw)
 }
 
-var _ xapiBackend = (*liveBackend)(nil)
+// compile-time assertions: the live backend satisfies the core seam plus the
+// migration / reset seams the Provider consults before it will touch its model.
+var (
+	_ xapiBackend    = (*liveBackend)(nil)
+	_ migrateBackend = (*liveBackend)(nil)
+	_ resetBackend   = (*liveBackend)(nil)
+)

@@ -9,11 +9,11 @@
 // Volumes.tsx layout, scoped to a VM provider + a chosen pool.
 
 import { useEffect, useMemo, useRef, useState } from "react";
-import { useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "../lib/api";
 import { useAuth } from "../lib/auth";
 import { useVMStorage, useVMVolumes, useVMCapabilityLookup } from "../lib/hooks";
-import { gateVMStorageWrite } from "../lib/rbac";
+import { can, gateVMSharedISO, gateVMStorageWrite } from "../lib/rbac";
 import { PageHeader } from "../components/PageHeader";
 import { DataTable, type Column } from "../components/DataTable";
 import { LoadingFill } from "../components/Spinner";
@@ -26,7 +26,7 @@ import { TextField, SelectField } from "../components/Field";
 import { IconVolumes, IconPlus, IconTrash, IconRefresh, IconDownload, IconSearch } from "../components/icons";
 import { toast, toastError } from "../lib/toast";
 import { formatBytes, shortId } from "../lib/format";
-import type { VMStorage as VMStoragePool, Volume } from "../lib/types";
+import type { ISOArtifact, VMStorage as VMStoragePool, Volume } from "../lib/types";
 
 const EMPTY_POOLS: VMStoragePool[] = [];
 const EMPTY_VOLS: Volume[] = [];
@@ -45,6 +45,16 @@ export function VMStorage() {
 
   const caps = providers.find((p) => p.id === provider)?.capabilities;
   const writeGate = gateVMStorageWrite(caps, permissions);
+  // Synchronizing a shared ISO has its own capability: a Hyper-V agent can pull the
+  // image itself without implementing any volume CRUD (see gateVMSharedISO).
+  const syncGate = gateVMSharedISO(caps, permissions);
+  const canManageLibrary = can(permissions, "vm.storage.write");
+
+  const libraryQ = useQuery<ISOArtifact[]>({
+    queryKey: ["vm", "iso-library"],
+    queryFn: () => api.sharedISOs(),
+  });
+  const library = libraryQ.data ?? [];
 
   const poolsQ = useVMStorage(provider, !!provider);
   const pools = poolsQ.data ?? EMPTY_POOLS;
@@ -65,6 +75,8 @@ export function VMStorage() {
   const [search, setSearch] = useState("");
   const [createOpen, setCreateOpen] = useState(false);
   const [uploadOpen, setUploadOpen] = useState(false);
+  const [libraryUploadOpen, setLibraryUploadOpen] = useState(false);
+  const [syncingISO, setSyncingISO] = useState("");
   const [deleteTarget, setDeleteTarget] = useState<Volume | null>(null);
 
   const invalidateVols = () => queryClient.invalidateQueries({ queryKey: ["vm", "volumes", provider, poolId] });
@@ -164,9 +176,13 @@ export function VMStorage() {
     <div className="page">
       <PageHeader
         title="VM Storage"
-        subtitle="Storage pools, virtual disks, and the ISO library on a hypervisor provider."
+        subtitle="Shared ISO library with verified provider-native replicas, plus hypervisor storage pools and virtual disks."
         actions={
           <div className="row">
+            <ActionButton variant="primary" disabled={!canManageLibrary} tooltip={canManageLibrary ? undefined : "Missing vm.storage.write permission"} onClick={() => setLibraryUploadOpen(true)}>
+              <IconDownload size={15} />
+              Add ISO to library
+            </ActionButton>
             <CapabilityGate gate={writeGate}>
               {(allowed, reason) => (
                 <>
@@ -177,7 +193,7 @@ export function VMStorage() {
                     onClick={() => setUploadOpen(true)}
                   >
                     <IconDownload size={15} />
-                    Upload ISO
+                    Upload directly to pool
                   </ActionButton>
                   <ActionButton
                     variant="primary"
@@ -198,13 +214,66 @@ export function VMStorage() {
         }
       />
 
+      <div className="card">
+        <div className="card-header">
+          <div className="col" style={{ gap: 2 }}>
+            <span className="card-title">Shared ISO library</span>
+            <span className="text-xs muted">Upload once, then synchronize an authoritative copy to any compatible hypervisor pool.</span>
+          </div>
+          <span className="text-xs muted">{library.length} image{library.length === 1 ? "" : "s"}</span>
+        </div>
+        <div className="card-body" style={{ padding: 0 }}>
+          {libraryQ.isLoading ? <LoadingFill label="Loading shared ISO library…" /> : library.length === 0 ? (
+            <EmptyState icon={<IconDownload size={36} />} title="No shared ISO images" message="Add an ISO once, then synchronize it to KVM, Hyper-V, ESXi, or Xen storage." />
+          ) : (
+            <table className="dt">
+              <thead><tr><th>Name</th><th>Size</th><th>SHA-256</th><th>Selected provider</th><th></th></tr></thead>
+              <tbody>
+                {library.map((iso) => {
+                  const replica = iso.replicas.find((r) => r.providerId === provider && (!poolId || r.storageId === poolId));
+                  return (
+                    <tr key={iso.id}>
+                      <td><strong>{iso.name}</strong></td>
+                      <td className="mono text-xs nowrap">{formatBytes(iso.sizeBytes, 1)}</td>
+                      <td><span className="mono text-xs muted" title={iso.sha256}>{shortId(iso.sha256, 16)}</span></td>
+                      <td>
+                        {replica?.status === "ready" ? <span className="pill" style={{ color: "var(--success)", borderColor: "var(--success)", background: "transparent" }}>Ready</span> :
+                          replica?.status === "error" ? <span className="pill" title={replica.lastError} style={{ color: "var(--danger)", borderColor: "var(--danger)", background: "transparent" }}>Error</span> :
+                          replica?.status === "syncing" ? <span className="pill">Syncing</span> : <span className="muted">Not synchronized</span>}
+                      </td>
+                      <td style={{ textAlign: "right" }}>
+                        <CapabilityGate gate={syncGate}>
+                          {(allowed, reason) => <ActionButton size="sm" loading={syncingISO === iso.id} disabled={!allowed || !provider || !poolId || replica?.status === "ready"} tooltip={!poolId ? "Select a destination pool" : allowed ? undefined : reason} onClick={async () => {
+                            setSyncingISO(iso.id);
+                            try {
+                              await api.sharedISOSync(iso.id, provider, poolId);
+                              toast.success("ISO synchronized", `${iso.name} is ready on the selected hypervisor pool.`);
+                              await Promise.all([libraryQ.refetch(), volsQ.refetch()]);
+                            } catch (err) {
+                              toastError("ISO synchronization failed", err);
+                              await libraryQ.refetch();
+                            } finally {
+                              setSyncingISO("");
+                            }
+                          }}>Synchronize</ActionButton>}
+                        </CapabilityGate>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          )}
+        </div>
+      </div>
+
       <div className="card card-pad">
         <div className="row-wrap" style={{ gap: "var(--sp-3)" }}>
           <SelectField label="Provider" value={provider} onChange={(e) => setProvider(e.target.value)}>
             {providers.length === 0 ? <option value="">No providers</option> : null}
             {providers.map((p) => (
               <option key={p.id} value={p.id}>
-                {p.id} ({p.kind})
+                {p.kind === "hyperv" ? "Hyper-V" : `${p.id} (${p.kind})`}
               </option>
             ))}
           </SelectField>
@@ -320,6 +389,10 @@ export function VMStorage() {
         <UploadIsoModal pid={provider} storageId={poolId} onClose={() => setUploadOpen(false)} onDone={invalidateVols} />
       ) : null}
 
+      {libraryUploadOpen ? (
+        <SharedIsoUploadModal onClose={() => setLibraryUploadOpen(false)} onDone={() => queryClient.invalidateQueries({ queryKey: ["vm", "iso-library"] })} />
+      ) : null}
+
       <ConfirmDestructiveDialog
         open={!!deleteTarget}
         title="Delete volume"
@@ -345,6 +418,37 @@ export function VMStorage() {
       />
     </div>
   );
+}
+
+function SharedIsoUploadModal({ onClose, onDone }: { onClose: () => void; onDone: () => void }) {
+  const [file, setFile] = useState<File | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [progress, setProgress] = useState(0);
+  const valid = !!file && file.name.toLowerCase().endsWith(".iso");
+  return <Modal open title="Add ISO to shared library" busy={busy} onClose={onClose} footer={<>
+    <button className="btn" onClick={onClose} disabled={busy}>Cancel</button>
+    <ActionButton variant="primary" loading={busy} disabled={!valid} onClick={async () => {
+      if (!file) return;
+      setBusy(true);
+      try {
+        await api.sharedISOUpload(file.name, file, setProgress);
+        toast.success("ISO added to shared library", file.name);
+        onDone();
+        onClose();
+      } catch (err) {
+        toastError("ISO upload failed", err);
+      } finally {
+        setBusy(false);
+      }
+    }}>Upload once</ActionButton>
+  </>}>
+    <div className="col" style={{ gap: "var(--sp-3)" }}>
+      <div className="text-sm secondary">The image is stored once with a SHA-256 identity. UniHV can then stream verified provider-native replicas without another browser upload.</div>
+      <input type="file" accept=".iso,application/x-iso9660-image,application/octet-stream" disabled={busy} onChange={(e) => setFile(e.target.files?.[0] ?? null)} />
+      {file ? <span className="field-hint">{file.name} — {formatBytes(file.size, 1)}</span> : null}
+      {busy ? <span className="text-xs muted">{Math.round(progress * 100)}% uploaded</span> : null}
+    </div>
+  </Modal>;
 }
 
 /* ----------------------------- create volume ---------------------------- */

@@ -259,9 +259,25 @@ func TestLiveVSphere_RealClientPath_VCSim(t *testing.T) {
 	}
 
 	// --- vMotion / relocate to another host (RelocateVM_Task), if >1 host ---
+	// MigrateVM now drives the REAL RelocateVM_Task through the migrateBackend seam
+	// (it used to assign the host onto a throwaway struct and report success). vcsim
+	// may legitimately refuse a given relocate, so a failure is logged rather than
+	// fatal — but a SUCCESS is load-bearing: the VM must really be on the target host
+	// when we re-read it from the API. That is what makes a fabricated success fail
+	// this test.
 	if len(hosts) > 1 {
-		if _, err := p.MigrateVM(ctx, target.ID, hosts[len(hosts)-1].ID, vp.MigrateOptions{Live: true}); err != nil {
-			t.Logf("MigrateVM (vMotion) returned: %v", err) // vcsim relocate may be constrained; log not fatal
+		dstHost := hosts[len(hosts)-1].ID
+		if _, err := p.MigrateVM(ctx, target.ID, dstHost, vp.MigrateOptions{Live: true}); err != nil {
+			t.Logf("MigrateVM (vMotion) returned: %v", err) // vcsim relocate may be constrained
+		} else {
+			moved, gerr := p.GetVM(ctx, target.ID)
+			if gerr != nil {
+				t.Fatalf("GetVM after vMotion: %v", gerr)
+			}
+			if moved.HostID != dstHost {
+				t.Errorf("MigrateVM reported success but the API still reports host %q, want %q",
+					moved.HostID, dstHost)
+			}
 		}
 	}
 }

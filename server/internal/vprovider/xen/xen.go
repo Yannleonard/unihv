@@ -32,10 +32,18 @@ const FullCaps = vp.CapListHosts | vp.CapListVMs | vp.CapGetVM | vp.CapListClust
 	vp.CapMetrics | vp.CapEvents
 
 // xapiBackend is the seam between the pure-Go normalization core and a concrete
-// XAPI transport. The default build wires it to an in-memory XAPI fake
-// (simBackend, sim_backend.go). A live XML-RPC/JSON-RPC HTTP client can be wired
-// behind //go:build xen_live (live.go) without touching this core and without any
-// go.mod dependency.
+// XAPI transport. New() with no WithBackend wires an in-memory XAPI fake
+// (simBackend, sim_backend.go); NewLive() wires the REAL XML-RPC client
+// (liveBackend, live_xapi.go). That live file carries NO build tag and needs no
+// go.mod dependency — it speaks the XAPI wire protocol with net/http +
+// encoding/xml only.
+//
+// Operations the core seam cannot express because its methods return no error
+// (migration, reset) live on OPTIONAL seams a backend may additionally satisfy —
+// migrateBackend / resetBackend (live_xapi.go), metricsBackend / eventBackend
+// (live_xapi_metrics.go), extBackend (live_xapi_storage.go). The simBackend
+// satisfies none of them, so the Provider can always tell a live transport from
+// the model.
 //
 // Methods operate in XAPI-native terms (opaque refs, power_state tokens, byte
 // sizes, a pool grouping hosts); the Provider does all contract normalization and
@@ -328,14 +336,21 @@ func (p *Provider) PowerOp(ctx context.Context, vmID string, op vp.PowerOp) (*vp
 	if !p.caps.Has(vp.PowerOpCapability(op)) {
 		return nil, vp.ErrUnsupported
 	}
-	if _, ok := p.backend.getVM(vmID); !ok {
+	v, ok := p.backend.getVM(vmID)
+	if !ok {
 		return nil, vp.ErrNotFound
 	}
 	switch op {
-	case vp.PowerStart, vp.PowerResume, vp.PowerReset:
-		// start: VM.start (Halted->Running); resume: VM.resume (Suspended->Running);
-		// reset: VM.hard_reboot (stays Running).
+	case vp.PowerStart, vp.PowerResume:
+		// start: VM.start (Halted->Running); resume: VM.resume (Suspended->Running).
 		p.backend.setPowerState(vmID, psRunning)
+	case vp.PowerReset:
+		// VM.hard_reboot is a power-cycle, not a start: see resetVM below. It used to
+		// share the PowerStart branch, so a reset of an already-Running VM changed
+		// nothing and still reported success (audit 2026-08-08, finding #4/#11).
+		if err := p.resetVM(ctx, vmID, v); err != nil {
+			return nil, err
+		}
 	case vp.PowerStop:
 		// VM.clean_shutdown / hard_shutdown -> Halted.
 		p.backend.setPowerState(vmID, psHalted)
@@ -344,6 +359,39 @@ func (p *Provider) PowerOp(ctx context.Context, vmID string, op vp.PowerOp) (*vp
 		p.backend.setPowerState(vmID, psSuspended)
 	}
 	return p.finishTask("powerOp", vmID), nil
+}
+
+// resetVM power-cycles a RUNNING VM via the XAPI VM.hard_reboot call (the API
+// behind `xe vm-reboot --force`: the domain is destroyed and rebuilt without a
+// guest-side shutdown).
+//
+// Two things are deliberate here:
+//
+//   - hard_reboot only applies to a Running VM. XAPI answers VM_BAD_POWER_STATE for
+//     a Halted/Suspended one (mapped to ErrConflict), so we refuse it up front
+//     rather than quietly starting the VM instead — which is what routing reset
+//     through VM.start used to do.
+//   - On a LIVE XAPI session the reboot MUST reach the pool. If the live backend
+//     somehow does not carry the resetBackend seam we hard-error rather than fall
+//     through to the in-memory branch and report a success that never happened
+//     (same rule as ExportVM on hyperv/provider.go).
+func (p *Provider) resetVM(ctx context.Context, vmID string, v *xapiVM) error {
+	if normalizeState(v.PowerState) != vp.StateRunning {
+		return vp.ErrConflict
+	}
+	if rb, wired := p.backend.(resetBackend); wired {
+		return rb.resetVM(ctx, vmID)
+	}
+	if _, isLive := p.backend.(*liveBackend); isLive {
+		// Defense-in-depth: the live XAPI backend does implement resetBackend
+		// (compile-time assertion in live_xapi.go), so this is unreachable today.
+		return fmt.Errorf("%w: xen live VM.hard_reboot not wired on this build", vp.ErrUnsupported)
+	}
+	// SIM/TEST backend only (never a live provider): the in-memory model has no
+	// transient reboot state — a power-cycle leaves the VM Running, which is the
+	// honest end state of a hard_reboot in that model.
+	p.backend.setPowerState(vmID, psRunning)
+	return nil
 }
 
 func (p *Provider) DeleteVM(ctx context.Context, vmID string, opts vp.DeleteOptions) (*vp.Task, error) {
@@ -511,7 +559,28 @@ func (p *Provider) MigrateVM(ctx context.Context, vmID, targetHost string, opts 
 	if _, ok := p.backend.getHost(targetHost); !ok {
 		return nil, vp.ErrInvalidSpec
 	}
-	// VM.pool_migrate (XenMotion) within the pool: change resident host.
+	// LIVE path: a real XAPI session is attached. Issue the REAL VM.pool_migrate
+	// (XenMotion) against the pool and let an XAPI Failure surface as a mapped
+	// sentinel. Until 2026-08-08 this method only assigned targetHost onto the record
+	// returned by getVM, which on the live backend is a throwaway copy rebuilt from
+	// VM.get_all_records on every call: the VM never moved and the task was still
+	// reported TaskSucceeded (audit finding §4).
+	if mb, wired := p.backend.(migrateBackend); wired {
+		if err := mb.migrateVM(ctx, vmID, targetHost, opts); err != nil {
+			return nil, err
+		}
+		return p.finishTask("migrate", vmID), nil
+	}
+	if _, isLive := p.backend.(*liveBackend); isLive {
+		// Defense-in-depth: the live XAPI backend does implement migrateBackend
+		// (compile-time assertion in live_xapi.go), so this is unreachable today. If
+		// it ever were reachable, a hard error is the only honest answer — a
+		// migration that did not happen must never be reported as succeeded.
+		return nil, fmt.Errorf("%w: xen live XenMotion (VM.pool_migrate) not wired on this build", vp.ErrUnsupported)
+	}
+	// SIM/TEST backend only: the in-memory model IS the inventory, so re-placing the
+	// VM on the target host is the entire operation. getVM hands back the model's own
+	// record there, so the mutation is visible to every subsequent read.
 	v.ResidentOn = targetHost
 	return p.finishTask("migrate", vmID), nil
 }
@@ -613,6 +682,14 @@ func (p *Provider) GetMetrics(ctx context.Context, entityID string, window vp.Me
 	if !vmOK && !hostOK {
 		return nil, vp.ErrNotFound
 	}
+	// LIVE path: the real XAPI backend serves REAL per-VM/host metrics via
+	// VM.get_metrics / VM_metrics.get_record (CPU% from VCPUs_utilisation,
+	// memory_actual/memory_target) plus VIF.get_metrics / VBD.get_metrics for
+	// net/disk throughput. NOTHING is fabricated; a non-running VM yields ZERO
+	// samples (see live_xapi_metrics.go).
+	if mb, ok := p.backend.(metricsBackend); ok {
+		return mb.metrics(ctx, entityID, window)
+	}
 	base := window.Since
 	if base.IsZero() {
 		base = time.Now().Add(-5 * time.Minute).UTC()
@@ -641,12 +718,19 @@ func (p *Provider) StreamEvents(ctx context.Context) (<-chan vp.Event, error) {
 	if !p.caps.Has(vp.CapEvents) {
 		return nil, vp.ErrUnsupported
 	}
-	// REAL content only: emit one truthful vm.state event per VM reflecting its
-	// CURRENT state, then close. No fabricated heartbeat content. (xen is a
-	// non-live model provider; a snapshot of real inventory state is the honest
-	// event surface — when wired to live XAPI this becomes the real
-	// event.next/event.from subscription.)
 	ch := make(chan vp.Event, 8)
+	// LIVE path: the real XAPI backend streams REAL events via event.from
+	// (long-poll, token-tracked) for the VM/host/pool classes, falling back to
+	// real inventory-state polling when event.from is unavailable.
+	if eb, ok := p.backend.(eventBackend); ok {
+		go eb.streamEvents(ctx, p.id, ch)
+		return ch, nil
+	}
+	// SIM/TEST path: emit one truthful vm.state event per VM reflecting its
+	// CURRENT state, then close. No fabricated heartbeat content. (the sim
+	// backend is a non-live model; a snapshot of real inventory state is the
+	// honest event surface — the live XAPI backend takes the eventBackend path
+	// above for the real event.from subscription.)
 	go func() {
 		defer close(ch)
 		now := time.Now().UTC()
@@ -677,6 +761,113 @@ func (p *Provider) StreamEvents(ctx context.Context) (<-chan vp.Event, error) {
 	return ch, nil
 }
 
+// --- extension: storage / ISO write (StorageProvider) + network write (NetworkWriter) ---
+//
+// These mirror the KVM/ESXi extension pattern: the *Provider always implements
+// the StorageProvider / NetworkWriter interfaces, but each method gates on the
+// matching Capability bit AND a live extBackend. The sim backend does NOT
+// implement extBackend, so the default sim-backed provider (plain FullCaps, no
+// CapStorageWrite/CapNetworkWrite) returns ErrUnsupported — it never advertises
+// the write bits. The live XAPI backend (LiveCaps) performs the real
+// VDI.create/destroy + network.create/destroy calls.
+
+// ext returns the backend's extension surface if it implements one (i.e. the
+// live XAPI backend); the sim backend does not, so callers fall back to
+// ErrUnsupported.
+func (p *Provider) ext() (extBackend, bool) {
+	e, ok := p.backend.(extBackend)
+	return e, ok
+}
+
+func (p *Provider) ListVolumes(ctx context.Context, storageID string) ([]vp.Volume, error) {
+	if !p.caps.Has(vp.CapListStorage) {
+		return nil, vp.ErrUnsupported
+	}
+	e, ok := p.ext()
+	if !ok {
+		return nil, vp.ErrUnsupported
+	}
+	return e.listVolumes(storageID)
+}
+
+func (p *Provider) CreateVolume(ctx context.Context, spec vp.VolumeSpec) (*vp.Task, error) {
+	if !p.caps.Has(vp.CapStorageWrite) {
+		return nil, vp.ErrUnsupported
+	}
+	e, ok := p.ext()
+	if !ok {
+		return nil, vp.ErrUnsupported
+	}
+	if strings.TrimSpace(spec.Name) == "" || spec.CapacityGB <= 0 {
+		return nil, vp.ErrInvalidSpec
+	}
+	if err := e.createVolume(spec); err != nil {
+		return nil, err
+	}
+	return p.finishTask("createVolume", spec.Name), nil
+}
+
+func (p *Provider) DeleteVolume(ctx context.Context, storageID, volumeID string) (*vp.Task, error) {
+	if !p.caps.Has(vp.CapStorageWrite) {
+		return nil, vp.ErrUnsupported
+	}
+	e, ok := p.ext()
+	if !ok {
+		return nil, vp.ErrUnsupported
+	}
+	if err := e.deleteVolume(storageID, volumeID); err != nil {
+		return nil, err
+	}
+	return p.finishTask("deleteVolume", volumeID), nil
+}
+
+func (p *Provider) UploadISO(ctx context.Context, storageID, name string, size int64, r io.Reader) (*vp.Volume, error) {
+	if !p.caps.Has(vp.CapStorageWrite) {
+		return nil, vp.ErrUnsupported
+	}
+	e, ok := p.ext()
+	if !ok {
+		return nil, vp.ErrUnsupported
+	}
+	if strings.TrimSpace(name) == "" {
+		return nil, vp.ErrInvalidSpec
+	}
+	return e.uploadISO(storageID, name, size, r)
+}
+
+// --- extension: network write (NetworkWriter) ---
+
+func (p *Provider) CreateNetwork(ctx context.Context, spec vp.NetworkSpec) (*vp.Task, error) {
+	if !p.caps.Has(vp.CapNetworkWrite) {
+		return nil, vp.ErrUnsupported
+	}
+	e, ok := p.ext()
+	if !ok {
+		return nil, vp.ErrUnsupported
+	}
+	if strings.TrimSpace(spec.Name) == "" {
+		return nil, vp.ErrInvalidSpec
+	}
+	if err := e.createNetwork(spec); err != nil {
+		return nil, err
+	}
+	return p.finishTask("createNetwork", spec.Name), nil
+}
+
+func (p *Provider) DeleteNetwork(ctx context.Context, networkID string) (*vp.Task, error) {
+	if !p.caps.Has(vp.CapNetworkWrite) {
+		return nil, vp.ErrUnsupported
+	}
+	e, ok := p.ext()
+	if !ok {
+		return nil, vp.ErrUnsupported
+	}
+	if err := e.deleteNetwork(networkID); err != nil {
+		return nil, err
+	}
+	return p.finishTask("deleteNetwork", networkID), nil
+}
+
 // --- helpers ---
 
 func labelsMatch(have, want map[string]string) bool {
@@ -701,5 +892,13 @@ func cloneLabels(in map[string]string) map[string]string {
 
 func unixUTC(s int64) time.Time { return time.Unix(s, 0).UTC() }
 
-// compile-time assertion: *Provider satisfies the contract.
-var _ vp.HypervisorProvider = (*Provider)(nil)
+// compile-time assertions: *Provider satisfies the core contract plus the
+// optional storage/network write extension interfaces (StorageProvider /
+// NetworkWriter). Each method gates on its capability bit + a live extBackend,
+// so a sim-backed provider (no CapStorageWrite/CapNetworkWrite) cleanly returns
+// ErrUnsupported for these operations.
+var (
+	_ vp.HypervisorProvider = (*Provider)(nil)
+	_ vp.StorageProvider    = (*Provider)(nil)
+	_ vp.NetworkWriter      = (*Provider)(nil)
+)

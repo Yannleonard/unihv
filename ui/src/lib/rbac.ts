@@ -314,6 +314,26 @@ export function gateVMNetworkWrite(
 }
 
 /** Gate creating/deleting a storage volume or uploading an ISO (cap "storage_write" + vm.storage.write). */
+/**
+ * Gate for synchronizing a shared ISO onto a hypervisor pool.
+ *
+ * Deliberately NOT gateVMStorageWrite: an outbound Hyper-V agent pulls the image by id
+ * over the mTLS gateway and verifies its digest on the host, without implementing any
+ * volume CRUD. Gating this on "storage_write" hid a real, working feature as soon as
+ * the agent provider stopped advertising a storage capability it could not honour.
+ */
+export function gateVMSharedISO(
+  caps: VMCapability[] | undefined,
+  permissions: string[] | undefined,
+): GateResult {
+  if (hasVMCap(caps, "readonly")) return { allowed: false, reason: "This hypervisor is read-only" };
+  if (!hasVMCap(caps, "shared_iso") && !hasVMCap(caps, "storage_write"))
+    return { allowed: false, reason: "Provider cannot receive a shared ISO" };
+  if (!can(permissions, "vm.storage.write"))
+    return { allowed: false, reason: "You lack the vm.storage.write permission" };
+  return { allowed: true, reason: "" };
+}
+
 export function gateVMStorageWrite(
   caps: VMCapability[] | undefined,
   permissions: string[] | undefined,
@@ -378,8 +398,14 @@ export function gateVMTemplate(
 
 /**
  * Gate applying CPU/memory resource control (Lot 5A) — cap "resource_control" +
- * vm.resource. Also gates resource-pool create/update/delete/assign (same perm).
+ * vm.resource. Used by the "Resource allocation" section of the Edit-settings
+ * drawer (POST .../vms/{id}/resources -> SetVMResources), which returns
+ * ErrUnsupported/405 on every provider that does not advertise the capability.
  * A read-only provider disables it.
+ *
+ * NOTE: the resource-POOL admin screen (ResourcePools.tsx) is not gated by this
+ * helper — pools are DB-persisted groupings with no provider capability behind
+ * them, so that view checks the vm.resource permission directly.
  */
 export function gateVMResource(
   caps: VMCapability[] | undefined,
@@ -435,6 +461,41 @@ export function gateVMGuestAgent(
 ): GateResult {
   if (!hasVMCap(caps, "guest_agent"))
     return { allowed: false, reason: "Provider does not expose guest-agent info" };
+  return { allowed: true, reason: "" };
+}
+
+/**
+ * Gate the performance / Monitor affordance — cap "metrics" + vm.read (the list
+ * route only requires vm.read server-side). GET .../vms/{id}/metrics calls the
+ * provider's GetMetrics: a provider without CapMetrics returns ErrUnsupported,
+ * which the API maps to HTTP 405. The Monitor tab polls every 10s, so leaving the
+ * affordance open costs six 405s a minute behind a permanently empty chart —
+ * grey it out with the reason instead. Read-only does NOT disable it (it is a
+ * read affordance).
+ */
+export function gateVMMetrics(
+  caps: VMCapability[] | undefined,
+  _permissions: string[] | undefined,
+): GateResult {
+  if (!hasVMCap(caps, "metrics"))
+    return { allowed: false, reason: "Provider does not expose metrics for this VM" };
+  return { allowed: true, reason: "" };
+}
+
+/**
+ * Gate LISTING a VM's snapshot tree — cap "snapshot" + vm.read. The list route
+ * (GET .../vms/{id}/snapshots -> ListSnapshots) only requires vm.read, but a
+ * provider without CapSnapshot returns ErrUnsupported (HTTP 405), so the reader
+ * must be greyed out rather than opening onto a table that can never load.
+ * Snapshot WRITES keep gateVMAction("snapshot" / "snapshot_revert"), which also
+ * demand the vm.snapshot permission. Read-only does NOT disable listing.
+ */
+export function gateVMSnapshotList(
+  caps: VMCapability[] | undefined,
+  _permissions: string[] | undefined,
+): GateResult {
+  if (!hasVMCap(caps, "snapshot"))
+    return { allowed: false, reason: "Provider does not support snapshots" };
   return { allowed: true, reason: "" };
 }
 

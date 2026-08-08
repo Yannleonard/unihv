@@ -30,11 +30,18 @@ const FullCaps = vp.CapListHosts | vp.CapListVMs | vp.CapGetVM | vp.CapListClust
 	vp.CapMetrics | vp.CapEvents
 
 // vsphereBackend is the seam between the pure-Go normalization core and a concrete
-// vSphere transport. The default build wires it to an in-memory simulator
-// (simBackend, sim_backend.go) — the moral equivalent of vcsim faked in Go. A live
-// pure-Go govmomi client can be wired behind //go:build vsphere_live (live.go)
-// without touching this core and without adding govmomi to go.mod for the default
-// build.
+// vSphere transport. New() with no WithBackend wires an in-memory simulator
+// (simBackend, sim_backend.go) — the moral equivalent of vcsim faked in Go;
+// NewLive() wires the REAL govmomi client (liveBackend, live_vsphere.go). That live
+// file carries NO build tag — govmomi is pure Go, so it is an ordinary go.mod
+// dependency and the CGO_ENABLED=0 distroless image is unaffected.
+//
+// Operations the core seam cannot express because its methods return no error
+// (migration, reset) live on OPTIONAL seams a backend may additionally satisfy —
+// migrateBackend / resetBackend (live_vsphere.go), metricsBackend / eventBackend
+// (live_vsphere_metrics.go, live_vsphere_events.go), extBackend, failoverBackend,
+// placementBackend. The simBackend satisfies none of them, so the Provider can
+// always tell a live transport from the model.
 //
 // Methods operate in vSphere-native terms (managed-object refs, powerState tokens,
 // MB/KB/byte sizes); the Provider does all contract normalization and
@@ -301,13 +308,21 @@ func (p *Provider) PowerOp(ctx context.Context, vmID string, op vp.PowerOp) (*vp
 	if !p.caps.Has(vp.PowerOpCapability(op)) {
 		return nil, vp.ErrUnsupported
 	}
-	if _, ok := p.backend.getVM(vmID); !ok {
+	vm, ok := p.backend.getVM(vmID)
+	if !ok {
 		return nil, vp.ErrNotFound
 	}
 	switch op {
-	case vp.PowerStart, vp.PowerResume, vp.PowerReset:
-		// PowerOnVM_Task / reset / resume from suspend -> poweredOn.
+	case vp.PowerStart, vp.PowerResume:
+		// PowerOnVM_Task (poweredOff -> poweredOn) / resume from suspend -> poweredOn.
 		p.backend.setPower(vmID, powerOn)
+	case vp.PowerReset:
+		// ResetVM_Task is a HARD power-cycle, NOT a power-on: see resetVM below. It
+		// used to share the PowerStart branch, so a reset of an already-running VM
+		// was a no-op that reported success (audit 2026-08-08, finding #4/#11).
+		if err := p.resetVM(ctx, vmID, vm); err != nil {
+			return nil, err
+		}
 	case vp.PowerStop:
 		// ShutdownGuest / PowerOffVM_Task -> poweredOff.
 		p.backend.setPower(vmID, powerOff)
@@ -316,6 +331,39 @@ func (p *Provider) PowerOp(ctx context.Context, vmID string, op vp.PowerOp) (*vp
 		p.backend.setPower(vmID, powerSuspended)
 	}
 	return p.finishTask("powerOp", vmID), nil
+}
+
+// resetVM performs a hard power-cycle of a RUNNING VM (vSphere ResetVM_Task, i.e.
+// object.VirtualMachine.Reset — the API equivalent of yanking and restoring power
+// without releasing the VM's resources).
+//
+// Two things are deliberate here:
+//
+//   - A reset only exists for a powered-on VM. vSphere rejects ResetVM_Task on a
+//     poweredOff/suspended VM with an InvalidPowerState fault, so we return
+//     ErrConflict instead of "helpfully" powering the VM on — quietly turning a
+//     reset into a start is exactly the lie this branch used to tell.
+//   - On a LIVE vCenter/ESXi connection the reset MUST reach the host. If the live
+//     backend somehow does not carry the resetBackend seam we hard-error rather
+//     than fall through to the in-memory branch and report a success that never
+//     happened (same rule as ExportVM on hyperv/provider.go).
+func (p *Provider) resetVM(ctx context.Context, vmID string, vm *vsphereVM) error {
+	if normalizeState(vm.Power) != vp.StateRunning {
+		return vp.ErrConflict
+	}
+	if rb, wired := p.backend.(resetBackend); wired {
+		return rb.resetVM(ctx, vmID)
+	}
+	if _, isLive := p.backend.(*liveBackend); isLive {
+		// Defense-in-depth: the live govmomi backend does implement resetBackend
+		// (compile-time assertion in live_vsphere.go), so this is unreachable today.
+		return fmt.Errorf("%w: esxi live ResetVM_Task not wired on this build", vp.ErrUnsupported)
+	}
+	// SIM/TEST backend only (never a live provider): the in-memory model has no
+	// transient "resetting" state — a power-cycle simply leaves the VM poweredOn,
+	// which is the honest end state of a reset in that model.
+	p.backend.setPower(vmID, powerOn)
+	return nil
 }
 
 func (p *Provider) DeleteVM(ctx context.Context, vmID string, opts vp.DeleteOptions) (*vp.Task, error) {
@@ -479,7 +527,29 @@ func (p *Provider) MigrateVM(ctx context.Context, vmID, targetHost string, opts 
 	if _, ok := p.backend.getHost(targetHost); !ok {
 		return nil, vp.ErrInvalidSpec
 	}
-	// vMotion (live) / cold relocate: re-place the VM on the target host.
+	// LIVE path: a real vCenter/ESXi connection is attached. Issue the REAL
+	// RelocateVM_Task (object.VirtualMachine.Relocate) — a live vMotion when the VM
+	// is powered on, a cold relocate when it is powered off — and let a vim fault
+	// surface as a mapped sentinel. Until 2026-08-08 this method only assigned
+	// targetHost onto the record returned by getVM, which on the live backend is a
+	// throwaway copy rebuilt from VM.get_all_records on every call: the VM never
+	// moved and the task was still reported TaskSucceeded (audit finding §4).
+	if mb, wired := p.backend.(migrateBackend); wired {
+		if err := mb.migrateVM(ctx, vmID, targetHost, opts); err != nil {
+			return nil, err
+		}
+		return p.finishTask("migrate", vmID), nil
+	}
+	if _, isLive := p.backend.(*liveBackend); isLive {
+		// Defense-in-depth: the live govmomi backend does implement migrateBackend
+		// (compile-time assertion in live_vsphere.go), so this is unreachable today.
+		// If it ever were reachable, a hard error is the only honest answer — a
+		// migration that did not happen must never be reported as succeeded.
+		return nil, fmt.Errorf("%w: esxi live vMotion (RelocateVM_Task) not wired on this build", vp.ErrUnsupported)
+	}
+	// SIM/TEST backend only: the in-memory model IS the inventory, so re-placing the
+	// VM on the target host is the entire operation. getVM hands back the model's own
+	// record there, so the mutation is visible to every subsequent read.
 	vm.HostRef = targetHost
 	return p.finishTask("migrate", vmID), nil
 }
@@ -577,6 +647,15 @@ func (p *Provider) GetMetrics(ctx context.Context, entityID string, window vp.Me
 	if !vmOK && !hostOK {
 		return nil, vp.ErrNotFound
 	}
+	// LIVE path: the real govmomi backend serves REAL vSphere PerformanceManager
+	// metrics (cpu.usage.average, mem.*, net.*, disk.*). NOTHING is fabricated; a
+	// permission/availability failure surfaces as ErrUnsupported, never fake data.
+	if mb, ok := p.backend.(metricsBackend); ok {
+		return mb.metrics(ctx, entityID, window)
+	}
+	// SIM/TEST path: deterministic fixture (sim backend only — never a live
+	// provider, which takes the metricsBackend path above). Honours the requested
+	// window/step so the conformance suite is reproducible.
 	base := window.Since
 	if base.IsZero() {
 		base = time.Now().Add(-5 * time.Minute).UTC()
@@ -605,40 +684,267 @@ func (p *Provider) StreamEvents(ctx context.Context) (<-chan vp.Event, error) {
 	if !p.caps.Has(vp.CapEvents) {
 		return nil, vp.ErrUnsupported
 	}
-	// REAL content only: emit one truthful vm.state event per VM reflecting its
-	// CURRENT state, then close. No fabricated heartbeat content. (esxi is a
-	// non-live model provider; a snapshot of real inventory state is the honest
-	// event surface — when wired to a live vCenter EventManager this becomes the
-	// real event subscription.)
 	ch := make(chan vp.Event, 8)
-	go func() {
-		defer close(ch)
-		now := time.Now().UTC()
-		vms := p.backend.listVMs()
-		if len(vms) == 0 {
-			select {
-			case ch <- vp.Event{Kind: vp.EventAlert, ProviderID: p.id,
-				Message: "event stream established (no VMs)", Timestamp: now}:
-			case <-ctx.Done():
-			}
+	// LIVE path: the real govmomi backend streams REAL vCenter events via the
+	// EventManager (CreateCollectorForEvents + ReadNextEvents poller), falling
+	// back to real inventory-state polling when EventManager is unavailable.
+	if eb, ok := p.backend.(eventBackend); ok {
+		go eb.streamEvents(ctx, p.id, ch)
+		return ch, nil
+	}
+	// SIM/TEST path: emit one truthful vm.state event per known VM reflecting its
+	// CURRENT state, then close. No fabricated heartbeat content.
+	go p.streamSnapshotEvents(ctx, ch)
+	return ch, nil
+}
+
+// streamSnapshotEvents emits ONE truthful event per known VM describing its
+// CURRENT real state (vm.state), then closes. This is a real fact about the
+// modeled inventory — not a fabricated heartbeat. Used by the sim/non-live
+// backend so StreamEvents still surfaces genuine inventory state.
+func (p *Provider) streamSnapshotEvents(ctx context.Context, ch chan<- vp.Event) {
+	defer close(ch)
+	now := time.Now().UTC()
+	vms := p.backend.listVMs()
+	if len(vms) == 0 {
+		select {
+		case ch <- vp.Event{Kind: vp.EventAlert, ProviderID: p.id,
+			Message: "event stream established (no VMs)", Timestamp: now}:
+		case <-ctx.Done():
+		}
+		return
+	}
+	for _, vm := range vms {
+		v := p.normalizeVM(vm)
+		select {
+		case ch <- vp.Event{
+			Kind:       vp.EventVMStateChanged,
+			ProviderID: p.id,
+			EntityID:   v.ID,
+			Message:    fmt.Sprintf("%s is %s", v.Name, v.State),
+			Timestamp:  now,
+		}:
+		case <-ctx.Done():
 			return
 		}
-		for _, vm := range vms {
-			v := p.normalizeVM(vm)
-			select {
-			case ch <- vp.Event{
-				Kind:       vp.EventVMStateChanged,
-				ProviderID: p.id,
-				EntityID:   v.ID,
-				Message:    fmt.Sprintf("%s is %s", v.Name, v.State),
-				Timestamp:  now,
-			}:
-			case <-ctx.Done():
-				return
-			}
+	}
+}
+
+// --- extension: storage / ISO write (StorageProvider) + network write (NetworkWriter) ---
+//
+// These mirror the KVM extension pattern (kvm.go): the *Provider always
+// implements the StorageProvider / NetworkWriter interfaces, but each method
+// gates on the matching Capability bit AND a live extBackend. The sim backend
+// does NOT implement extBackend, so the default sim-backed provider (plain
+// FullCaps, no CapStorageWrite/CapNetworkWrite) returns ErrUnsupported — it
+// never advertises the write bits. The live govmomi backend (LiveCaps) performs
+// the real VirtualDiskManager / Datastore.Upload / HostNetworkSystem calls.
+
+// ext returns the backend's extension surface if it implements one (i.e. the
+// live govmomi backend); the sim backend does not, so callers fall back to
+// ErrUnsupported.
+func (p *Provider) ext() (extBackend, bool) {
+	e, ok := p.backend.(extBackend)
+	return e, ok
+}
+
+func (p *Provider) ListVolumes(ctx context.Context, storageID string) ([]vp.Volume, error) {
+	if !p.caps.Has(vp.CapListStorage) {
+		return nil, vp.ErrUnsupported
+	}
+	e, ok := p.ext()
+	if !ok {
+		return nil, vp.ErrUnsupported
+	}
+	return e.listVolumes(storageID)
+}
+
+func (p *Provider) CreateVolume(ctx context.Context, spec vp.VolumeSpec) (*vp.Task, error) {
+	if !p.caps.Has(vp.CapStorageWrite) {
+		return nil, vp.ErrUnsupported
+	}
+	e, ok := p.ext()
+	if !ok {
+		return nil, vp.ErrUnsupported
+	}
+	if strings.TrimSpace(spec.Name) == "" || spec.CapacityGB <= 0 {
+		return nil, vp.ErrInvalidSpec
+	}
+	if err := e.createVolume(spec); err != nil {
+		return nil, err
+	}
+	return p.finishTask("createVolume", spec.Name), nil
+}
+
+func (p *Provider) DeleteVolume(ctx context.Context, storageID, volumeID string) (*vp.Task, error) {
+	if !p.caps.Has(vp.CapStorageWrite) {
+		return nil, vp.ErrUnsupported
+	}
+	e, ok := p.ext()
+	if !ok {
+		return nil, vp.ErrUnsupported
+	}
+	if err := e.deleteVolume(storageID, volumeID); err != nil {
+		return nil, err
+	}
+	return p.finishTask("deleteVolume", volumeID), nil
+}
+
+func (p *Provider) UploadISO(ctx context.Context, storageID, name string, size int64, r io.Reader) (*vp.Volume, error) {
+	if !p.caps.Has(vp.CapStorageWrite) {
+		return nil, vp.ErrUnsupported
+	}
+	e, ok := p.ext()
+	if !ok {
+		return nil, vp.ErrUnsupported
+	}
+	if strings.TrimSpace(name) == "" {
+		return nil, vp.ErrInvalidSpec
+	}
+	return e.uploadISO(storageID, name, size, r)
+}
+
+// --- extension: network write (NetworkWriter) ---
+
+func (p *Provider) CreateNetwork(ctx context.Context, spec vp.NetworkSpec) (*vp.Task, error) {
+	if !p.caps.Has(vp.CapNetworkWrite) {
+		return nil, vp.ErrUnsupported
+	}
+	e, ok := p.ext()
+	if !ok {
+		return nil, vp.ErrUnsupported
+	}
+	if strings.TrimSpace(spec.Name) == "" {
+		return nil, vp.ErrInvalidSpec
+	}
+	if err := e.createNetwork(spec); err != nil {
+		return nil, err
+	}
+	return p.finishTask("createNetwork", spec.Name), nil
+}
+
+func (p *Provider) DeleteNetwork(ctx context.Context, networkID string) (*vp.Task, error) {
+	if !p.caps.Has(vp.CapNetworkWrite) {
+		return nil, vp.ErrUnsupported
+	}
+	e, ok := p.ext()
+	if !ok {
+		return nil, vp.ErrUnsupported
+	}
+	if err := e.deleteNetwork(networkID); err != nil {
+		return nil, err
+	}
+	return p.finishTask("deleteNetwork", networkID), nil
+}
+
+// --- extension: HA failover (FailoverProvider) ---
+//
+// FailoverProvider moves a VM onto a healthy node in its cluster (HA restart /
+// host drain). Like the storage/network extension, the *Provider always implements
+// the interface but gates on CapFailover AND a live failoverBackend. The sim
+// backend does NOT implement failoverBackend, so the default sim-backed provider
+// (plain FullCaps, no CapFailover) returns ErrUnsupported. The live govmomi
+// backend (LiveCaps) performs a REAL VirtualMachine.Relocate (vMotion / cold
+// relocate) onto the chosen healthy host — nothing is fabricated.
+
+// FailoverVM triggers an HA failover: it relocates vmID onto a healthy node in its
+// cluster. When targetNodeID is empty the provider selects the least-loaded
+// healthy host in the VM's cluster (excluding the current host and any host that
+// is down / in maintenance); if none is available it returns ErrInvalidSpec.
+func (p *Provider) FailoverVM(ctx context.Context, vmID, targetNodeID string) (*vp.Task, error) {
+	if !p.caps.Has(vp.CapFailover) {
+		return nil, vp.ErrUnsupported
+	}
+	vm, ok := p.backend.getVM(vmID)
+	if !ok {
+		return nil, vp.ErrNotFound
+	}
+	target := strings.TrimSpace(targetNodeID)
+	if target == "" {
+		var found bool
+		target, found = p.pickFailoverTarget(vm)
+		if !found {
+			return nil, vp.ErrInvalidSpec
 		}
-	}()
-	return ch, nil
+	} else if _, ok := p.backend.getHost(target); !ok {
+		return nil, vp.ErrNotFound
+	}
+	fb, live := p.backend.(failoverBackend)
+	if !live {
+		// CapFailover is only ever set together with a live backend (LiveCaps), so
+		// this branch is defense-in-depth; the sim backend never reaches here.
+		return nil, vp.ErrUnsupported
+	}
+	if err := fb.failoverVM(ctx, vmID, target); err != nil {
+		return nil, err
+	}
+	// Reflect the relocate in the model so subsequent reads see the new host.
+	vm.HostRef = target
+	return p.finishTask("failover", vmID), nil
+}
+
+// pickFailoverTarget selects the least-loaded HEALTHY host in the VM's cluster,
+// excluding its current host and any host that is down / in maintenance / not
+// responding. Returns ("", false) when no healthy candidate exists. It is a real
+// computation over the live inventory — never a guess.
+func (p *Provider) pickFailoverTarget(vm *vsphereVM) (string, bool) {
+	var candidates []*vsphereHost
+	for _, h := range p.backend.listHosts() {
+		if h.MoRef == vm.HostRef {
+			continue // never fail a VM over onto the host it is leaving
+		}
+		if h.InMaintenance {
+			continue
+		}
+		if h.ConnectionState != "" && h.ConnectionState != "connected" {
+			continue // disconnected / notResponding hosts cannot accept the VM
+		}
+		if vm.ClusterID != "" && h.ClusterID != "" && h.ClusterID != vm.ClusterID {
+			continue // keep the VM inside its own cluster (HA boundary)
+		}
+		candidates = append(candidates, h)
+	}
+	if len(candidates) == 0 {
+		return "", false
+	}
+	// Least-loaded heuristic: the healthy host currently running the fewest VMs is
+	// the safest landing zone (mirrors a DRS balance-load placement).
+	best := candidates[0]
+	bestLoad := p.backend.vmsOnHost(best.MoRef)
+	for _, h := range candidates[1:] {
+		if load := p.backend.vmsOnHost(h.MoRef); load < bestLoad {
+			best, bestLoad = h, load
+		}
+	}
+	return best.MoRef, true
+}
+
+// --- extension: DRS-style placement recommendations (PlacementProvider) ---
+//
+// PlacementProvider surfaces DRS-style placement recommendations for a cluster
+// (balance / power-on placement / rule violations). The *Provider gates on
+// CapDRSPlacement AND a live placementBackend. The sim backend does NOT implement
+// placementBackend, so the default sim-backed provider returns ErrUnsupported.
+// The live govmomi backend reads the REAL ClusterComputeResource.Recommendation
+// list (native vSphere DRS); when DRS is disabled or the cluster is balanced the
+// list is empty — NEVER fabricated.
+
+// PlacementRecommendations returns the live vSphere DRS placement recommendations
+// for clusterID. Each recommendation becomes a PlacementRecommendation; when DRS
+// is disabled or the cluster is balanced, the result is an empty list (no
+// fabrication).
+func (p *Provider) PlacementRecommendations(ctx context.Context, clusterID string) ([]vp.PlacementRecommendation, error) {
+	if !p.caps.Has(vp.CapDRSPlacement) {
+		return nil, vp.ErrUnsupported
+	}
+	if _, ok := p.backend.getCluster(clusterID); !ok {
+		return nil, vp.ErrNotFound
+	}
+	pb, live := p.backend.(placementBackend)
+	if !live {
+		return nil, vp.ErrUnsupported
+	}
+	return pb.placementRecommendations(ctx, clusterID)
 }
 
 // --- helpers ---
@@ -681,5 +987,15 @@ func itoa(i int) string         { return strconv.Itoa(i) }
 func unixUTC(s int64) time.Time { return time.Unix(s, 0).UTC() }
 func nowUTC() time.Time         { return time.Now().UTC() }
 
-// compile-time assertion: *Provider satisfies the contract.
-var _ vp.HypervisorProvider = (*Provider)(nil)
+// compile-time assertions: *Provider satisfies the core contract plus the
+// storage/network extension interfaces and the HA-failover / DRS-placement
+// extensions. The live govmomi backend additionally satisfies metricsBackend /
+// eventBackend / extBackend / failoverBackend / placementBackend (asserted in the
+// live_vsphere_*.go files).
+var (
+	_ vp.HypervisorProvider = (*Provider)(nil)
+	_ vp.StorageProvider    = (*Provider)(nil)
+	_ vp.NetworkWriter      = (*Provider)(nil)
+	_ vp.FailoverProvider   = (*Provider)(nil)
+	_ vp.PlacementProvider  = (*Provider)(nil)
+)

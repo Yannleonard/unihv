@@ -9,6 +9,13 @@
 // a centered popup — see <Drawer/>. The Reconfigure drawer is a rich "Edit
 // Settings" hardware editor (vCPU / memory / disks / NICs / boot / firmware)
 // modeled on vCenter. Destructive delete keeps the small ConfirmDestructiveDialog.
+//
+// That editor also carries the Lot 5A affordances — resource allocation
+// (<cputune>/<memtune>), per-disk QoS (<iotune>) and live storage migration
+// (DomainBlockCopy + pivot). Each is gated on the provider capability behind it
+// (gateVMResource / gateVMDiskQoS / gateVMStorageMigrate): only the live
+// KVM/libvirt provider advertises them, every other hypervisor answers
+// ErrUnsupported -> HTTP 405, so the controls grey out with the reason instead.
 
 import { Fragment, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
@@ -16,9 +23,18 @@ import { api } from "../lib/api";
 import { toast, toastError } from "../lib/toast";
 import { Drawer } from "../components/Drawer";
 import { ActionButton } from "../components/ActionButton";
+import { CapabilityGate } from "../components/CapabilityGate";
 import { ConfirmDestructiveDialog } from "../components/ConfirmDestructiveDialog";
 import { TextField, SelectField } from "../components/Field";
-import { useVMStorage, useVMVolumes, useVMNetworks, useStorageBackends } from "../lib/hooks";
+import { useAuth } from "../lib/auth";
+import {
+  useVMStorage,
+  useVMVolumes,
+  useVMNetworks,
+  useStorageBackends,
+  useVMCapabilityLookup,
+} from "../lib/hooks";
+import { gateVMResource, gateVMDiskQoS, gateVMStorageMigrate } from "../lib/rbac";
 import { formatBytes } from "../lib/format";
 import {
   IconEdit,
@@ -1112,6 +1128,20 @@ function ReconfigureBody({
   const disks = vm.disks ?? [];
   const nics = vm.nics ?? [];
 
+  // Lot 5A affordances below (resource allocation, per-disk QoS, live storage
+  // migration) only exist on providers advertising the matching capability —
+  // today that is the live KVM/libvirt provider alone. Everything else answers
+  // ErrUnsupported -> HTTP 405, so the buttons are greyed out with the reason
+  // (ADR-002) rather than failing on click. The drawer takes no caps/permissions
+  // props: it resolves both from context so every caller of useVMActions() gets
+  // the gating for free.
+  const { permissions } = useAuth();
+  const { capsForProvider } = useVMCapabilityLookup();
+  const caps = capsForProvider(vm.providerId);
+  const resGate = gateVMResource(caps, permissions);
+  const qosGate = gateVMDiskQoS(caps, permissions);
+  const storageMigrateGate = gateVMStorageMigrate(caps, permissions);
+
   // local "add device" sub-forms (collapsed until the user clicks Add)
   const [newDisk, setNewDisk] = useState<{ capacityGb: string; format: string; storageId: string } | null>(null);
   const [diskBusy, setDiskBusy] = useState(false);
@@ -1331,18 +1361,41 @@ function ReconfigureBody({
           <span className="drawer-section-title">
             <IconScale size={15} /> Resource allocation
           </span>
-          <ActionButton size="sm" variant="ghost" loading={resBusy} onClick={applyResources}>
-            <IconCheck size={13} /> Apply resources
-          </ActionButton>
+          <CapabilityGate gate={resGate}>
+            {(allowed, reason) => (
+              <ActionButton
+                size="sm"
+                variant="ghost"
+                loading={resBusy}
+                disabled={!allowed}
+                tooltip={allowed ? undefined : reason}
+                onClick={applyResources}
+              >
+                <IconCheck size={13} /> Apply resources
+              </ActionButton>
+            )}
+          </CapabilityGate>
         </div>
-        <div className="drawer-banner info" style={{ marginBottom: "var(--sp-3)" }}>
-          <IconHelp size={15} />
-          <span>
-            Reservation, limit and shares control how this VM competes for host CPU &amp; memory
-            (<span className="mono">cputune</span>/<span className="mono">memtune</span>). Leave a field blank for the
-            hypervisor default. Limit is a hard cap; reservation is a guarantee; shares is a relative weight.
-          </span>
-        </div>
+        {resGate.allowed ? (
+          <div className="drawer-banner info" style={{ marginBottom: "var(--sp-3)" }}>
+            <IconHelp size={15} />
+            <span>
+              Reservation, limit and shares control how this VM competes for host CPU &amp; memory
+              (<span className="mono">cputune</span>/<span className="mono">memtune</span>). Leave a field blank for the
+              hypervisor default. Limit is a hard cap; reservation is a guarantee; shares is a relative weight.
+            </span>
+          </div>
+        ) : (
+          // Honest dead-end: the fields stay visible (so the VM's current applied
+          // values are still readable) but are disabled, and we say exactly why.
+          <div className="drawer-banner warn" style={{ marginBottom: "var(--sp-3)" }}>
+            <IconAlert size={15} />
+            <span>
+              Resource allocation is unavailable here — {resGate.reason.toLowerCase()}. The values below
+              are read-only.
+            </span>
+          </div>
+        )}
         <div className="field-grid">
           <TextField
             label="CPU shares"
@@ -1350,6 +1403,7 @@ function ReconfigureBody({
             min={0}
             value={res.cpuShares}
             placeholder="default"
+            disabled={!resGate.allowed}
             onChange={(e) => setRes({ ...res, cpuShares: e.target.value })}
           />
           <TextField
@@ -1358,6 +1412,7 @@ function ReconfigureBody({
             min={0}
             value={res.cpuReservationMhz}
             placeholder="0 = none"
+            disabled={!resGate.allowed}
             onChange={(e) => setRes({ ...res, cpuReservationMhz: e.target.value })}
           />
           <TextField
@@ -1366,6 +1421,7 @@ function ReconfigureBody({
             min={0}
             value={res.cpuLimitMhz}
             placeholder="0 = unlimited"
+            disabled={!resGate.allowed}
             onChange={(e) => setRes({ ...res, cpuLimitMhz: e.target.value })}
           />
           <TextField
@@ -1374,6 +1430,7 @@ function ReconfigureBody({
             min={0}
             value={res.memShares}
             placeholder="default"
+            disabled={!resGate.allowed}
             onChange={(e) => setRes({ ...res, memShares: e.target.value })}
           />
           <TextField
@@ -1382,6 +1439,7 @@ function ReconfigureBody({
             min={0}
             value={res.memReservationMb}
             placeholder="0 = none"
+            disabled={!resGate.allowed}
             onChange={(e) => setRes({ ...res, memReservationMb: e.target.value })}
           />
           <TextField
@@ -1390,6 +1448,7 @@ function ReconfigureBody({
             min={0}
             value={res.memLimitMb}
             placeholder="0 = unlimited"
+            disabled={!resGate.allowed}
             onChange={(e) => setRes({ ...res, memLimitMb: e.target.value })}
           />
         </div>
@@ -1434,46 +1493,56 @@ function ReconfigureBody({
                 {qosActive ? <span className="chip">QoS</span> : null}
               </span>
             </div>
-            {/* Lot 5A: per-disk QoS (iotune) */}
-            <ActionButton
-              size="sm"
-              variant="ghost"
-              iconOnly
-              tooltip="Edit disk QoS (IOPS / bandwidth)"
-              aria-label="Edit disk QoS"
-              onClick={() =>
-                setQosFor(
-                  qosFor?.diskId === d.id
-                    ? null
-                    : {
-                        diskId: d.id,
-                        v: {
-                          totalIops: lbl[qp + "totalIops"] ?? "",
-                          readIops: lbl[qp + "readIops"] ?? "",
-                          writeIops: lbl[qp + "writeIops"] ?? "",
-                          totalMbps: bytesToMb(lbl[qp + "totalBps"]),
-                          readMbps: bytesToMb(lbl[qp + "readBps"]),
-                          writeMbps: bytesToMb(lbl[qp + "writeBps"]),
-                        },
-                      },
-                )
-              }
-            >
-              <IconScale size={14} />
-            </ActionButton>
-            {/* Lot 5A: live storage migration */}
-            <ActionButton
-              size="sm"
-              variant="ghost"
-              iconOnly
-              tooltip="Migrate disk to another storage (live)"
-              aria-label="Migrate storage"
-              onClick={() =>
-                setMigrateFor(migrateFor?.diskId === d.id ? null : { diskId: d.id, target: "" })
-              }
-            >
-              <IconMigrate size={14} />
-            </ActionButton>
+            {/* Lot 5A: per-disk QoS (iotune) — gated on cap "disk_qos" + vm.disk.qos. */}
+            <CapabilityGate gate={qosGate}>
+              {(allowed, reason) => (
+                <ActionButton
+                  size="sm"
+                  variant="ghost"
+                  iconOnly
+                  disabled={!allowed}
+                  tooltip={allowed ? "Edit disk QoS (IOPS / bandwidth)" : reason}
+                  aria-label="Edit disk QoS"
+                  onClick={() =>
+                    setQosFor(
+                      qosFor?.diskId === d.id
+                        ? null
+                        : {
+                            diskId: d.id,
+                            v: {
+                              totalIops: lbl[qp + "totalIops"] ?? "",
+                              readIops: lbl[qp + "readIops"] ?? "",
+                              writeIops: lbl[qp + "writeIops"] ?? "",
+                              totalMbps: bytesToMb(lbl[qp + "totalBps"]),
+                              readMbps: bytesToMb(lbl[qp + "readBps"]),
+                              writeMbps: bytesToMb(lbl[qp + "writeBps"]),
+                            },
+                          },
+                    )
+                  }
+                >
+                  <IconScale size={14} />
+                </ActionButton>
+              )}
+            </CapabilityGate>
+            {/* Lot 5A: live storage migration — gated on cap "storage_migrate" + vm.storage.migrate. */}
+            <CapabilityGate gate={storageMigrateGate}>
+              {(allowed, reason) => (
+                <ActionButton
+                  size="sm"
+                  variant="ghost"
+                  iconOnly
+                  disabled={!allowed}
+                  tooltip={allowed ? "Migrate disk to another storage (live)" : reason}
+                  aria-label="Migrate storage"
+                  onClick={() =>
+                    setMigrateFor(migrateFor?.diskId === d.id ? null : { diskId: d.id, target: "" })
+                  }
+                >
+                  <IconMigrate size={14} />
+                </ActionButton>
+              )}
+            </CapabilityGate>
             <ActionButton
               size="sm"
               variant="ghost"

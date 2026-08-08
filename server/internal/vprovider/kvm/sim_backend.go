@@ -193,6 +193,25 @@ func (b *simBackend) setDomainState(uuid string, s libvirtState) error {
 	return nil
 }
 
+// resetDomain models virDomainReset: a hard power-cycle of a RUNNING domain. It
+// enforces the SAME precondition as the live backend (the domain must be running or
+// blocked) so the conflict behaviour is identical with and without libvirtd. There is
+// no state change to record — a reset reboots the guest, it does not move the domain
+// out of the libvirt "running" state — so on success this is deliberately a no-op on
+// the model rather than a fabricated transition.
+func (b *simBackend) resetDomain(uuid string) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	d, ok := b.domains[uuid]
+	if !ok {
+		return vp.ErrNotFound
+	}
+	if d.State != domRunning && d.State != domBlocked {
+		return fmt.Errorf("%w: cannot reset a domain that is %q; a reset power-cycles a RUNNING guest (start it instead)", vp.ErrConflict, d.State.raw())
+	}
+	return nil
+}
+
 // reconfigureDomain mutates the in-memory model's vCPU / memory (the sim has no
 // max-vcpu limit, so any positive value is accepted — the conformance suite only
 // exercises valid specs).

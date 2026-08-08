@@ -58,6 +58,17 @@ func xmlrpcStruct(m map[string]xmlrpcValue) xmlrpcValue {
 	return xmlrpcValue{kind: kindStruct, fields: fields}
 }
 
+// xmlrpcArray builds an XML-RPC <array> value from the given items (used for the
+// class[] argument of XAPI event.from).
+func xmlrpcArray(items []xmlrpcValue) xmlrpcValue {
+	refs := make([]*xmlrpcValue, len(items))
+	for i := range items {
+		c := items[i]
+		refs[i] = &c
+	}
+	return xmlrpcValue{kind: kindArray, items: refs}
+}
+
 // --- accessors (for decoded responses) ---
 
 // text returns the scalar string form of a value ("" for non-scalars).
@@ -353,6 +364,13 @@ func atoiSafe(s string) int {
 func atoi64Safe(s string) int64 {
 	n, _ := strconv.ParseInt(strings.TrimSpace(s), 10, 64)
 	return n
+}
+
+// atofSafe parses an XAPI float scalar (e.g. VCPUs_utilisation fraction,
+// VIF_metrics.io_read_kbs) tolerant of an absent/blank value (-> 0).
+func atofSafe(s string) float64 {
+	f, _ := strconv.ParseFloat(strings.TrimSpace(s), 64)
+	return f
 }
 
 func xapiBool(s string) bool {

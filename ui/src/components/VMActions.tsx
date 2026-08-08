@@ -408,7 +408,8 @@ function ActionsMenu(props: Props & { compact?: boolean }) {
                 : null}
               {item("Shut Down", <IconPower size={15} />, gStop, () => props.onPower(vm, "stop"))}
               {item("Power Off", <IconStop size={15} />, gStop, () => props.onPower(vm, "stop"))}
-              {item("Reset", <IconRestart size={15} />, gReset, () => props.onPower(vm, "reset"))}
+              {/* "reset" is a HARD reset on every provider — see PowerSubmenu. */}
+              {item("Reset (hard)", <IconRestart size={15} />, gReset, () => props.onPower(vm, "reset"))}
               {item("Suspend", <IconPause size={15} />, gSuspend, () => props.onPower(vm, "suspend"))}
             </>,
           )}
@@ -499,10 +500,16 @@ function PowerSubmenu(props: Props) {
   return (
     <>
       <div className="menu-sublabel">Power</div>
+      {/* Every entry below must name the operation the API actually performs. There is
+          no graceful in-guest reboot in the contract: "reset" is a hard reset (libvirt
+          DomainReset / vSphere ResetVM_Task / XAPI hard_reboot / Msvm RequestStateChange),
+          equivalent to the reset button on the chassis. A "Restart Guest" entry used to
+          sit here and route to that same op — harmless only for as long as reset was
+          aliased to start and did nothing. Now that reset really resets, a label
+          promising a guest-side reboot would cost the operator a filesystem. */}
       {it("Shut Down Guest", <IconPower size={15} />, gStop, () => props.onPower(vm, "stop"))}
       {it("Power Off", <IconStop size={15} />, gStop, () => props.onPower(vm, "stop"))}
-      {it("Restart Guest", <IconRestart size={15} />, gReset, () => props.onPower(vm, "reset"))}
-      {it("Reset", <IconRestart size={15} />, gReset, () => props.onPower(vm, "reset"))}
+      {it("Reset (hard)", <IconRestart size={15} />, gReset, () => props.onPower(vm, "reset"))}
       {it("Suspend", <IconPause size={15} />, gSuspend, () => props.onPower(vm, "suspend"))}
       {suspended ? it("Resume", <IconPlay size={15} />, gResume, () => props.onPower(vm, "resume")) : null}
     </>

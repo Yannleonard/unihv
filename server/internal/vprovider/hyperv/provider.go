@@ -98,6 +98,23 @@ type wmiBackend interface {
 	setCurrentSnapshot(vmID, snapID string) bool
 }
 
+// resetBackend is the OPTIONAL seam a wmiBackend may satisfy to perform a REAL hard
+// reset (power-cycle) of a VM. It exists because setState above cannot express a reset:
+// a reset is not a target EnabledState the VM settles into, it is a transition, and
+// setState carries no error return so a refusal by the hypervisor would be invisible.
+//
+// Both LIVE backends implement it — Msvm_ComputerSystem.RequestStateChange with
+// RequestedState=10 (Reboot, i.e. the Hyper-V hard reset) on the windows COM build, and
+// `Restart-VM -Force` with the same CIM method as fallback on the WinRM build. The
+// in-memory simBackend does not; PowerOp then models the reset as a state transition on
+// the fake (see PowerOp), which claims nothing about a real host.
+type resetBackend interface {
+	// resetVM hard-resets vmID, returning the REAL hypervisor error when the request is
+	// refused (e.g. the VM is off — a reset is NOT a start), so PowerOp can fail instead
+	// of reporting success for something that did not happen.
+	resetVM(vmID string) error
+}
+
 // Provider is the Microsoft Hyper-V HypervisorProvider. The core is CGO-free; the
 // Hyper-V/WMI-specific bits live behind the wmiBackend seam.
 type Provider struct {
@@ -344,8 +361,29 @@ func (p *Provider) PowerOp(ctx context.Context, vmID string, op vp.PowerOp) (*vp
 		return nil, vp.ErrNotFound
 	}
 	switch op {
-	case vp.PowerStart, vp.PowerResume, vp.PowerReset:
-		// Start-VM / resume from Saved / Restart-VM -> Enabled (running).
+	case vp.PowerStart, vp.PowerResume:
+		// Start-VM / resume from Saved -> Enabled (running).
+		p.backend.setState(vmID, enabledRunning)
+	case vp.PowerReset:
+		// A reset is NOT a start. This branch used to be merged with PowerStart, which
+		// meant a reset on a RUNNING VM asked for the state it was already in:
+		// RequestStateChange(2) is rejected by Hyper-V, the return value was discarded,
+		// and the user got "reset succeeded" while nothing rebooted. The real transition
+		// lives behind the resetBackend seam (RequestStateChange(10 = Reboot) on the
+		// windows COM build; Restart-VM -Force over WinRM), and its error is propagated.
+		if rb, ok := p.backend.(resetBackend); ok {
+			if err := rb.resetVM(vmID); err != nil {
+				return nil, err
+			}
+			break
+		}
+		if p.backend.isLive() {
+			// A live transport with no reset implementation must not pretend — same rule
+			// as ExportVM below: hard-error rather than report a success for a no-op.
+			return nil, fmt.Errorf("%w: hyperv live backend implements no VM reset", vp.ErrUnsupported)
+		}
+		// SIM/TEST backend (isLive()==false): there is no real machine to power-cycle, so
+		// the modeled VM simply ends up running — the fake's honest model of a reset.
 		p.backend.setState(vmID, enabledRunning)
 	case vp.PowerStop:
 		// Stop-VM (guest shutdown) / power off -> Disabled (stopped).
@@ -614,14 +652,19 @@ func (p *Provider) NodeState(ctx context.Context, nodeID string) (*vp.NodeState,
 // --- observability ---
 
 // metricsBackend is the OPTIONAL seam a wmiBackend may satisfy to serve REAL
-// Hyper-V WMI metrics. The live (Windows) backend implements it (real perf
-// counters from root\cimv2 Win32_PerfFormattedData_HyperV_*); the in-memory
-// simBackend does NOT, so Provider.GetMetrics falls back to the deterministic
-// test fixture (sim only — never a live provider). Defined here (not in the
-// windows-tagged metrics file) so the GetMetrics type assertion compiles on the
-// cross-platform build too. No fabricated numbers ever reach a LIVE provider's
-// metrics: a perf-counter/availability failure yields an empty series, never
-// fake data.
+// Hyper-V WMI metrics. Exactly ONE backend implements it today: the live Windows
+// COM/WMI backend (live_windows_metrics.go, //go:build windows — real perf counters
+// from root\cimv2 Win32_PerfFormattedData_HyperV_*). Neither the in-memory simBackend
+// nor the WinRM backend (live_winrm.go — the Linux-container transport that is the
+// production path per hvconnect/factory_other.go) implements it. Defined here (not in
+// the windows-tagged metrics file) so the GetMetrics type assertion compiles on the
+// cross-platform build too.
+//
+// GetMetrics therefore has two other outcomes, and NEITHER invents numbers for a real
+// host: a LIVE backend without this seam gets a hard error, and only the non-live sim
+// backend gets the deterministic test fixture. The same rule holds inside the windows
+// implementation: a stopped VM yields ZERO samples, and an unreachable root\cimv2
+// yields ErrUnsupported — never fabricated load.
 type metricsBackend interface {
 	// metrics returns the real metric series for entityID (a VM GUID or host id).
 	// ErrNotFound means the entity is unknown to this backend; an empty Samples
@@ -648,13 +691,30 @@ func (p *Provider) GetMetrics(ctx context.Context, entityID string, window vp.Me
 	if !vmOK && !hostOK {
 		return nil, vp.ErrNotFound
 	}
-	// LIVE path: the real WMI backend serves REAL per-VM/host metrics via the
-	// root\cimv2 Hyper-V perf counters (Win32_PerfFormattedData_HyperV_*).
-	// NOTHING is fabricated; a non-running VM yields ZERO samples (see
-	// live_windows_metrics.go).
+	// LIVE path (windows build): the real WMI backend serves REAL per-VM/host metrics
+	// via the root\cimv2 Hyper-V perf counters (Win32_PerfFormattedData_HyperV_*).
+	// NOTHING is fabricated there; a non-running VM yields ZERO samples and an
+	// unreachable perf namespace yields ErrUnsupported (see live_windows_metrics.go).
 	if mb, ok := p.backend.(metricsBackend); ok {
 		return mb.metrics(ctx, entityID, window)
 	}
+	// LIVE backend WITHOUT the metrics seam — today the WinRM transport (live_winrm.go),
+	// i.e. the Linux/container production path. HARD-ERROR here, exactly like ExportVM
+	// above: the deterministic fixture below describes NO real host, and it does not stop
+	// at the Monitor tab — GetMetrics also feeds the alarm engine (api/alarms.go), so a
+	// synthetic 11%/16%/21% CPU ramp would arm or silence alarms on invented data. An
+	// honest ErrUnsupported degrades the graph; a fabricated series corrupts the alarms.
+	// (Wiring Win32_PerfFormattedData_HyperV_* over WinRM/PowerShell is the real fix and
+	// is tracked in docs/AUDIT-CAPABILITES-2026-08-08.md; until it exists we refuse.)
+	if p.backend.isLive() {
+		return nil, fmt.Errorf(
+			"%w: live Hyper-V metrics require the Windows WMI perf-counter backend "+
+				"(root\\cimv2 Win32_PerfFormattedData_HyperV_*); the WinRM transport does not implement it",
+			vp.ErrUnsupported)
+	}
+	// SIM/TEST path (isLive()==false, the in-memory WMI fake): a deterministic fixture
+	// so the contract conformance suite can exercise the metrics surface without a
+	// Hyper-V host. It is NEVER served for a real host — the isLive() gate above.
 	base := window.Since
 	if base.IsZero() {
 		base = time.Now().Add(-5 * time.Minute).UTC()

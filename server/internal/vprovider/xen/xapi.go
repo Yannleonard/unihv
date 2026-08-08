@@ -6,12 +6,12 @@
 // (=cluster), SR (storage repository), network, VM snapshots, all addressed by
 // opaque refs like "OpaqueRef:..." and carrying XAPI power_state values
 // (Running/Halted/Suspended/Paused) — into the vprovider contract entities, and a
-// pluggable backend (xapiBackend) that the default build satisfies with an
-// in-memory XAPI fake (sim_backend.go). Real XAPI transport (XML-RPC / JSON-RPC
-// over HTTP, e.g. VM.get_all_records / VM.start / VM.pool_migrate / event.next)
-// is sketched behind the `//go:build xen_live` tag (live.go) and is NOT imported
-// by the default build — keeping the distroless CGO_ENABLED=0 image intact and
-// go.mod untouched (no XAPI SDK dependency).
+// pluggable backend (xapiBackend) that xen.New satisfies with an in-memory XAPI
+// fake (sim_backend.go). Real XAPI transport is IMPLEMENTED, not sketched:
+// live_xapi.go speaks XML-RPC over HTTP (VM.get_all_records / VM.start /
+// VM.hard_reboot / VM.pool_migrate / event.from) with the standard library alone
+// and is built unconditionally (no build tag), so the distroless CGO_ENABLED=0
+// image and go.mod are both untouched; xen.NewLive selects that backend.
 package xen
 
 import (
