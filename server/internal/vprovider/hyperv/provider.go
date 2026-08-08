@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -14,6 +15,30 @@ import (
 
 	vp "github.com/gtek-it/castor/server/internal/vprovider"
 )
+
+// safeVMID matches a Hyper-V VM GUID (Msvm_ComputerSystem.Name). Every id that is
+// interpolated into a WQL filter or a remote PowerShell script MUST pass this first:
+// the backends' getVM also resolves a VM by its friendly NAME, which is operator
+// controlled and may contain quotes, so "getVM found it" is NOT proof the value is
+// safe to interpolate. Mirrors the outbound agent's identical guard
+// (server/cmd/hyperv-agent/main_windows.go).
+var safeVMID = regexp.MustCompile(`(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+
+// wqlEscape escapes a string for safe inclusion inside a single-quoted WQL string
+// literal. WQL treats backslash as an escape character and single quote as the
+// string delimiter, so both must be escaped to prevent WQL injection via
+// attacker-controlled identifiers (e.g. a VM/snapshot id from a URL param). Without
+// this, an id such as `x' OR Name LIKE '%` would broaden the query's target set —
+// dangerous on the lifecycle paths (DestroySystem / RequestStateChange / snapshot)
+// and on the console paths (framebuffer/keystrokes of ANOTHER VM).
+//
+// Defined here (build-tag-free) rather than in live_windows.go because the WinRM
+// backend builds CIM filters on non-Windows too.
+func wqlEscape(s string) string {
+	s = strings.ReplaceAll(s, `\`, `\\`)
+	s = strings.ReplaceAll(s, `'`, `\'`)
+	return s
+}
 
 // FullCaps is the realistic Hyper-V capability set. Hyper-V (with Failover
 // Clustering) supports the entire contract: inventory reads (hosts/VMs/clusters/
@@ -588,6 +613,32 @@ func (p *Provider) NodeState(ctx context.Context, nodeID string) (*vp.NodeState,
 
 // --- observability ---
 
+// metricsBackend is the OPTIONAL seam a wmiBackend may satisfy to serve REAL
+// Hyper-V WMI metrics. The live (Windows) backend implements it (real perf
+// counters from root\cimv2 Win32_PerfFormattedData_HyperV_*); the in-memory
+// simBackend does NOT, so Provider.GetMetrics falls back to the deterministic
+// test fixture (sim only — never a live provider). Defined here (not in the
+// windows-tagged metrics file) so the GetMetrics type assertion compiles on the
+// cross-platform build too. No fabricated numbers ever reach a LIVE provider's
+// metrics: a perf-counter/availability failure yields an empty series, never
+// fake data.
+type metricsBackend interface {
+	// metrics returns the real metric series for entityID (a VM GUID or host id).
+	// ErrNotFound means the entity is unknown to this backend; an empty Samples
+	// slice means the entity is known but has no data (e.g. the VM is not running
+	// — a stopped VM yields ZERO samples, never fabricated).
+	metrics(ctx context.Context, entityID string, window vp.MetricWindow) (*vp.MetricSeries, error)
+}
+
+// eventBackend is the OPTIONAL seam a wmiBackend may satisfy to stream REAL
+// Hyper-V events. The live (Windows) backend implements it (polling real
+// Msvm_ComputerSystem EnabledState transitions); the simBackend does not
+// (Provider.StreamEvents then uses the snapshot emitter). Defined here so the
+// StreamEvents type assertion compiles on the cross-platform build too.
+type eventBackend interface {
+	streamEvents(ctx context.Context, providerID string, out chan<- vp.Event)
+}
+
 func (p *Provider) GetMetrics(ctx context.Context, entityID string, window vp.MetricWindow) (*vp.MetricSeries, error) {
 	if !p.caps.Has(vp.CapMetrics) {
 		return nil, vp.ErrUnsupported
@@ -596,6 +647,13 @@ func (p *Provider) GetMetrics(ctx context.Context, entityID string, window vp.Me
 	_, hostOK := p.backend.getHost(entityID)
 	if !vmOK && !hostOK {
 		return nil, vp.ErrNotFound
+	}
+	// LIVE path: the real WMI backend serves REAL per-VM/host metrics via the
+	// root\cimv2 Hyper-V perf counters (Win32_PerfFormattedData_HyperV_*).
+	// NOTHING is fabricated; a non-running VM yields ZERO samples (see
+	// live_windows_metrics.go).
+	if mb, ok := p.backend.(metricsBackend); ok {
+		return mb.metrics(ctx, entityID, window)
 	}
 	base := window.Since
 	if base.IsZero() {
@@ -625,12 +683,19 @@ func (p *Provider) StreamEvents(ctx context.Context) (<-chan vp.Event, error) {
 	if !p.caps.Has(vp.CapEvents) {
 		return nil, vp.ErrUnsupported
 	}
-	// REAL content only: emit one truthful vm.state event per VM reflecting its
-	// CURRENT state, then close. No fabricated heartbeat content. (hyperv is a
-	// non-live model provider; a snapshot of real inventory state is the honest
-	// event surface — when wired to a live host's WMI event subscription this
-	// becomes the real __InstanceModificationEvent stream.)
 	ch := make(chan vp.Event, 8)
+	// LIVE path: the real WMI backend streams REAL events by polling the
+	// Msvm_ComputerSystem EnabledState of every VM and emitting vm.state on real
+	// transitions (the same honest mechanism KVM uses).
+	if eb, ok := p.backend.(eventBackend); ok {
+		go eb.streamEvents(ctx, p.id, ch)
+		return ch, nil
+	}
+	// SIM/TEST path: emit one truthful vm.state event per VM reflecting its
+	// CURRENT state, then close. No fabricated heartbeat content. (the sim
+	// backend is a non-live model; a snapshot of real inventory state is the
+	// honest event surface — the live WMI backend takes the eventBackend path
+	// above for the real Msvm_ComputerSystem state-transition stream.)
 	go func() {
 		defer close(ch)
 		now := time.Now().UTC()

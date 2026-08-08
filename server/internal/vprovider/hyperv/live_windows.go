@@ -55,7 +55,7 @@ import (
 // extension bits (console / network write / storage write) that only the real WMI
 // backend implements (the cross-platform sim-backed Provider does NOT advertise
 // these, so the type assertion + cap bit gate them correctly).
-const liveFullCaps = FullCaps | vp.CapConsole | vp.CapNetworkWrite | vp.CapStorageWrite
+const liveFullCaps = FullCaps | vp.CapConsole | vp.CapNativeConsole | vp.CapNetworkWrite | vp.CapStorageWrite
 
 var stderr = os.Stderr
 
@@ -93,6 +93,19 @@ type liveBackend struct {
 	// LOCAL host, or a remote host's name/IP for a DCOM ConnectServer connection.
 	// Used to resolve the console (RDP/VMConnect) host.
 	computerName string
+
+	// cimUser/cimPass replay the credentials used for the virtualization namespace
+	// when lazily connecting to root\cimv2 (where the Hyper-V perf counters live).
+	// cimSvc is the lazy SWbemServices for root\cimv2, created on first metrics use.
+	cimUser string
+	cimPass string
+	cimSvc  *ole.IDispatch
+
+	// clusterSvc is the lazy SWbemServices for root\MSCluster (Windows Failover
+	// Clustering), created on first cluster/node query. nil until first use, and
+	// left nil when root\MSCluster is absent (Failover Clustering not installed /
+	// standalone host) — listClusters then returns nil (no fake cluster).
+	clusterSvc *ole.IDispatch
 }
 
 // NewLive constructs a Provider backed by a live Hyper-V host via direct COM/WMI on
@@ -169,6 +182,7 @@ func newLiveBackend(computerName, username, password string) (*liveBackend, erro
 	svc := connRes.ToIDispatch()
 
 	be := &liveBackend{svc: svc, loc: loc, uni: wmi, computerName: strings.TrimSpace(computerName)}
+	be.cimUser, be.cimPass = username, password
 	be.hostName, be.ver = be.detectHostAndVersion()
 	be.ok = be.hostName != ""
 	return be, nil
@@ -335,6 +349,14 @@ func (l *liveBackend) close() error {
 			l.svc.Release()
 			l.svc = nil
 		}
+		if l.cimSvc != nil {
+			l.cimSvc.Release()
+			l.cimSvc = nil
+		}
+		if l.clusterSvc != nil {
+			l.clusterSvc.Release()
+			l.clusterSvc = nil
+		}
 		if l.uni != nil {
 			l.uni.Release()
 			l.uni = nil
@@ -358,30 +380,50 @@ func (l *liveBackend) hostID() string {
 }
 
 func (l *liveBackend) listHosts() []*hypervHost {
-	// Standalone host modeled as one logical host (and, if a failover cluster is
-	// present, as one cluster of one — see listClusters). We read CPU/memory from the
-	// stdlib-free WMI cim_v2 namespace via a sibling connection would be heavier; the
-	// official virtualization namespace gives us the host identity, so we report core
-	// identity here and best-effort memory via Msvm_Memory of the host.
-	var cores int
-	var memBytes int64
+	// We always read the LOCAL host's logical-processor count from the virtualization
+	// namespace (Msvm_Processor) — used for the local node and ignored for remote ones.
+	cores, memBytes := l.hostResources()
+
+	// Failover cluster present: enumerate the cluster nodes (MSCluster_Node) and
+	// annotate them with the cluster's real node states. The LOCAL node additionally
+	// gets CPU/memory from Msvm_Processor; remote nodes expose identity + state only
+	// (MSCluster_Node carries no Hyper-V hardware counters).
+	var nodes []*hypervHost
+	var clusterName string
 	l.withCOM(func() {
-		// Logical processors assigned to the host.
-		procs := l.query("SELECT DeviceID FROM Msvm_Processor")
-		cores = len(procs)
-		for _, o := range procs {
+		svc := l.mscluster()
+		if svc == nil {
+			return // Failover Clustering not installed -> standalone path below.
+		}
+		nodes = l.clusterNodesLocked(svc)
+		for _, o := range l.clusterQuery(svc, "SELECT Name FROM MSCluster_Cluster") {
+			clusterName = prop(o, "Name")
 			o.Release()
+			break
 		}
 	})
-	h := &hypervHost{
+	if len(nodes) > 0 {
+		for _, h := range nodes {
+			if h.HostID == l.hostID() {
+				h.CPUCores = cores
+				h.MemoryBytes = memBytes
+			}
+			if clusterName != "" {
+				h.ClusterID = clusterName
+			}
+		}
+		return nodes
+	}
+
+	// Standalone host (no failover clustering): modeled as one logical host.
+	return []*hypervHost{{
 		HostID:      l.hostID(),
 		Name:        l.hostName,
 		NodeState:   "Up",
 		CPUCores:    cores,
 		MemoryBytes: memBytes,
 		Version:     l.ver,
-	}
-	return []*hypervHost{h}
+	}}
 }
 
 func (l *liveBackend) getHost(hostID string) (*hypervHost, bool) {
@@ -394,13 +436,191 @@ func (l *liveBackend) getHost(hostID string) (*hypervHost, bool) {
 }
 
 func (l *liveBackend) listClusters() []*hypervCluster {
-	// Standalone host: no failover cluster -> no cluster entity. (MSCluster_* lives in
-	// root\MSCluster and is absent unless the Failover Clustering feature is installed;
-	// we do not synthesize a fake cluster.)
-	return nil
+	var out []*hypervCluster
+	l.withCOM(func() {
+		svc := l.mscluster()
+		if svc == nil {
+			// Failover Clustering feature is NOT installed (root\MSCluster absent): this
+			// is a standalone host. We do NOT synthesize a fake cluster — return nil so
+			// the cluster inventory is empty, exactly like the previous placeholder.
+			return
+		}
+		// Authoritative node list comes from MSCluster_Node (names + states).
+		var nodeNames []string
+		for _, n := range l.clusterNodesLocked(svc) {
+			nodeNames = append(nodeNames, n.HostID)
+		}
+		for _, o := range l.clusterQuery(svc, "SELECT Name,Nodes,State,QuorumType FROM MSCluster_Cluster") {
+			name := prop(o, "Name")
+			if name == "" {
+				name = "cluster"
+			}
+			ids := nodeNames
+			if len(ids) == 0 {
+				// Fall back to the MSCluster_Cluster.Nodes array property only if the
+				// per-node query returned nothing.
+				ids = parseNodesArray(prop(o, "Nodes"))
+			}
+			out = append(out, &hypervCluster{
+				ClusterID: name,
+				Name:      name,
+				NodeIDs:   ids,
+				HAEnabled: true, // a failover cluster provides HA by definition
+			})
+			o.Release()
+		}
+	})
+	return out
 }
 
-func (l *liveBackend) getCluster(string) (*hypervCluster, bool) { return nil, false }
+func (l *liveBackend) getCluster(name string) (*hypervCluster, bool) {
+	for _, c := range l.listClusters() {
+		if c.ClusterID == name || c.Name == name {
+			return c, true
+		}
+	}
+	return nil, false
+}
+
+// hostResources reads the local host's logical-processor count (Msvm_Processor
+// instances) from the virtualization namespace. Returns (cores, memBytes); memBytes
+// is currently best-effort/0 (a real host-memory read needs root\cimv2 and is left
+// to the metrics path). Takes the COM lock itself.
+func (l *liveBackend) hostResources() (cores int, memBytes int64) {
+	l.withCOM(func() {
+		procs := l.query("SELECT DeviceID FROM Msvm_Processor")
+		cores = len(procs)
+		for _, o := range procs {
+			o.Release()
+		}
+	})
+	return cores, memBytes
+}
+
+// msclusterNamespace is the WMI namespace hosting the Windows Failover Clustering
+// provider classes (MSCluster_Cluster, MSCluster_Node, MSCluster_Group, ...). It is
+// registered ONLY when the Failover Clustering feature is installed.
+const msclusterNamespace = `root\MSCluster`
+
+// mscluster returns a SWbemServices for root\MSCluster (the Windows Failover
+// Clustering namespace), lazily connected via the SAME SWbemLocator + credentials as
+// the virtualization namespace (mirrors cimv2() for root\cimv2). Returns nil when
+// the namespace is absent — i.e. when the Failover Clustering feature is NOT
+// installed (a standalone host). Callers MUST treat nil as "no cluster": listClusters
+// returns nil and listHosts falls back to the single standalone host. NEVER panics:
+// a missing namespace surfaces as a ConnectServer error, swallowed here as nil.
+//
+// Must be called from within a withCOM block (like cimv2): it performs a COM call
+// and assigns l.clusterSvc.
+func (l *liveBackend) mscluster() *ole.IDispatch {
+	if l.clusterSvc != nil {
+		return l.clusterSvc
+	}
+	if l.uni == nil {
+		return nil
+	}
+	var connRes *ole.VARIANT
+	var err error
+	if isLocalServer(l.computerName) {
+		connRes, err = oleutil.CallMethod(l.uni, "ConnectServer", ".", msclusterNamespace)
+	} else if l.cimUser != "" {
+		connRes, err = oleutil.CallMethod(l.uni, "ConnectServer", l.computerName, msclusterNamespace, l.cimUser, l.cimPass)
+	} else {
+		connRes, err = oleutil.CallMethod(l.uni, "ConnectServer", l.computerName, msclusterNamespace)
+	}
+	if err != nil {
+		return nil
+	}
+	l.clusterSvc = connRes.ToIDispatch()
+	return l.clusterSvc
+}
+
+// clusterQuery runs a WQL query against a root\MSCluster SWbemServices and returns
+// the result objects. The caller MUST Release each object. Returns nil on error (the
+// caller treats this as "clustering unavailable"). Does NOT acquire the COM lock —
+// callers invoke it from within a withCOM block (mirrors query()/perfQuery()).
+func (l *liveBackend) clusterQuery(svc *ole.IDispatch, wql string) []*ole.IDispatch {
+	if svc == nil {
+		return nil
+	}
+	resRaw, err := oleutil.CallMethod(svc, "ExecQuery", wql)
+	if err != nil {
+		return nil
+	}
+	res := resRaw.ToIDispatch()
+	defer res.Release()
+	return enumDispatch(res)
+}
+
+// clusterNodesLocked enumerates the failover-cluster nodes via MSCluster_Node. The
+// caller MUST already hold l.mu (via withCOM). Each node's NodeState is derived from
+// MSCluster_Node.State via clusterNodeState(); CPU/memory stay zero here and are
+// filled in by the caller for the LOCAL node (MSCluster_Node exposes no Hyper-V
+// hardware counters).
+func (l *liveBackend) clusterNodesLocked(svc *ole.IDispatch) []*hypervHost {
+	var out []*hypervHost
+	for _, o := range l.clusterQuery(svc, "SELECT Name,NodeName,State FROM MSCluster_Node") {
+		name := prop(o, "Name")
+		if name == "" {
+			name = prop(o, "NodeName")
+		}
+		out = append(out, &hypervHost{
+			HostID:    name,
+			Name:      name,
+			NodeState: clusterNodeState(int(propInt(o, "State"))),
+			Version:   l.ver,
+		})
+		o.Release()
+	}
+	return out
+}
+
+// clusterNodeState maps an MSCluster_Node.State integer to the hypervHost.NodeState
+// string token consumed by normalizeNodeState (hyperv.go), which in turn maps to the
+// contract NodeStateKind.
+//
+// MSCluster_Node.State reference (root\MSCluster):
+//
+//	-1 Down        -> "Down"      -> vp.NodeDown
+//	 0 Up          -> "Up"        -> vp.NodeUp
+//	 1 Paused      -> "Paused"    -> vp.NodeMaintenance
+//	 2 Joining     -> "Joining"   -> vp.NodeDegraded
+//	 (anything else, e.g. 3 Detached) -> "" -> vp.NodeUnknown
+func clusterNodeState(state int) string {
+	switch state {
+	case 0:
+		return "Up"
+	case -1:
+		return "Down"
+	case 1:
+		return "Paused"
+	case 2:
+		return "Joining"
+	default:
+		return ""
+	}
+}
+
+// parseNodesArray parses the MSCluster_Cluster.Nodes array property as rendered by
+// prop() — a WMI string array typically comes back as "[node1 node2]" (space /
+// locale dependent). It is a FALLBACK used only when the MSCluster_Node query yields
+// no rows; the authoritative node list comes from MSCluster_Node.
+func parseNodesArray(s string) []string {
+	s = strings.Trim(s, "[]")
+	if s == "" {
+		return nil
+	}
+	parts := strings.FieldsFunc(s, func(r rune) bool {
+		return r == ' ' || r == ',' || r == ';' || r == '\t' || r == '\n'
+	})
+	var out []string
+	for _, p := range parts {
+		if p = strings.TrimSpace(p); p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
+}
 
 // --- VMs ---
 
@@ -875,17 +1095,8 @@ func (l *liveBackend) snapshotService() *ole.IDispatch {
 
 // --- helpers ---
 
-// wqlEscape escapes a string for safe inclusion inside a single-quoted WQL string
-// literal. WQL treats backslash as an escape character and single quote as the
-// string delimiter, so both must be escaped to prevent WQL injection via
-// attacker-controlled identifiers (e.g. a VM/snapshot id from a URL param). Without
-// this, an id such as `x' OR Name LIKE '%` would broaden the query's target set —
-// dangerous on the lifecycle paths (DestroySystem / RequestStateChange / snapshot).
-func wqlEscape(s string) string {
-	s = strings.ReplaceAll(s, `\`, `\\`)
-	s = strings.ReplaceAll(s, `'`, `\'`)
-	return s
-}
+// wqlEscape now lives in provider.go (build-tag-free) so the WinRM backend, which
+// builds the same CIM filters on non-Windows, shares one escaper.
 
 // parseCIMDate parses a WMI CIM_DATETIME ("yyyymmddHHMMSS.mmmmmm+UUU") to unix seconds.
 func parseCIMDate(s string) int64 {

@@ -55,8 +55,8 @@ Verified from the code:
 | Lifecycle/HW | Serial / text console (`<serial>`/`<console>`) | missing (no serial device; only graphical) | P1 | Proxmox (xterm.js), XO, vCenter | M |
 | Lifecycle/HW | Guest-agent channel (`org.qemu.guest_agent`) + integration | missing (not in create XML; no IP/FS/shutdown via agent) | P0 | qemu-ga everywhere; VMware Tools; Prism | M |
 | Lifecycle/HW | Boot device order UI (`<boot order>` per device) | partial (only BootISO forces order=1; no UI, no per-disk/NIC order) | P1 | all | S |
-| Lifecycle/HW | VM templates (mark VM as template, deploy-from-template) | missing (no template concept; clone exists but no template lifecycle) | P0 | vCenter, Proxmox, Prism, XO | M |
-| Lifecycle/HW | Cloud-init / sysprep guest customization | missing (no nocloud ISO, no Windows sysprep) | P0 | Proxmox, vCenter (customization specs), XO | M |
+| Lifecycle/HW | VM templates (mark VM as template, deploy-from-template) | done (`TemplateManager.MarkTemplate` + `IsTemplate` domain metadata; clone-from-template via the existing Clone op) | — | — | — |
+| Lifecycle/HW | Cloud-init / sysprep guest customization | done (`CloudInitSpec` nocloud seed ISO via `kvm/cloudinit.go`; `SysprepSpec` autounattend ISO via `kvm/sysprep.go`; KVM live backend builds both seed ISOs) | — | — | — |
 | Lifecycle/HW | Reconfigure: change firmware/topology/devices live or offline | partial (vCPU+mem only) | P0 | all | M |
 | Lifecycle/HW | RAM/CPU hot-add as explicit capability (not just config set) | partial (config+live set, no guest-side guarantee/UI) | P1 | vCenter, Proxmox | S |
 | Lifecycle/HW | Watchdog device / auto-restart | missing | P2 | Proxmox, vCenter | S |
@@ -67,15 +67,15 @@ Verified from the code:
 | Segment | Feature | Status | Priority | Competitor ref | Effort |
 |---|---|---|---|---|---|
 | Storage | Thin vs thick provisioning choice | missing (qcow2 default; no allocation policy) | P1 | vCenter (thin/thick/EZT), Proxmox, Prism | M |
-| Storage | Online (running-VM) disk resize / grow | missing (no resize op in contract or KVM) | P0 | all | M |
+| Storage | Online (running-VM) disk resize / grow | done (`DiskResizer.ResizeDisk` + `CapDiskResize` in the contract; KVM live `DomainBlockResize`) | — | — | — |
 | Storage | Storage migration / live storage vMotion | partial (MigrateOptions.TargetStorage exists; KVM migrate ignores it) | P0 | vCenter (svMotion), Proxmox move-disk, XO | L |
 | Storage | Datastore / volume browser (files in a pool) | partial (ListVolumes per pool; no tree/file browse) | P1 | vCenter datastore browser, Proxmox | M |
 | Storage | Multipath (iSCSI/FC) | missing | P2 | vCenter, Prism | L |
-| Storage | Disk QoS / IOPS + bandwidth limits (`<iotune>`) | missing | P1 | vCenter (SIOC), Proxmox, Prism | M |
+| Storage | Disk QoS / IOPS + bandwidth limits (`<iotune>`) | done (`DiskQoSManager.SetDiskQoS` + `CapDiskQoS` in the contract; KVM live `DomainSetBlockIoTune`) | — | — | — |
 | Storage | TRIM / discard (`discard='unmap'`) | missing | P1 | Proxmox, vCenter | S |
 | Storage | Shared storage awareness for live-migrate | partial (pools list HostIDs; no shared-vs-local gating) | P1 | all | M |
-| Storage | Snapshot tree visualization + branch merge/delete | partial (flat list w/ ParentID field; KVM lists name only, no delete-single, no merge UI) | P0 | vCenter snapshot manager, Proxmox, XO delta tree | M |
-| Storage | Delete a single snapshot (not just revert) | missing (no DeleteSnapshot op) | P0 | all | S |
+| Storage | Snapshot tree visualization + branch merge/delete | partial (flat list w/ ParentID field; KVM lists name only; delete-single now DONE; merge UI still missing) | P0 | vCenter snapshot manager, Proxmox, XO delta tree | M |
+| Storage | Delete a single snapshot (not just revert) | done (`DeleteSnapshot` in the contract; KVM live `DomainSnapshotDelete`) | — | — | — |
 | Storage | Storage backends as real VM disk / backup targets | partial (backends only Test connectivity today) | P1 | n/a (UniHV differentiator) | M |
 
 ## 3. Networking
@@ -97,7 +97,8 @@ Verified from the code:
 
 | Segment | Feature | Status | Priority | Competitor ref | Effort |
 |---|---|---|---|---|---|
-| Console | noVNC graphical console | have (guacd bridge) | — | — | — |
+| Console | noVNC graphical console (KVM/ESXi/Xen VNC via guacd) | have (guacd bridge) | — | — | — |
+| Console | Hyper-V graphical console | have in code (native WMI framebuffer, NOT guacd), **not yet proven on a real host** — Hyper-V has no VNC; VMConnect (RDP-over-VMBus TCP 2179) is not standard RDP, so guacd cannot attach. Served via NativeConsoleProvider: `GetVirtualSystemThumbnailImage` framebuffer + `Msvm_Keyboard`/`Msvm_SyntheticMouse` input, over the mTLS agent (≥0.6.0), WinRM, or local WMI. Pointer positions travel normalized (0..65535) and are expanded with `Msvm_VideoHead` resolution, because the frame is a scaled thumbnail and `SetAbsolutePosition` takes guest-screen pixels. | — | — | — |
 | Console | SPICE console (audio/USB/multi-monitor) | partial (endpoint Kind reports spice; no SPICE web client) | P1 | Proxmox, RHV | M |
 | Console | Serial / text console in browser | missing (no serial device, no xterm bridge) | P1 | Proxmox, XO, vCenter | M |
 | Console | Console copy/paste (clipboard sync) | missing | P2 | vCenter, Proxmox | M |
@@ -196,6 +197,12 @@ Verified from the code:
 Ranked for maximum best-in-class movement per unit of effort. Items chosen because they unblock
 real-world VM workloads (Windows 11, GPU, automation) and convert existing half-built capability
 into shipped value.
+
+> ⚠️ **Mise à jour (2026-07-09):** les items #2 (delete-single snapshot), #4 (online
+> disk resize), #7 (cloud-init/sysprep), #8 (VM templates) et la partie Disk QoS de
+> #12 sont **désormais implémentés** (voir les lignes correspondantes ci-dessus
+> marquées `done`). Le classement reste historique ; à réévaluer lors de la
+> prochaine vague de planification.
 
 | # | Feature | Segment | Pri | Effort | Why now |
 |---|---|---|---|---|---|

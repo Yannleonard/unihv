@@ -2,10 +2,12 @@ package api
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"log"
 	"strconv"
 	"strings"
+	"time"
 
 	"net/http"
 
@@ -36,13 +38,16 @@ func (s *Server) VMConsoleWS(w http.ResponseWriter, r *http.Request) {
 		authz.WriteError(w, r, authz.Errorf(authz.ErrCSRFFailed, "Origin not allowed for WebSocket."))
 		return
 	}
-	if s.cfg.GuacdAddr == "" {
-		authz.WriteError(w, r, authz.Errorf(authz.ErrMethodNotAllowed, "Integrated console is not enabled (no guacd)."))
-		return
-	}
-
 	p, found := s.resolveVMProvider(w, r)
 	if !found {
+		return
+	}
+	if native, ok := p.(vprovider.NativeConsoleProvider); ok && p.Capabilities().Has(vprovider.CapNativeConsole) {
+		s.serveNativeConsole(w, r, native)
+		return
+	}
+	if s.cfg.GuacdAddr == "" {
+		authz.WriteError(w, r, authz.Errorf(authz.ErrMethodNotAllowed, "Integrated console is not enabled (no guacd)."))
 		return
 	}
 	cp, impl := p.(vprovider.ConsoleProvider)
@@ -126,6 +131,186 @@ func (s *Server) VMConsoleWS(w http.ResponseWriter, r *http.Request) {
 	}
 	cancel()
 	_ = io.Discard
+}
+
+type nativeConsoleInput struct {
+	Type    string `json:"type"`
+	KeyCode uint32 `json:"keyCode,omitempty"`
+	Down    bool   `json:"down,omitempty"`
+	X       int    `json:"x,omitempty"`
+	Y       int    `json:"y,omitempty"`
+	Buttons uint8  `json:"buttons,omitempty"`
+}
+
+// maxConsecutiveFrameErrors is how many failed framebuffer grabs in a row end the
+// session. A VM that is booting, resetting or changing video mode has no framebuffer
+// for a few seconds; killing the console on the FIRST error made those states look
+// like a broken console.
+const maxConsecutiveFrameErrors = 5
+
+// serveNativeConsole streams real Hyper-V framebuffer snapshots and accepts
+// only bounded, typed keyboard/mouse operations. It intentionally does not use
+// VMConnect TCP 2179 as RDP and does not require guest networking or credentials.
+//
+// Every input costs a real hypervisor round-trip (a remote PowerShell run on the WinRM
+// path), so pointer MOTION is coalesced: only the most recent position matters and
+// stale ones are dropped instead of queueing behind a console that cannot keep up.
+// Button transitions, keys and ctrl-alt-del are never coalesced — losing a click or a
+// keystroke is not acceptable.
+func (s *Server) serveNativeConsole(w http.ResponseWriter, r *http.Request, native vprovider.NativeConsoleProvider) {
+	width, height := 1024, 768
+	if v, err := strconv.Atoi(r.URL.Query().Get("w")); err == nil && v >= 320 && v <= 1280 {
+		width = v
+	}
+	if v, err := strconv.Atoi(r.URL.Query().Get("h")); err == nil && v >= 240 && v <= 1024 {
+		height = v
+	}
+	vmID := chi.URLParam(r, "vmID")
+	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{OriginPatterns: originPatterns(s.cfg.AllowedOrigins)})
+	if err != nil {
+		return
+	}
+	defer conn.Close(websocket.StatusNormalClosure, "")
+	conn.SetReadLimit(4096)
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+
+	motion := make(chan nativeConsoleInput, 1)    // coalescing slot: newest wins
+	discrete := make(chan nativeConsoleInput, 64) // must-deliver: clicks, keys, C-A-D
+
+	// reader: validate, classify, never block on a slow hypervisor.
+	go func() {
+		defer cancel()
+		var lastButtons uint8
+		for {
+			_, data, readErr := conn.Read(ctx)
+			if readErr != nil {
+				return
+			}
+			var in nativeConsoleInput
+			if json.Unmarshal(data, &in) != nil {
+				continue
+			}
+			switch in.Type {
+			case "key":
+				if in.KeyCode == 0 || in.KeyCode > 255 {
+					continue
+				}
+			case "mouse":
+				if in.X < 0 || in.X >= width || in.Y < 0 || in.Y >= height || in.Buttons > 7 {
+					continue
+				}
+				if in.Buttons == lastButtons {
+					// Pure motion: replace whatever is still pending.
+					select {
+					case motion <- in:
+					default:
+						select {
+						case <-motion:
+						default:
+						}
+						select {
+						case motion <- in:
+						default:
+						}
+					}
+					continue
+				}
+			case "ctrl_alt_del":
+			default:
+				continue
+			}
+			select {
+			case discrete <- in:
+				// Only now is the transition really in flight; updating lastButtons on a
+				// dropped event would make the next moves look like plain motion and
+				// swallow the press entirely.
+				if in.Type == "mouse" {
+					lastButtons = in.Buttons
+				}
+			default:
+				log.Printf("console: native input queue full for vm=%s, dropped %s", vmID, in.Type)
+			}
+		}
+	}()
+
+	// dispatcher: applies one operation at a time (the providers are not concurrent).
+	go func() {
+		for {
+			var in nativeConsoleInput
+			select {
+			case <-ctx.Done():
+				return
+			case in = <-discrete:
+			case in = <-motion:
+			}
+			callCtx, callCancel := context.WithTimeout(ctx, 10*time.Second)
+			var opErr error
+			switch in.Type {
+			case "key":
+				opErr = native.NativeConsoleKey(callCtx, vmID, in.KeyCode, in.Down)
+			case "mouse":
+				x, y := normalizePointer(in.X, in.Y, width, height)
+				opErr = native.NativeConsoleMouse(callCtx, vmID, x, y, in.Buttons)
+			case "ctrl_alt_del":
+				opErr = native.NativeConsoleCtrlAltDel(callCtx, vmID)
+			}
+			callCancel()
+			if opErr != nil {
+				log.Printf("console: native input failed for vm=%s (%s): %v", vmID, in.Type, opErr)
+			}
+		}
+	}()
+
+	// WMI thumbnail generation is deliberately capped at 2 fps to bound CPU and
+	// mTLS traffic while remaining responsive for firmware/install consoles.
+	ticker := time.NewTicker(500 * time.Millisecond)
+	defer ticker.Stop()
+	consecutiveErrors := 0
+	for first := true; ; first = false {
+		if !first {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+			}
+		}
+		frameCtx, frameCancel := context.WithTimeout(ctx, 15*time.Second)
+		frame, frameErr := native.NativeConsoleFrame(frameCtx, vmID, width, height)
+		frameCancel()
+		if frameErr != nil {
+			consecutiveErrors++
+			fatal := consecutiveErrors >= maxConsecutiveFrameErrors
+			if err := writeNativeConsoleJSON(ctx, conn, map[string]any{
+				"type": "error", "message": frameErr.Error(), "fatal": fatal,
+			}); err != nil || fatal {
+				return
+			}
+			continue
+		}
+		consecutiveErrors = 0
+		if err := writeNativeConsoleJSON(ctx, conn, map[string]any{"type": "frame", "frame": frame}); err != nil {
+			return
+		}
+	}
+}
+
+// normalizePointer maps a click at frame pixel (x,y) of a width x height frame onto the
+// device-independent 0..NativeConsoleAbsMax pointer space the providers expect. The
+// frame is a SCALED thumbnail of the guest screen, so its pixels are NOT a guest
+// position; only the provider knows the guest's real resolution. Edges map exactly to
+// 0 and NativeConsoleAbsMax so the pointer can reach every corner.
+func normalizePointer(x, y, width, height int) (int, int) {
+	return x * vprovider.NativeConsoleAbsMax / max(1, width-1),
+		y * vprovider.NativeConsoleAbsMax / max(1, height-1)
+}
+
+func writeNativeConsoleJSON(ctx context.Context, conn *websocket.Conn, value any) error {
+	data, err := json.Marshal(value)
+	if err != nil {
+		return err
+	}
+	return conn.Write(ctx, websocket.MessageText, data)
 }
 
 // guacParamsFor maps a normalized ConsoleEndpoint to guac.Params (protocol + host/

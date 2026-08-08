@@ -19,9 +19,10 @@ import (
 type ConsoleKind string
 
 const (
-	ConsoleVNC   ConsoleKind = "vnc"   // KVM/libvirt, ESXi (MKS over VNC)
-	ConsoleSPICE ConsoleKind = "spice" // KVM/libvirt SPICE
-	ConsoleRDP   ConsoleKind = "rdp"   // Hyper-V (VMConnect/RDP)
+	ConsoleVNC    ConsoleKind = "vnc"    // KVM/libvirt, ESXi (MKS over VNC)
+	ConsoleSPICE  ConsoleKind = "spice"  // KVM/libvirt SPICE
+	ConsoleRDP    ConsoleKind = "rdp"    // Hyper-V (VMConnect/RDP)
+	ConsoleNative ConsoleKind = "native" // Hypervisor framebuffer + typed input
 )
 
 // ConsoleEndpoint describes how to reach a VM's graphical console. The API turns
@@ -46,6 +47,42 @@ type ConsoleProvider interface {
 	Console(ctx context.Context, vmID string) (*ConsoleEndpoint, error)
 }
 
+// NativeConsoleFrame is a real framebuffer snapshot produced by a hypervisor.
+// Data contains an encoded image of MIMEType (currently image/png), never mock
+// pixels or guest credentials.
+type NativeConsoleFrame struct {
+	MIMEType string `json:"mimeType"`
+	Width    int    `json:"width"`
+	Height   int    `json:"height"`
+	Data     []byte `json:"data"`
+}
+
+// NativeConsoleAbsMax is the upper bound of the device-independent absolute pointer
+// space used by NativeConsoleMouse. Callers normalize the pointer position against
+// the FRAME they are displaying; the provider re-scales to whatever the hypervisor
+// expects. The frame is a SCALED thumbnail of the guest screen, so raw frame pixels
+// are NOT a valid pointer position: Hyper-V's Msvm_SyntheticMouse.SetAbsolutePosition
+// takes guest-screen pixels ("The new horizontal position of the mouse cursor, in
+// pixels", per the shipped root\virtualization\v2 MOF), which the provider derives
+// from Msvm_VideoHead.Current{Horizontal,Vertical}Resolution.
+const NativeConsoleAbsMax = 65535
+
+// NativeConsoleProvider exposes a host-native framebuffer and typed input path.
+// It is used for Hyper-V VMConnect semantics, which are not ordinary RDP and
+// therefore cannot truthfully be sent to guacd on TCP 2179.
+type NativeConsoleProvider interface {
+	NativeConsoleFrame(ctx context.Context, vmID string, width, height int) (*NativeConsoleFrame, error)
+	// NativeConsoleKey presses/releases one Windows Virtual-Key code (1..255).
+	NativeConsoleKey(ctx context.Context, vmID string, keyCode uint32, down bool) error
+	// NativeConsoleMouse moves the absolute pointer and sets the button state.
+	// x and y are normalized to 0..NativeConsoleAbsMax (NOT frame pixels — see
+	// NativeConsoleAbsMax). buttons is a bit mask matching the DOM MouseEvent.buttons
+	// low bits: bit0=left, bit1=right, bit2=middle, which is also the 1-based button
+	// index order Msvm_SyntheticMouse.SetButtonState expects (1=left, 2=right, 3=middle).
+	NativeConsoleMouse(ctx context.Context, vmID string, x, y int, buttons uint8) error
+	NativeConsoleCtrlAltDel(ctx context.Context, vmID string) error
+}
+
 // --- network write ---
 
 // NetworkSpec is a normalized virtual-network create request.
@@ -54,7 +91,7 @@ type NetworkSpec struct {
 	Type   string `json:"type"`             // bridge|nat|vlan|isolated|portgroup
 	Bridge string `json:"bridge,omitempty"` // host bridge name (bridge type)
 	VLAN   int    `json:"vlan,omitempty"`
-	CIDR   string `json:"cidr,omitempty"`   // for nat/managed networks (e.g. 192.168.50.0/24)
+	CIDR   string `json:"cidr,omitempty"` // for nat/managed networks (e.g. 192.168.50.0/24)
 	HostID string `json:"hostId,omitempty"`
 }
 
@@ -98,6 +135,22 @@ type StorageProvider interface {
 	DeleteVolume(ctx context.Context, storageID, volumeID string) (*Task, error)
 	// UploadISO streams an ISO image into a pool under name; returns the volume.
 	UploadISO(ctx context.Context, storageID, name string, size int64, r io.Reader) (*Volume, error)
+}
+
+// SharedISO identifies an immutable master artifact. Remote outbound agents use
+// the ID to pull bytes from the mTLS gateway; the digest is verified before the
+// provider reports the replica ready.
+type SharedISO struct {
+	ID        string `json:"id"`
+	Name      string `json:"name"`
+	SizeBytes int64  `json:"sizeBytes"`
+	SHA256    string `json:"sha256"`
+}
+
+// SharedISOProvider is implemented when a provider can materialize a shared ISO
+// without the API process streaming an io.Reader directly (notably Hyper-V agents).
+type SharedISOProvider interface {
+	SyncSharedISO(ctx context.Context, storageID string, iso SharedISO) (*Volume, error)
 }
 
 // --- hot-plug device management (live attach/detach on a RUNNING VM) ---
@@ -249,6 +302,42 @@ type StorageMigrator interface {
 	MigrateStorage(ctx context.Context, vmID, diskID, targetStorageID string) (*Task, error)
 }
 
+// --- HA failover (FailoverProvider) ---
+
+// FailoverProvider is implemented by providers that can trigger an HA failover
+// (move a VM to another node because its current host failed / is being drained).
+// For ESXi this is a real VirtualMachine.Relocate (vMotion / cold relocate) onto a
+// healthy host; for KVM it reuses MigrateVM where a target host exists. Requires
+// CapFailover. The sim backend does NOT implement it → ErrUnsupported.
+type FailoverProvider interface {
+	// FailoverVM moves vmID to a healthy node in its cluster (HA restart / drain).
+	// If targetNodeID is empty, the provider selects the best node automatically
+	// (least-loaded healthy host in the VM's cluster).
+	FailoverVM(ctx context.Context, vmID, targetNodeID string) (*Task, error)
+}
+
+// --- DRS-style placement recommendations (PlacementProvider) ---
+
+// PlacementRecommendation is a DRS-style VM placement suggestion.
+type PlacementRecommendation struct {
+	VMID         string `json:"vmId"`
+	VMName       string `json:"vmName,omitempty"`
+	TargetNodeID string `json:"targetNodeId"`
+	TargetName   string `json:"targetName,omitempty"`
+	Reason       string `json:"reason,omitempty"`   // "balance-load" | "anti-affinity" | "power-on-placement"
+	Priority     int    `json:"priority,omitempty"` // 1=high, 5=low (DRS priority)
+}
+
+// PlacementProvider is implemented by providers that compute DRS-style placement
+// recommendations for a cluster. For ESXi this surfaces the native
+// ClusterComputeResource.Recommendation list; when DRS is disabled or the cluster
+// is balanced the result is empty — NEVER fabricated. Requires CapDRSPlacement.
+type PlacementProvider interface {
+	// PlacementRecommendations returns DRS-style placement suggestions for VMs in
+	// clusterID (balance, power-on placement, rule violations).
+	PlacementRecommendations(ctx context.Context, clusterID string) ([]PlacementRecommendation, error)
+}
+
 // Capability bits for the optional interfaces (continue the CapabilityMatrix).
 // They are defined here (not in capability.go) to keep the extension self-contained;
 // being in the same package they share the same iota space is NOT required because
@@ -283,6 +372,19 @@ const (
 	// CapStorageMigrate declares LIVE storage migration: move a running VM's disk to
 	// another pool/path via DomainBlockCopy + pivot (StorageMigrator). Lot 5A.
 	CapStorageMigrate CapabilityMatrix = 1 << 42
+	// CapFailover declares a triggered HA failover: relocate a VM onto a healthy
+	// node in its cluster (HA restart / host drain) via FailoverProvider.
+	CapFailover CapabilityMatrix = 1 << 43
+	// CapDRSPlacement declares DRS-style cluster placement recommendations
+	// (balance / power-on placement / rule violations) via PlacementProvider.
+	CapDRSPlacement CapabilityMatrix = 1 << 44
+	// CapNativeConsole declares a host-native framebuffer + typed-input console
+	// (NativeConsoleProvider), used for Hyper-V VMConnect semantics which are NOT
+	// ordinary RDP and cannot be sent to guacd on TCP 2179. Assigned a unique high
+	// bit: it previously ALIASED CapNetworkWrite (both were 1<<33), which silently
+	// conflated the two capabilities — a provider advertising one appeared to
+	// advertise the other. Keep this the highest bit so it never collides.
+	CapNativeConsole CapabilityMatrix = 1 << 45
 )
 
 // extTokens maps the extension capability bits to wire tokens (appended to the
@@ -292,6 +394,7 @@ var extTokens = []struct {
 	token string
 }{
 	{CapConsole, "console"},
+	{CapNativeConsole, "native_console"},
 	{CapNetworkWrite, "network_write"},
 	{CapStorageWrite, "storage_write"},
 	{CapHotPlug, "hotplug"},
@@ -302,6 +405,8 @@ var extTokens = []struct {
 	{CapResourceControl, "resource_control"},
 	{CapDiskQoS, "disk_qos"},
 	{CapStorageMigrate, "storage_migrate"},
+	{CapFailover, "failover"},
+	{CapDRSPlacement, "drs_placement"},
 }
 
 // ExtStrings returns the active EXTENSION capability tokens (console/network_write/

@@ -22,6 +22,7 @@ import { IconRefresh, IconAlert } from "./icons";
 interface Props {
   pid: string;
   vmId: string;
+  native?: boolean;
 }
 
 // Guacamole.Client.onstatechange numeric states.
@@ -53,7 +54,12 @@ function buildConnectString(w: number, h: number): string {
   return `w=${w}&h=${h}&dpi=96`;
 }
 
-export function ConsolePanel({ pid, vmId }: Props) {
+export function ConsolePanel({ pid, vmId, native = false }: Props) {
+  if (native) return <NativeConsolePanel pid={pid} vmId={vmId} />;
+  return <GuacamoleConsolePanel pid={pid} vmId={vmId} />;
+}
+
+function GuacamoleConsolePanel({ pid, vmId }: Props) {
   const containerRef = useRef<HTMLDivElement>(null);
   const displayHostRef = useRef<HTMLDivElement>(null);
   const clientRef = useRef<GuacClient | null>(null);
@@ -348,6 +354,155 @@ export function ConsolePanel({ pid, vmId }: Props) {
             </div>
           ) : null}
         </div>
+      </div>
+    </div>
+  );
+}
+
+type NativeFrame = { type: "frame"; frame: { mimeType: string; width: number; height: number; data: string } };
+// `fatal` distinguishes a transient miss (VM booting / resetting / changing video mode,
+// the server keeps retrying) from the end of the session.
+type NativeError = { type: "error"; message: string; fatal?: boolean };
+
+// Pointer motion is throttled because every event costs a real hypervisor round-trip
+// (a remote PowerShell run on the WinRM path). Button transitions bypass the throttle:
+// a click must never be dropped.
+const MOUSE_MOVE_INTERVAL_MS = 60;
+
+function NativeConsolePanel({ pid, vmId }: Props) {
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const socketRef = useRef<WebSocket | null>(null);
+  const [phase, setPhase] = useState<Phase>("connecting");
+  const [errorMsg, setErrorMsg] = useState("");
+  const [fullscreen, setFullscreen] = useState(false);
+  const [attempt, setAttempt] = useState(0);
+  const lastMoveRef = useRef(0);
+  const lastButtonsRef = useRef(0);
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    setPhase("connecting");
+    setErrorMsg("");
+    lastButtonsRef.current = 0;
+    lastMoveRef.current = 0;
+    const ws = new WebSocket(`${buildWsUrl(pid, vmId)}?w=1024&h=768`);
+    socketRef.current = ws;
+    ws.onopen = () => setPhase("connected");
+    ws.onmessage = async (event) => {
+      let message: NativeFrame | NativeError;
+      try {
+        message = JSON.parse(String(event.data));
+      } catch {
+        return;
+      }
+      if (message.type === "error") {
+        setErrorMsg(message.message);
+        // Only a fatal error ends the console; otherwise stay connected and let the
+        // next frame clear the banner.
+        if (message.fatal) setPhase("error");
+        return;
+      }
+      const { frame } = message;
+      const image = new Image();
+      image.onload = () => {
+        canvas.width = frame.width;
+        canvas.height = frame.height;
+        canvas.getContext("2d")?.drawImage(image, 0, 0);
+      };
+      image.src = `data:${frame.mimeType};base64,${frame.data}`;
+      // A frame arrived: whatever transient error was showing is over.
+      setErrorMsg("");
+      setPhase("connected");
+    };
+    ws.onerror = () => {
+      setErrorMsg("Native Hyper-V console connection failed.");
+      setPhase("error");
+    };
+    ws.onclose = () => setPhase((current) => (current === "error" ? current : "disconnected"));
+    return () => {
+      socketRef.current = null;
+      ws.close();
+    };
+  }, [pid, vmId, attempt]);
+
+  const send = (value: object) => {
+    if (socketRef.current?.readyState === WebSocket.OPEN) socketRef.current.send(JSON.stringify(value));
+  };
+  const toVirtualKey = (event: React.KeyboardEvent<HTMLCanvasElement>): number => {
+    if (/^Key[A-Z]$/.test(event.code)) return event.code.charCodeAt(3);
+    if (/^Digit[0-9]$/.test(event.code)) return event.code.charCodeAt(5);
+    const byCode: Record<string, number> = {
+      Backquote: 192, Minus: 189, Equal: 187, BracketLeft: 219, BracketRight: 221,
+      Backslash: 220, Semicolon: 186, Quote: 222, Comma: 188, Period: 190, Slash: 191,
+      Numpad0: 96, Numpad1: 97, Numpad2: 98, Numpad3: 99, Numpad4: 100,
+      Numpad5: 101, Numpad6: 102, Numpad7: 103, Numpad8: 104, Numpad9: 105,
+      NumpadMultiply: 106, NumpadAdd: 107, NumpadSubtract: 109, NumpadDecimal: 110, NumpadDivide: 111,
+    };
+    return byCode[event.code] ?? ({ Enter: 13, Escape: 27, Backspace: 8, Tab: 9, Space: 32,
+      Shift: 16, Control: 17, Alt: 18, Meta: 91, CapsLock: 20, NumLock: 144,
+      Insert: 45, Delete: 46, ArrowLeft: 37, ArrowUp: 38, ArrowRight: 39, ArrowDown: 40,
+      Home: 36, End: 35, PageUp: 33, PageDown: 34, Pause: 19, PrintScreen: 44,
+      F1: 112, F2: 113, F3: 114, F4: 115, F5: 116, F6: 117, F7: 118, F8: 119,
+      F9: 120, F10: 121, F11: 122, F12: 123 } as Record<string, number>)[event.key] ?? 0;
+  };
+  const key = (event: React.KeyboardEvent<HTMLCanvasElement>, down: boolean) => {
+    const keyCode = toVirtualKey(event);
+    if (keyCode) {
+      event.preventDefault();
+      send({ type: "key", keyCode, down });
+    }
+  };
+  const mouse = (event: React.MouseEvent<HTMLCanvasElement>) => {
+    const canvas = canvasRef.current;
+    // No frame yet -> no coordinate space to map into; nothing meaningful to send.
+    if (!canvas || canvas.width === 0 || canvas.height === 0) return;
+    // MouseEvent.buttons already encodes bit0=left, bit1=right, bit2=middle — the same
+    // order as Msvm_SyntheticMouse's 1-based ButtonIndex (1=left, 2=right, 3=middle),
+    // so it travels as-is. (An earlier revision re-mapped it and swapped middle/right.)
+    const buttons = event.buttons & 7;
+    const buttonsChanged = buttons !== lastButtonsRef.current;
+    const now = Date.now();
+    // Throttle pure motion; never throttle a press or a release.
+    if (!buttonsChanged && now - lastMoveRef.current < MOUSE_MOVE_INTERVAL_MS) return;
+    lastButtonsRef.current = buttons;
+    lastMoveRef.current = now;
+    const rect = canvas.getBoundingClientRect();
+    const x = Math.max(0, Math.min(canvas.width - 1, Math.round(((event.clientX - rect.left) * canvas.width) / rect.width)));
+    const y = Math.max(0, Math.min(canvas.height - 1, Math.round(((event.clientY - rect.top) * canvas.height) / rect.height)));
+    send({ type: "mouse", x, y, buttons });
+  };
+
+  return (
+    <div className="card" style={fullscreen ? { position: "fixed", inset: 0, zIndex: 1000, background: "#000" } : { overflow: "hidden" }}>
+      <div className="card-header">
+        <span className="card-title">Hyper-V native console · {phase}</span>
+        <div className="row" style={{ gap: "var(--sp-2)" }}>
+          <ActionButton size="sm" variant="ghost" onClick={() => send({ type: "ctrl_alt_del" })}>Ctrl+Alt+Del</ActionButton>
+          <ActionButton size="sm" variant="ghost" onClick={() => setFullscreen((value) => !value)}>{fullscreen ? "Exit fullscreen" : "Fullscreen"}</ActionButton>
+          <ActionButton size="sm" variant="ghost" onClick={() => setAttempt((value) => value + 1)}><IconRefresh size={14} />Reconnect</ActionButton>
+        </div>
+      </div>
+      <div className="card-body" style={{ position: "relative", padding: 0, height: fullscreen ? "calc(100vh - 52px)" : 600, display: "grid", placeItems: "center", background: "#000" }}>
+        {errorMsg ? (
+          <div
+            style={{
+              position: "absolute",
+              top: 12,
+              left: "50%",
+              transform: "translateX(-50%)",
+              zIndex: 3,
+              color: "var(--danger, #E5484D)",
+              background: "rgba(6,19,32,0.86)",
+              padding: "var(--sp-2) var(--sp-3)",
+              borderRadius: 6,
+            }}
+          >
+            <IconAlert size={16} /> {errorMsg}
+            {phase === "error" ? null : " — retrying…"}
+          </div>
+        ) : null}
+        <canvas ref={canvasRef} tabIndex={0} aria-label="Hyper-V virtual machine console" onKeyDown={(event) => key(event, true)} onKeyUp={(event) => key(event, false)} onMouseMove={mouse} onMouseDown={mouse} onMouseUp={mouse} onContextMenu={(event) => event.preventDefault()} style={{ maxWidth: "100%", maxHeight: "100%", outline: "none" }} />
       </div>
     </div>
   );
