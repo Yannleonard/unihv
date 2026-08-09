@@ -58,6 +58,32 @@ type ScopeFunc func(r *http.Request) Scope
 // GlobalScope is the default scope function: everything is global in V1.
 func GlobalScope(*http.Request) Scope { return Scope{Type: "global"} }
 
+// HostScope returns a host-scoped Scope. It is a convenience constructor for
+// scope functions that pin a permission to a single hypervisor host id.
+func HostScope(id string) Scope { return Scope{Type: "host", ID: id} }
+
+// ClusterScope returns a cluster-scoped Scope.
+func ClusterScope(id string) Scope { return Scope{Type: "cluster", ID: id} }
+
+// TenantScope returns a tenant-scoped Scope. A tenant-scoped grant only applies
+// to resources owned by the tenant identified by id (or, when id is empty, to
+// the tenant derived from the request context by the caller). The scopeKey()
+// normalization already routes "tenant:<id>" into the user's permission map, so
+// a role binding with scope_type='tenant' and scope_id=<id> is honored natively.
+func TenantScope(id string) Scope { return Scope{Type: "tenant", ID: id} }
+
+// ScopeFromRequestFunc adapts an arbitrary "derive scope from request" callback
+// into a ScopeFunc. It is handy for tenant scope derivation, where the tenant id
+// is injected into the request context by the tenant middleware (package
+// server/internal/tenant) — keeping this dependency direction one-way avoids an
+// import cycle (authz does not import tenant).
+func ScopeFromRequestFunc(f func(r *http.Request) Scope) ScopeFunc {
+	if f == nil {
+		return GlobalScope
+	}
+	return ScopeFunc(f)
+}
+
 // Deps bundles the cross-cutting dependencies the authz middlewares need.
 // Wiring it once avoids threading the store/config through every handler.
 type Deps struct {

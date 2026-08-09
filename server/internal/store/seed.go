@@ -65,12 +65,18 @@ var AllReadPermissions = []string{
 // container.remove, image.delete, volume.remove, volume.restore, all rbac.*).
 // volume.backup IS granted (a non-destructive export); volume.restore is NOT
 // (it overwrites a volume's contents, like a delete) — admin only.
+//
+// Every string here must exist in the API's permission catalogue, which in turn
+// requires a real enforcement call site. docker.container.pause /
+// docker.container.unpause and vm.export were dropped on 2026-08-09 (wave V1
+// item 9) because no route enforces them: seeding a grant for a capability that
+// does not exist tells an operator the built-in operator role can pause a
+// container, and it cannot. seedRole refreshes built-in roles on every start, so
+// existing installations lose the phantom grants at the next boot.
 var operatorExtraPermissions = []string{
 	"docker.container.start",
 	"docker.container.stop",
 	"docker.container.restart",
-	"docker.container.pause",
-	"docker.container.unpause",
 	"docker.container.logs",
 	"docker.container.stats",
 	"docker.container.exec",
@@ -120,15 +126,14 @@ var operatorExtraPermissions = []string{
 	"helm.release.upgrade",
 	"helm.release.rollback",
 	// UniHV VM domain day-to-day ops: power, snapshots, reconfigure, clone, intra-
-	// hypervisor migrate. Destructive/cross-host actions stay admin-only:
-	// vm.delete (destroys a VM), vm.create (provisioning), vm.export and vm.migrate
-	// are operator-grade ops here EXCEPT vm.delete + vm.create which are admin-only.
+	// hypervisor migrate, HA failover. Destructive/provisioning actions stay
+	// admin-only: vm.delete (destroys a VM) and vm.create.
 	"vm.power",        // start/stop/reset/suspend/resume
 	"vm.snapshot",     // snapshot + revert
 	"vm.reconfigure",  // cpu/mem/device changes
 	"vm.clone",        // clone an existing VM
 	"vm.migrate",      // intra-hypervisor live/cold migrate
-	"vm.export",       // export disks (for V2V); non-destructive read of disk
+	"vm.failover",     // HA failover: relocate VM onto a healthy node (HA restart / drain)
 	"vm.console",      // open graphical console (VNC/SPICE/RDP)
 	"vm.network.write",// create/delete virtual networks/switches
 	"vm.storage.write",// create/delete volumes, upload ISOs
@@ -139,9 +144,9 @@ var operatorExtraPermissions = []string{
 	"vm.storage.migrate", // Lot 5A: live storage migration (DomainBlockCopy + pivot)
 	"v2v.migrate",     // run a cross-hypervisor V2V migration
 	"replication.write", // manage cross-hypervisor DR replication policies + failover
-	// Lot 5B: scheduled VM backups — list/run/delete + backup-policy CRUD
-	// (operator-grade, like vm.snapshot/vm.export). RESTORE (vm.backup.restore)
-	// imports a NEW VM and stays admin-only (via "*"), like vm.create/vm.delete.
+	// Lot 5B: scheduled VM backups — list/run/verify/delete + backup-policy CRUD
+	// (operator-grade, like vm.snapshot). RESTORE (vm.backup.restore) imports a
+	// NEW VM and stays admin-only (via "*"), like vm.create/vm.delete.
 	"vm.backup",
 }
 

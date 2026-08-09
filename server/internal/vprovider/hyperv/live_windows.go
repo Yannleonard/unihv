@@ -87,6 +87,13 @@ import (
 // Provider nor the WinRM backend advertises them (live_winrm.go defines its own, smaller
 // liveFullCaps for exactly that reason), so the API's type assertion + cap-bit gate
 // behave correctly on every build.
+//
+// This constant is NOT the final matrix: New() runs it through liveHonestCaps
+// (provider.go), which strips — for THIS backend as for the WinRM one — CapMigrate,
+// CapReconfigureVM and CapClone, because none of the three has an implementation here
+// (no Msvm_VirtualSystemMigrationService call, no ModifySystemSettings /
+// ModifyResourceSettings call, no Export-VM/Import-VM VHDX copy). Do not "restore" a bit
+// by editing this line: implement the matching seam and the bit returns by itself.
 const liveFullCaps = FullCaps | vp.CapConsole | vp.CapNativeConsole | vp.CapNetworkWrite | vp.CapStorageWrite
 
 var stderr = os.Stderr

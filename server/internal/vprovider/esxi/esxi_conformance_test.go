@@ -9,6 +9,13 @@ import (
 	"github.com/gtek-it/castor/server/internal/vprovider/esxi"
 )
 
+// NOTE: everything in this file builds the in-memory MODEL, so it proves the
+// normalization core and the capability gating and NOTHING about live_vsphere*.go. The
+// LIVE run — the same suite driven through the real govmomi client against vcsim, with
+// the LiveCaps matrix — lives in live_conformance_test.go, together with the two generic
+// invariants ("no success on failure", "advertised capability implies reachable
+// implementation").
+//
 // TestESXiConformance_FullCaps validates the vSphere/ESXi provider, built against
 // its in-memory vSphere simulator (the moral equivalent of vcsim, faked in Go; no
 // vCenter, CGO_ENABLED=0, no govmomi in go.mod), against the single contract

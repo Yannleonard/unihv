@@ -11,8 +11,8 @@
 |---|---|---|
 | Provider seam (container) | `server/internal/provider/provider.go` | The model for the new VM seam (D-002); container side unchanged |
 | Docker provider (full r/w) | `server/internal/provider/docker/` | Container domain Docker support; feeds unified inventory |
-| Swarm provider (r/o) | `server/internal/provider/swarm/` | Container domain Swarm support |
-| Kubernetes provider (r/o) | `server/internal/provider/kube/` | Container domain K8s support |
+| Swarm provider (r/w) | `server/internal/provider/swarm/` | Container domain Swarm support — WRITABLE (`provider/swarm/write.go`: ServiceCreate/Scale/UpdateSpec/RollingRestart/Remove + NodeUpdateAvailability; `secrets.go` secrets/configs CRUD) |
+| Kubernetes provider (r/w) | `server/internal/provider/kube/` | Container domain K8s support — WRITABLE (`provider/kube/write.go`: ScaleDeployment/RolloutRestart/DeletePod/DeleteDeployment/ApplyManifest; `cluster.go` HPA/Namespace CRUD; `storage.go` PVC CRUD) |
 | Snapshot cache + pollers | `server/internal/cache/` | Pattern extended to VM snapshots; container side reused |
 | RBAC (dot-notation, scopes) | `server/internal/authz/rbac.go` | Extended with VM + tenant permissions |
 | Audit log (append-only) | `server/internal/authz/audit.go` | Reused verbatim for VM + migration actions |
@@ -24,6 +24,12 @@
 | React design system | `ui/src/components/` | Reused: DataTable, Terminal, LogViewer, StatsChart, CapabilityGate, Modal, badges |
 | Front state/query | Zustand + TanStack Query | Reused as-is (matches prompt stack) |
 | Docker build (multi-stage, distroless) | `Dockerfile` | Extended for UniHV image |
+
+> ⚠️ **MIS À JOUR** : Swarm et K8s sont désormais **WRITABLES** (voir
+> `provider/swarm/write.go` et `provider/kube/write.go`). `CapReadOnly` n'est PAS
+> positionné pour ces deux providers — les mutations (scale, restart,
+> create/update/delete, apply manifest, secrets/configs CRUD, PVC CRUD) sont
+> exposées via des endpoints dédiés. La mention historique « r/o » est obsolète.
 
 ## ADAPTED (small rework)
 

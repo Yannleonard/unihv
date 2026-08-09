@@ -4,6 +4,20 @@ import "github.com/gtek-it/castor/server/internal/authz"
 
 // permissionCatalog is the single source of truth for known permission strings.
 // The UI's rbac.ts mirrors this list; the role editor offers exactly these.
+//
+// EVERY entry must be enforced by a real call site — az.RequirePermission on a
+// mounted route, or user.Can inside a handler. A permission with no call site is
+// worse than a missing one: an admin grants it, the role editor and the UI act as
+// if the capability exists, and the operator only finds out it enforces nothing
+// when they look for the route. TestEveryCatalogPermissionIsEnforced parses this
+// package and fails on any entry that no call site names, so the list cannot drift
+// back. Removed for exactly that reason (2026-08-09, wave V1 item 9):
+// docker.container.pause / .unpause (no route, and provider.Provider exposes no
+// pause verb at all — only the StatePaused it can report), tenant.read /
+// tenant.write (there is no tenant package: `grep -rn "internal/tenant" server/`
+// returns a single comment), and vm.export (a disk export is reachable only
+// through the V2V engine, which is gated by v2v.migrate). Add each back in the
+// same commit as the route that enforces it.
 var permissionCatalog = []string{
 	"*",
 	// docker containers
@@ -11,8 +25,6 @@ var permissionCatalog = []string{
 	"docker.container.start",
 	"docker.container.stop",
 	"docker.container.restart",
-	"docker.container.pause",
-	"docker.container.unpause",
 	"docker.container.remove",
 	"docker.container.logs",
 	"docker.container.stats",
@@ -31,6 +43,22 @@ var permissionCatalog = []string{
 	"docker.volume.remove",
 	"docker.volume.backup",
 	"docker.volume.restore",
+	// container endpoint enrollment (multi-host: remote Docker TCP+TLS/SSH,
+	// Kubernetes multi-cluster kubeconfig upload). Admin-grade infra action.
+	"container.endpoint.read",
+	"container.endpoint.create",
+	"container.endpoint.delete",
+	// enterprise storage backends (TrueNAS / NetApp / Ceph SAN-NAS provisioning).
+	"storage.enterprise.read",
+	"storage.enterprise.create",
+	"storage.enterprise.delete",
+	"storage.enterprise.volume.write",
+	// physical network devices (OVS / HAProxy / switches) + centralised VLAN + LB.
+	"network.device.read",
+	"network.device.create",
+	"network.device.delete",
+	"network.vlan.write",
+	"network.lb.write",
 	// swarm (read + service/node lifecycle writes)
 	"swarm.service.read",
 	"swarm.task.read",
@@ -93,8 +121,8 @@ var permissionCatalog = []string{
 	// UniHV VM / hypervisor domain. Reads: vm.read (VMs), vm.cluster/storage/
 	// network.read, vm.metrics.read, inventory.read (unified VM+container view).
 	// Writes: vm.power (start/stop/reset/suspend), vm.snapshot (snap+revert),
-	// vm.reconfigure, vm.clone, vm.migrate (intra-hypervisor), vm.export (V2V disk
-	// export), vm.create + vm.delete (provisioning/destruction, admin-grade).
+	// vm.reconfigure, vm.clone, vm.migrate (intra-hypervisor), vm.create +
+	// vm.delete (provisioning/destruction, admin-grade).
 	"vm.read",
 	"vm.cluster.read",
 	"vm.storage.read",
@@ -106,17 +134,20 @@ var permissionCatalog = []string{
 	"vm.reconfigure",
 	"vm.clone",
 	"vm.migrate",
-	"vm.export",
+	// HA failover: relocate a VM onto a healthy node in its cluster (HA restart /
+	// host drain). Operator-grade (alongside vm.migrate).
+	"vm.failover",
 	"vm.create",
 	"vm.delete",
 	// Lot 4B: host maintenance mode + evacuation (admin-grade). Putting a host
 	// into maintenance drains/evacuates its VMs, an infrastructure-level action.
 	"vm.host.maintenance",
 	// UniHV VM extension features: graphical console, virtual-network write,
-	// storage volume/ISO read+write.
+	// storage volume/ISO write (the matching vm.storage.read is listed with the
+	// other reads above — it used to appear twice, which showed up as a duplicate
+	// entry in the role editor).
 	"vm.console",
 	"vm.network.write",
-	"vm.storage.read",
 	"vm.storage.write",
 	// Hot-plug device management: live attach/detach disk & NIC, mount/eject ISO on
 	// a RUNNING VM (no reboot). Operator-grade.
@@ -145,9 +176,10 @@ var permissionCatalog = []string{
 	"storage.backend.read",
 	"storage.backend.write",
 	// Lot 5B: scheduled VM backups (snapshot+export to a storage backend with
-	// retention). vm.backup covers list/run/delete + backup-policy CRUD
-	// (operator-grade, like vm.snapshot/vm.export). vm.backup.restore imports a
-	// backup as a NEW VM (provisioning-class), so it is admin-grade (via "*").
+	// retention). vm.backup covers list/run/verify/delete + backup-policy CRUD
+	// (operator-grade, like vm.snapshot). vm.backup.restore imports a backup as a
+	// NEW VM (provisioning-class), so it is admin-grade (via "*") — and is refused
+	// by the engine today, since no provider can import a disk image.
 	"vm.backup",
 	"vm.backup.restore",
 	// UniHV FinOps (unified cost & rightsizing) + Insights (drift/health rules

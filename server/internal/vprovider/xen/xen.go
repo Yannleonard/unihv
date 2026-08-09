@@ -24,6 +24,11 @@ import (
 // the contract cluster (CapListClusters + CapClusterTopology + CapNodeState, per
 // prompt item 3/4), per-VM metrics (RRD) and the event stream (event.next). All
 // bits are therefore set.
+//
+// It is what the PLATFORM can do, and what the in-memory XAPI fake genuinely does (there
+// the model IS the system of record). It is NOT what the live provider advertises:
+// NewLive passes LiveCaps (live_xapi.go), which adds the extension bits and REMOVES
+// CapClone, because no VM.clone / VM.copy is implemented here.
 const FullCaps = vp.CapListHosts | vp.CapListVMs | vp.CapGetVM | vp.CapListClusters |
 	vp.CapListStorage | vp.CapListNetworks | vp.CapCreateVM | vp.CapPowerStart |
 	vp.CapPowerStop | vp.CapPowerReset | vp.CapPowerSuspend | vp.CapDeleteVM |
@@ -448,16 +453,36 @@ func (p *Provider) DeleteVM(ctx context.Context, vmID string, opts vp.DeleteOpti
 	if normalizeState(v.PowerState) == vp.StateRunning && !opts.Force {
 		return nil, vp.ErrConflict
 	}
+	// DeleteDisks on a LIVE pool: REFUSE. destroyVM is VM.destroy (live_xapi.go), which
+	// destroys the VM record and its VBDs and leaves every VDI in place — XAPI has no
+	// "destroy with disks" call at all; deleting the data means enumerating VBD.get_VDI
+	// and issuing VDI.destroy per disk, and no such code exists here. The option was
+	// accepted, persisted and displayed by the UI, and honoured by nobody (audit finding
+	// §7): the operator ticked "also delete the disks", got a success, and the VDIs stayed
+	// on the SR consuming space nobody tracks any more. Refusing names the gap; deleting
+	// the VM anyway would silently perform a DIFFERENT operation from the one requested.
+	//
+	// DeleteDisks:false is honoured exactly as asked — that IS what VM.destroy does — so
+	// the common path is unaffected.
+	if opts.DeleteDisks {
+		if _, isLive := p.backend.(*liveBackend); isLive {
+			return nil, fmt.Errorf(
+				"%w: xen cannot delete a VM's disks: VM.destroy removes the VM and its VBDs "+
+					"but leaves the VDIs, and no VDI.destroy pass is implemented on this build; "+
+					"VM %s was NOT deleted. Re-run without deleteDisks to remove the VM and "+
+					"delete its VDIs from the SR manually", vp.ErrUnsupported, vmID)
+		}
+	}
 	// Force on a running VM shuts it down first (VM.clean_shutdown, falling back to
 	// VM.hard_shutdown).
 	//
 	// HONEST NOTE (2026-08-09): this call goes through the no-error seam, so a refused
 	// shutdown is discarded here, and destroyVM below discards its own error the same
 	// way — DeleteVM can still report a success for a VM XAPI did not destroy (audit
-	// 2026-08-08 finding #15, plus DeleteOptions.DeleteDisks never honoured: the VDIs
-	// survive). That is a separate defect from the power-op propagation fixed above and
-	// is deliberately NOT patched half-way here: making the shutdown honest while the
-	// destroy stays silent would only move the lie one line down.
+	// 2026-08-08 finding #15). That is a separate defect from the power-op propagation
+	// fixed above and is deliberately NOT patched half-way here: making the shutdown
+	// honest while the destroy stays silent would only move the lie one line down. It is
+	// the seam-widening wave's item, not this one's.
 	if normalizeState(v.PowerState) == vp.StateRunning && opts.Force {
 		p.backend.setPowerState(vmID, psHalted)
 	}
@@ -571,8 +596,29 @@ func (p *Provider) Clone(ctx context.Context, vmID string, spec vp.CloneSpec) (*
 	if strings.TrimSpace(spec.Name) == "" {
 		return nil, vp.ErrInvalidSpec
 	}
-	// Linked clone -> VM.clone (CoW); full clone -> VM.copy. Either way a new VM
-	// object with a fresh opaque ref.
+	// LIVE path: a real XAPI session is attached, so the copy must be a REAL VM.clone
+	// (CoW/linked) or VM.copy (full) — the calls that duplicate the VDIs and give the new
+	// VM its own VIFs with fresh MACs. NEITHER exists anywhere in this package; both
+	// appear only in comments. Until 2026-08-09 this method fell straight into the block
+	// below, copying the xapiVM struct and handing it to createVM, which issues a bare
+	// VM.create with no VDI.create, no VBD.create and no VIF.create (live_xapi.go): the
+	// source's disks and NICs existed in the clone as Go struct fields and nowhere in the
+	// pool. The operator got "clone succeeded" and an empty, diskless VM (audit findings
+	// §6 and §16), started as well when spec.PowerOn was set.
+	//
+	// NewLive no longer advertises CapClone (LiveCaps), so the cap gate at the top of this
+	// method normally fires first and the UI greys the action out; this branch is the
+	// defence-in-depth that guarantees no build can fake the copy even if a matrix is
+	// overridden — the same rule MigrateVM and ExportVM are locked to.
+	if _, isLive := p.backend.(*liveBackend); isLive {
+		return nil, fmt.Errorf(
+			"%w: xen VM clone is not implemented on this build (no VM.clone / VM.copy); "+
+				"VM %s was NOT cloned and no VM named %q was created",
+			vp.ErrUnsupported, vmID, spec.Name)
+	}
+	// SIM/TEST backend only: the in-memory model IS the inventory, so registering a deep
+	// copy of the source record IS the clone — the copied VBD/VIF lists are the clone's,
+	// there are no VDIs behind them to duplicate.
 	ref := p.newRef("VM")
 	clone := *src
 	clone.Ref = ref

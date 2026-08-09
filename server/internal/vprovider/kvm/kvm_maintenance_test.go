@@ -73,7 +73,10 @@ func TestMaintenanceEvacuateMovesRunningVMs(t *testing.T) {
 		}
 	}
 	if srcHost == "" {
-		t.Skip("no running VM with a host in the seed")
+		// The seed is a fixed in-memory model (sim_backend.go seeds dom-seed-1 RUNNING on
+		// node-1), so this is not an absent-hardware condition: it means the seed changed
+		// and the evacuation assertion below silently stopped running. Fail, do not skip.
+		t.Fatalf("no running VM with a host id in the seeded model (%d VM(s) listed): the evacuation assertion below cannot run, and skipping here would hide that", len(vms))
 	}
 
 	if _, err := p.EnterMaintenance(ctx, srcHost, true); err != nil {

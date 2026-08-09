@@ -251,52 +251,59 @@ const respSnapshotRecord = `<?xml version="1.0"?>
   </struct></value></member>
 </struct></value></param></params></methodResponse>`
 
+// xapiRecordedReply maps one decoded XML-RPC methodName (plus the raw body, which some
+// replies key off) to the matching recorded REAL XAPI response. It is factored out of
+// newXAPITestServer so the conformance harness (live_conformance_test.go) can reuse the
+// SAME recorded wire shapes while adding the XAPI HTTP handlers that live outside
+// XML-RPC (/export).
+func xapiRecordedReply(method, body string) string {
+	switch method {
+	case "session.login_with_password":
+		return respSessionLogin
+	case "session.get_uuid":
+		return respSessionUUID
+	case "session.logout":
+		return respVoidSuccess
+	case "VM.get_all_records":
+		return respVMGetAllRecords
+	case "host.get_all_records":
+		return respHostGetAllRecords
+	case "host_metrics.get_all_records":
+		return respHostMetricsGetAllRecords
+	case "pool.get_all_records":
+		return respPoolGetAllRecords
+	case "SR.get_all_records":
+		return respSRGetAllRecords
+	case "network.get_all_records":
+		return respNetworkGetAllRecords
+	case "VM.start":
+		// Starting the already-Running VM faults; starting the Halted one succeeds.
+		if strings.Contains(body, "vm-running-aaaa") {
+			return respBadPowerState
+		}
+		return respVoidSuccess
+	case "VM.clean_shutdown", "VM.hard_shutdown", "VM.suspend", "VM.resume",
+		"VM.destroy", "VM.revert", "VM.pool_migrate":
+		return respVoidSuccess
+	case "VM.snapshot":
+		return respSnapshotCreate
+	case "VM.get_snapshots":
+		return respGetSnapshots
+	case "VM.get_record":
+		return respSnapshotRecord
+	default:
+		return respVoidSuccess
+	}
+}
+
 // newXAPITestServer returns an httptest.Server that decodes the real XML-RPC
 // methodName and replies with the matching recorded REAL XAPI response.
 func newXAPITestServer(t *testing.T) *httptest.Server {
 	t.Helper()
 	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
-		method := methodNameOf(string(body))
 		w.Header().Set("Content-Type", "text/xml")
-		switch method {
-		case "session.login_with_password":
-			io.WriteString(w, respSessionLogin)
-		case "session.get_uuid":
-			io.WriteString(w, respSessionUUID)
-		case "session.logout":
-			io.WriteString(w, respVoidSuccess)
-		case "VM.get_all_records":
-			io.WriteString(w, respVMGetAllRecords)
-		case "host.get_all_records":
-			io.WriteString(w, respHostGetAllRecords)
-		case "host_metrics.get_all_records":
-			io.WriteString(w, respHostMetricsGetAllRecords)
-		case "pool.get_all_records":
-			io.WriteString(w, respPoolGetAllRecords)
-		case "SR.get_all_records":
-			io.WriteString(w, respSRGetAllRecords)
-		case "network.get_all_records":
-			io.WriteString(w, respNetworkGetAllRecords)
-		case "VM.start":
-			// Starting the already-Running VM faults; starting the Halted one succeeds.
-			if strings.Contains(string(body), "vm-running-aaaa") {
-				io.WriteString(w, respBadPowerState)
-			} else {
-				io.WriteString(w, respVoidSuccess)
-			}
-		case "VM.clean_shutdown", "VM.hard_shutdown", "VM.suspend", "VM.resume",
-			"VM.destroy", "VM.revert", "VM.pool_migrate":
-			io.WriteString(w, respVoidSuccess)
-		case "VM.snapshot":
-			io.WriteString(w, respSnapshotCreate)
-		case "VM.get_snapshots":
-			io.WriteString(w, respGetSnapshots)
-		case "VM.get_record":
-			io.WriteString(w, respSnapshotRecord)
-		default:
-			io.WriteString(w, respVoidSuccess)
-		}
+		io.WriteString(w, xapiRecordedReply(methodNameOf(string(body)), string(body)))
 	}))
 }
 

@@ -65,7 +65,15 @@ type liveBackend struct {
 // (network.create/destroy). The sim-backed xen.New keeps plain FullCaps (no
 // extBackend behind it), so the default provider does NOT advertise these bits and
 // the extension methods return ErrUnsupported.
-const LiveCaps = FullCaps | vp.CapStorageWrite | vp.CapNetworkWrite
+//
+// MINUS CapClone (2026-08-09): neither VM.clone nor VM.copy is called anywhere in this
+// package — grep finds them only in comments. Provider.Clone copied the xapiVM struct and
+// handed it to createVM, which is a bare VM.create with no VDI.create / VBD.create /
+// VIF.create: on a real pool a "clone" produced a diskless, NIC-less VM reported as a
+// succeeded task (audit findings §6 and §16). A capability bit is a promise the UI turns
+// into an enabled button; the honest state is a greyed-out Clone with a reason. The bit
+// returns the day this backend issues a real VM.copy (see Provider.Clone).
+const LiveCaps = (FullCaps &^ vp.CapClone) | vp.CapStorageWrite | vp.CapNetworkWrite
 
 // NewLive constructs a Provider backed by a REAL XAPI session. endpoint is the pool
 // master URL ("https://xcp-master.example.com" or with a trailing "/"); user/pass are

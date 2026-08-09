@@ -3,6 +3,7 @@ package migrate_test
 import (
 	"bytes"
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -13,15 +14,33 @@ import (
 	"github.com/gtek-it/castor/server/internal/vprovider/sim"
 )
 
+// requireQemuImg locates qemu-img, or ends the test.
+//
+// It SKIPS by default (the CGO-free unit-test container has no qemu-utils) but
+// FAILS when UNIHV_REQUIRE_QEMU_IMG=1, which is how a CI job declares that it
+// covers these tests. Without that switch a job can claim to run the real
+// conversion suite while every test in it silently skips, which is how a
+// converter regression reaches production green.
+func requireQemuImg(t *testing.T) string {
+	t.Helper()
+	qemu, err := exec.LookPath("qemu-img")
+	if err == nil {
+		return qemu
+	}
+	if os.Getenv("UNIHV_REQUIRE_QEMU_IMG") == "1" {
+		t.Fatalf("qemu-img not found but UNIHV_REQUIRE_QEMU_IMG=1: this job declares it covers the real V2V conversion tests, so a missing qemu-utils is a job configuration failure, not a reason to skip: %v", err)
+	}
+	t.Skip("qemu-img not installed; skipping real-conversion test (set UNIHV_REQUIRE_QEMU_IMG=1 to make this a failure)")
+	return ""
+}
+
 // TestRealQemuImgConversionChain proves the V2V disk converter performs REAL
 // format conversions with qemu-img across the full format set, validating each
-// output is genuinely that format (qemu-img info). Skips when qemu-img is absent
-// (e.g. the CGO-free CI container) — run it where qemu-img is installed (WSL).
+// output is genuinely that format (qemu-img info). This is the conversion step of
+// the V2V pipeline; it is live code even though the engine refuses to migrate,
+// because the backup engine converts through the same migrate.Converter.
 func TestRealQemuImgConversionChain(t *testing.T) {
-	qemu, err := exec.LookPath("qemu-img")
-	if err != nil {
-		t.Skip("qemu-img not installed; skipping real-conversion test")
-	}
+	qemu := requireQemuImg(t)
 	dir := t.TempDir()
 	src := filepath.Join(dir, "src.qcow2")
 	if out, err := exec.Command(qemu, "create", "-f", "qcow2", src, "10M").CombinedOutput(); err != nil {
@@ -61,9 +80,6 @@ func TestRealQemuImgConversionChain(t *testing.T) {
 			t.Fatalf("qemu-img info %s: %v: %s", tmp, err, info)
 		}
 		want := string(step.to)
-		if want == "vhdx" {
-			want = "vhdx"
-		}
 		if !bytes.Contains(info, []byte("file format: "+want)) && !(want == "vhd" && bytes.Contains(info, []byte("vpc"))) {
 			t.Errorf("convert %s->%s: qemu-img reports wrong format:\n%s", step.from, step.to, info)
 		} else {
@@ -73,34 +89,41 @@ func TestRealQemuImgConversionChain(t *testing.T) {
 	}
 }
 
-// TestRealV2VEndToEnd runs the WHOLE engine (preflight -> export -> real qemu-img
-// convert -> import -> power-on) between two providers of different families,
-// using the real QemuImgConverter. Skips without qemu-img.
-func TestRealV2VEndToEnd(t *testing.T) {
-	if _, err := exec.LookPath("qemu-img"); err != nil {
-		t.Skip("qemu-img not installed; skipping real V2V e2e")
-	}
-	// Use the sim providers as the two endpoints (their ExportVM emits a small real
-	// byte stream); the REAL part under test is the engine + qemu-img conversion of
-	// the exported bytes between vmdk and qcow2 families. (A live two-hypervisor V2V
-	// is covered operationally; here we exercise the real converter in the pipeline.)
-	reg := newReg(
-		sim.New("esxi-1", sim.WithKind(vp.KindVMware)),
-		sim.New("kvm-1", sim.WithKind(vp.KindKVM)),
-	)
+// TestRealV2VEndToEnd_RefusedWithRealConverter runs the WHOLE engine with the
+// production converter (real qemu-img present) and asserts it still refuses and
+// still creates nothing on the target.
+//
+// This INVERTS the previous TestRealV2VEndToEnd, which asserted
+// phase==done && percent==100 && targetVmId!="" and logged "V2V done". That
+// assertion passed for the wrong reason: the engine reached "done" by discarding
+// the converted disk and creating an empty VM, so having a real qemu-img changed
+// nothing about the outcome. Installing qemu-utils must not silently re-enable a
+// migration that still cannot write a disk to the target.
+//
+// When the import seam lands, this is the test to turn into a genuine end-to-end:
+// it must then boot the target VM and read back data written on the source.
+func TestRealV2VEndToEnd_RefusedWithRealConverter(t *testing.T) {
+	requireQemuImg(t)
+	kvm := sim.New("kvm-1", sim.WithKind(vp.KindKVM))
+	reg := newReg(sim.New("esxi-1", sim.WithKind(vp.KindVMware)), kvm)
+	before := vmIDs(t, kvm)
+
 	eng := migrate.New(reg, migrate.QemuImgConverter{})
 	prog, err := eng.Run(context.Background(), migrate.Request{
 		SourceProviderID: "esxi-1", SourceVMID: "vm-1",
 		TargetProviderID: "kvm-1", PowerOnAfter: true,
 	})
-	if err != nil {
-		t.Fatalf("V2V run: %v", err)
+	if err == nil {
+		t.Fatal("V2V succeeded with a real qemu-img installed: conversion is not the missing piece, the disk import is")
 	}
-	if prog.Phase != migrate.PhaseDone || prog.Percent != 100 {
-		t.Fatalf("V2V not done: phase=%s pct=%d err=%s", prog.Phase, prog.Percent, prog.Error)
+	if !errors.Is(err, migrate.ErrNoImportSeam) {
+		t.Errorf("error does not wrap ErrNoImportSeam: %v", err)
 	}
-	if prog.TargetVMID == "" {
-		t.Fatal("V2V produced no target VM")
+	if prog == nil || prog.Phase != migrate.PhaseFailed {
+		t.Fatalf("expected a failed job, got %+v", prog)
 	}
-	t.Logf("V2V esxi(vmdk)->kvm(qcow2) done, target=%s", prog.TargetVMID)
+	if after := vmIDs(t, kvm); len(after) != len(before) {
+		t.Fatalf("target inventory changed: %v -> %v", before, after)
+	}
+	t.Logf("V2V esxi(vmdk)->kvm(qcow2) refused as expected: %v", err)
 }

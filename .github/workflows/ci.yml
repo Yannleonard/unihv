@@ -1,8 +1,37 @@
 # =============================================================================
-# Castor CI — lint + go test + vitest + govulncheck + a real image build.
-# Mandated checks: golangci-lint, `go test ./...`, UI build + tests, and
-# `govulncheck ./...` (ADR-003 §7). The image-build job proves the Dockerfile
-# (and the embed-path contract) stays green on every push/PR.
+# UniHV CI — the verification net (delivery plan V0, items 1 and 6).
+#
+# Why this file exists, stated as the regressions it is built to catch:
+#
+#   1. Windows-only code that CI never compiles. 6 500+ lines sit behind
+#      `//go:build windows`: server/cmd/hyperv-agent/main_windows.go (the whole
+#      outbound agent), server/cmd/hypervprobe/main.go,
+#      server/internal/vprovider/hyperv/live_windows{,_console,_metrics}.go and
+#      server/internal/hvconnect/factory_windows.go. A ubuntu-only CI is blind to
+#      every one of them — that is blocker B5 of docs/PLAN-LIVRAISON-2026-08-09.md,
+#      and the mechanical cause of lies 11, 12 and 17 in that document. The
+#      `go-windows-cross` job compiles and vets exactly that code.
+#
+#      The mirror case is equally real and is why a windows-only CI would NOT be a
+#      substitute: server/internal/vprovider/hyperv/live_winrm*.go is
+#      `//go:build !windows`, so the entire WinRM provider (and
+#      live_winrm_console_test.go) is invisible under GOOS=windows. Both GOOS
+#      values are mandatory; neither alone compiles the whole product.
+#
+#   2. Ordinary type / vet / test / format regressions in the Go server and the
+#      React UI, on every push and pull request.
+#
+#   3. Tests that skip themselves into a green build. `go test` prints SKIP and
+#      exits 0, so an absent qemu-img or libvirt reads exactly like a pass. The
+#      opt-in job in integration.yml installs those tools and FAILS the run if the
+#      tests that were supposed to become live skip anyway.
+#
+# Deliberately NOT in this file: no secrets, no registry login, no image push, no
+# uploaded build artefacts. Publishing lives in release.yml and nowhere else.
+#
+# Action versions are pinned to the major tags the repo already used (@v4/@v5/@v6
+# /@v8) and every tool version is pinned in `env:` below. See the note on
+# govulncheck for the one deliberate exception.
 # =============================================================================
 name: ci
 
@@ -11,6 +40,9 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  # Lets a maintainer re-run the whole net on demand, including the
+  # windows-latest job that is otherwise limited to main (see below).
+  workflow_dispatch:
 
 # Cancel superseded runs on the same ref to save CI minutes.
 concurrency:
@@ -23,14 +55,14 @@ permissions:
 env:
   GO_VERSION: "1.25.11"
   NODE_VERSION: "24"
+  GOLANGCI_VERSION: "v2.5.0"
 
 jobs:
   # ---------------------------------------------------------------------------
-  # UI: build the React app (this also produces server/web/dist for the Go job
-  # via the artifact) and run vitest.
+  # UI: typecheck, lint, build, unit tests.
   # ---------------------------------------------------------------------------
   ui:
-    name: UI (build + vitest)
+    name: UI (tsc + eslint + vite + vitest)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -41,54 +73,58 @@ jobs:
           cache: npm
           cache-dependency-path: ui/package-lock.json
 
-      - name: Install deps
+      - name: Install deps (npm ci)
         working-directory: ui
         run: npm ci
 
+      - name: Typecheck (tsc -b --force)
+        working-directory: ui
+        # --force is not paranoia: `tsc -b` is incremental and consults
+        # ui/tsconfig.tsbuildinfo. That file is gitignored today, but if it ever
+        # gets committed the build-mode check would silently report "up to date"
+        # and typecheck nothing. --force makes the check unconditional.
+        run: npx tsc -b --force
+
       - name: Lint (eslint)
         working-directory: ui
-        run: npm run lint --if-present
+        run: npm run lint
 
       - name: Build (vite -> ../server/web/dist)
         working-directory: ui
         run: npm run build
 
-      - name: Verify embed output exists
+      - name: Verify the go:embed input exists
+        # The load-bearing build contract: ui/vite.config.ts build.outDir must stay
+        # ../server/web/dist because server/web/embed.go does `//go:embed all:dist`.
         run: test -f server/web/dist/index.html
 
       - name: Unit tests (vitest)
         working-directory: ui
         run: npm test
 
-      - name: Upload built UI (embed input for the Go job)
-        uses: actions/upload-artifact@v4
-        with:
-          name: ui-dist
-          path: server/web/dist
-          retention-days: 1
-          if-no-files-found: error
-
   # ---------------------------------------------------------------------------
-  # Go: lint, test (race), and govulncheck. Uses the UI artifact so the embed is
-  # the real build, not the committed placeholder.
+  # Go on Linux: build, vet, format gate, tests with the race detector, lint,
+  # govulncheck.
+  #
+  # This job does NOT depend on the ui job. server/web/dist/index.html is
+  # committed (.gitignore keeps exactly that one file), so `//go:embed all:dist`
+  # resolves on a bare checkout. Decoupling means a Go regression is reported in
+  # ~2 minutes instead of after a full npm install, and it removes the only reason
+  # this workflow was uploading a build artefact.
   # ---------------------------------------------------------------------------
-  go:
-    name: Go (lint + test + govulncheck)
+  go-linux:
+    name: Go / linux (build + vet + gofmt + test + lint)
     runs-on: ubuntu-latest
-    needs: ui
     steps:
       - uses: actions/checkout@v4
+        with:
+          # The gofmt gate diffs against the base commit; it needs real history.
+          fetch-depth: 0
 
       - uses: actions/setup-go@v5
         with:
           go-version: ${{ env.GO_VERSION }}
-          cache: true
-
-      - name: Download built UI into embed path
-        uses: actions/download-artifact@v4
-        with:
-          name: ui-dist
-          path: server/web/dist
+          cache: true # module + build cache, keyed on go.sum
 
       - name: go mod verify
         run: go mod verify
@@ -98,20 +134,161 @@ jobs:
           CGO_ENABLED: "0"
         run: go build -trimpath -ldflags="-s -w" ./...
 
+      - name: go vet
+        # Kept even though golangci-lint runs govet: vet is the floor, and it must
+        # not disappear if the lint config or the lint action is ever changed.
+        run: go vet ./...
+
+      - name: gofmt — changed files only (new-drift gate)
+        run: |
+          set -euo pipefail
+          # This check is scoped and CR-insensitive on purpose. Both decisions are
+          # about not gating on a baseline this PR did not create:
+          #
+          #  * Line endings. The working tree carries pre-existing CRLF drift (44
+          #    of 314 .go files under server/ when this job was written). gofmt
+          #    rewrites CRLF to LF, so a plain `gofmt -l ./server` reports all 44
+          #    as unformatted and CI goes red for a reason no author touched.
+          #    Stripping CR before comparing takes line endings out of the
+          #    question entirely — .gitattributes (`* text=auto eol=lf`) owns them,
+          #    not CI. What survives the strip is genuine gofmt drift: spacing,
+          #    alignment, indentation, literal layout.
+          #
+          #  * Scope. Only files this push / PR added or modified are gated, so the
+          #    inherited baseline can never fail a build while any NEW unformatted
+          #    file fails immediately. The whole-tree figure is still measured, in
+          #    the next step, as a non-blocking number that should shrink.
+          base=""
+          case "${{ github.event_name }}" in
+            pull_request) base="${{ github.event.pull_request.base.sha }}" ;;
+            push)         base="${{ github.event.before }}" ;;
+          esac
+          if [ -z "$base" ] || [ "$base" = "0000000000000000000000000000000000000000" ] \
+             || ! git cat-file -e "${base}^{commit}" 2>/dev/null; then
+            # New branch, force-push, or manual dispatch: no usable base.
+            base="$(git rev-parse --verify HEAD^ 2>/dev/null || true)"
+          fi
+          if [ -z "$base" ]; then
+            echo "no comparable base commit (root commit or manual run); nothing to gate"
+            exit 0
+          fi
+          echo "comparing against base $base"
+          files="$(git diff --name-only --diff-filter=ACMR "$base" HEAD -- '*.go' || true)"
+          if [ -z "$files" ]; then
+            echo "no .go files changed"
+            exit 0
+          fi
+          work="$(mktemp -d)"
+          bad=""
+          for f in $files; do
+            [ -f "$f" ] || continue
+            mkdir -p "$work/$(dirname "$f")"
+            tr -d '\r' < "$f" > "$work/$f"
+            diff_out="$(gofmt -d "$work/$f" | sed "s#$work/##g")"
+            if [ -n "$diff_out" ]; then
+              bad="$bad $f"
+              echo "::error file=$f,title=gofmt::$f is not gofmt-clean (line endings excluded)"
+              printf '%s\n' "$diff_out"
+            fi
+          done
+          if [ -n "$bad" ]; then
+            {
+              echo "### gofmt: new drift"
+              echo ""
+              echo "These files were changed by this build and are not gofmt-clean."
+              echo "Run \`gofmt -w\` on them. Line endings are NOT what failed here —"
+              echo "CR is stripped before the comparison."
+              echo ""
+              for f in $bad; do echo "- \`$f\`"; done
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          echo "all changed .go files are gofmt-clean"
+
+      - name: gofmt + line-ending baseline (report only, never fails)
+        if: ${{ !cancelled() }}
+        run: |
+          # `set +e` is what makes the step name true: this step reports, it never
+          # decides. GitHub's default shell is `bash -e`, so -e has to be turned
+          # off explicitly, and the step ends with an unconditional `exit 0`.
+          set +e
+          set -uo pipefail
+          # The inherited baseline, measured so it is visible and can be driven to
+          # zero deliberately rather than discovered by a red build. Two separate
+          # numbers, because they are two separate problems:
+          #   fmt  = real gofmt drift, measured with CR stripped
+          #   crlf = files whose bytes contain CR, which is a .gitattributes /
+          #          checkout concern, not a formatting one
+          work="$(mktemp -d)"
+          git ls-files '*.go' > "$work/all.txt"
+          total="$(wc -l < "$work/all.txt")"
+          # grep exits 1 when nothing matches (the good case), so swallow it before
+          # the pipe — `set -o pipefail` would otherwise abort the step.
+          cr="$(printf '\r')"
+          crlf_n="$({ xargs -a "$work/all.txt" -r grep -lU "$cr" 2>/dev/null || true; } | wc -l)"
+          # Build a CR-stripped mirror of the tree, then let gofmt walk it once.
+          while IFS= read -r f; do
+            mkdir -p "$work/tree/$(dirname "$f")"
+            tr -d '\r' < "$f" > "$work/tree/$f"
+          done < "$work/all.txt"
+          fmt_list="$(cd "$work/tree" && gofmt -l . | sed 's#^\./##' || true)"
+          fmt_n="$(printf '%s' "$fmt_list" | grep -c . || true)"
+          {
+            echo "### Format baseline (informational)"
+            echo ""
+            echo "| metric | count |"
+            echo "|---|---|"
+            echo "| .go files tracked | $total |"
+            echo "| not gofmt-clean (CR ignored) | $fmt_n |"
+            echo "| containing CR bytes | $crlf_n |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ -n "$fmt_list" ]; then
+            {
+              echo ""
+              echo "<details><summary>Files with pre-existing gofmt drift</summary>"
+              echo ""
+              for f in $fmt_list; do echo "- \`$f\`"; done
+              echo ""
+              echo "</details>"
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit 0
+
+      - name: Test (race, with coverage)
+        # -race needs cgo, so CGO_ENABLED is NOT forced to 0 here (only the build
+        # step above is CGO-free). -count=1 defeats the test result cache: a cached
+        # PASS from a previous commit is not evidence about this one.
+        run: go test -race -count=1 -coverprofile=coverage.out -covermode=atomic ./...
+
+      - name: Coverage summary
+        # Runs even when the test step failed, so a partial profile is still
+        # reported; only a cancelled run skips it.
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          [ -f coverage.out ] || { echo "no coverage profile (tests failed earlier)"; exit 0; }
+          total="$(go tool cover -func=coverage.out | tail -1)"
+          {
+            echo "### Go coverage"
+            echo ""
+            echo "\`$total\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
       - name: golangci-lint
         uses: golangci/golangci-lint-action@v8
         with:
-          # Pin a release built with Go >= 1.25 (the module's targeted version).
-          # An older golangci-lint refuses to load with "Go language version
-          # (go1.24) ... lower than the targeted Go version (1.25.0)".
-          version: v2.5.0
+          # Pin a release built with Go >= 1.25 (the module's targeted version). An
+          # older golangci-lint refuses to load with "Go language version (go1.24)
+          # ... lower than the targeted Go version (1.25.0)".
+          version: ${{ env.GOLANGCI_VERSION }}
           args: --timeout=5m
-
-      - name: Test (race)
-        run: go test -race -count=1 ./...
 
       - name: govulncheck (gated)
         run: |
+          # @latest is deliberate and is the one unpinned tool here: pinning a
+          # version would freeze the vulnerability database client, which is the
+          # opposite of what this check is for. The trade-off is that a new
+          # govulncheck release can change the result without a repo change.
           go install golang.org/x/vuln/cmd/govulncheck@latest
           # Strict gate: fails on ANY reachable vulnerability except the small,
           # explicitly-justified allow-list in scripts/govulncheck-gate (rationale
@@ -119,13 +296,95 @@ jobs:
           govulncheck -format json ./... | go run ./scripts/govulncheck-gate
 
   # ---------------------------------------------------------------------------
-  # Image: prove the multi-stage Dockerfile builds end to end (local arch).
-  # This catches embed-path / stage-ordering regressions on every change.
+  # Go for Windows, cross-compiled on the Linux runner.
+  #
+  # This is the cheap half of blocker B5 and it is a hard gate on every PR. On a
+  # pull request it is the ONLY job that compiles
+  # server/cmd/hyperv-agent/main_windows.go (1 961 lines — the whole outbound
+  # agent RPC surface) and vprovider/hyperv/live_windows{,_console,_metrics}.go
+  # (4 336 lines): the exact code that runs on the customer's Hyper-V host.
+  #
+  # `go vet` here is load-bearing beyond compilation: it type-checks _test.go
+  # files too, so windows-tagged tests are checked even though they cannot run.
+  # ---------------------------------------------------------------------------
+  go-windows-cross:
+    name: Go / GOOS=windows (cross build + vet)
+    runs-on: ubuntu-latest
+    env:
+      GOOS: windows
+      GOARCH: amd64
+      CGO_ENABLED: "0"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+
+      - name: Build everything for windows/amd64
+        run: go build ./...
+
+      - name: Link the Hyper-V agent binary explicitly
+        # `go build ./...` over many packages compiles and discards. Writing the
+        # agent to a real path proves the main package actually LINKS — the failure
+        # mode `go build ./...` can hide is a missing symbol at link time.
+        run: go build -trimpath -o /tmp/hyperv-agent.exe ./server/cmd/hyperv-agent
+
+      - name: Link the Hyper-V probe binary explicitly
+        run: go build -trimpath -o /tmp/hypervprobe.exe ./server/cmd/hypervprobe
+
+      - name: go vet (windows tag set, includes _test.go)
+        run: go vet ./...
+
+  # ---------------------------------------------------------------------------
+  # Go on a real windows-latest runner.
+  #
+  # Scope note, deliberately narrow: this job runs on pushes to main, on manual
+  # dispatch, and on PRs carrying the `ci:windows` label — NOT on every PR.
+  #
+  # Reason: `go test ./...` has never been executed on Windows in this repo, so
+  # its current result is unknown. Making an unknown result a required check on
+  # every PR would wall off unrelated work behind failures nobody has triaged.
+  # Making it green by ignoring failures would be worse — that is the fabricated
+  # success this repo's cardinal rule forbids. So it runs for real, on main, where
+  # the result is recorded and actionable, and it can be pulled onto any PR with a
+  # label. Promote it to an unconditional PR gate as soon as it is green.
+  # ---------------------------------------------------------------------------
+  go-windows-native:
+    name: Go / windows-latest (build + vet + test)
+    runs-on: windows-latest
+    if: >-
+      github.event_name != 'pull_request' ||
+      contains(github.event.pull_request.labels.*.name, 'ci:windows')
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+
+      - name: Build
+        run: go build ./...
+
+      - name: go vet
+        run: go vet ./...
+
+      - name: Test
+        # No -race: the race detector needs cgo, and pulling a C toolchain into
+        # this job buys nothing the Linux race run does not already cover.
+        run: go test -count=1 ./...
+
+  # ---------------------------------------------------------------------------
+  # Image: prove the multi-stage Dockerfile builds end to end (local arch). This
+  # catches embed-path / stage-ordering regressions. It builds and loads locally;
+  # it never logs in to a registry and never pushes.
   # ---------------------------------------------------------------------------
   image:
-    name: Image (docker build)
+    name: Image (docker build, no push)
     runs-on: ubuntu-latest
-    needs: [ui, go]
+    needs: [ui, go-linux]
     steps:
       - uses: actions/checkout@v4
 
@@ -137,7 +396,7 @@ jobs:
           context: .
           push: false
           load: true
-          tags: castor:ci
+          tags: unihv:ci
           build-args: |
             VERSION=ci-${{ github.sha }}
             COMMIT=${{ github.sha }}
@@ -146,9 +405,9 @@ jobs:
 
       - name: Smoke-test the healthcheck subcommand
         run: |
-          # The binary must at least recognize the `healthcheck` subcommand.
-          # It exits non-zero because no server is listening here — that is the
+          # The binary must at least recognize the `healthcheck` subcommand. It
+          # exits non-zero because no server is listening here — that is the
           # expected "unhealthy" path; we only assert the subcommand runs (no
           # panic / "unknown command"). `|| true` tolerates the expected exit 1.
-          docker run --rm --entrypoint /usr/local/bin/castor castor:ci healthcheck || true
+          docker run --rm --entrypoint /usr/local/bin/castor unihv:ci healthcheck || true
           echo "image built and healthcheck subcommand is wired"

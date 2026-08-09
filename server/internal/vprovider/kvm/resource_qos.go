@@ -445,7 +445,7 @@ func (b *liveBackend) migrateStorage(uuid, diskID, target string) error {
 				capBytes = int64(c)
 			}
 		}
-		volName := fmt.Sprintf("%s-migr-%d.%s", sanitizeBridge(uuid), time.Now().UnixNano(), format)
+		volName := volumeNameFor(uuid, "migr", format)
 		path, err := b.provisionVolume(target, volName, capBytes, format)
 		if err != nil {
 			return err

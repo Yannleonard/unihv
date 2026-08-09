@@ -42,7 +42,7 @@ func (s *Server) VMCreate(w http.ResponseWriter, r *http.Request) {
 		authz.WriteError(w, r, err)
 		return
 	}
-	ctx, cancel := contextWithTimeout(r, 60*time.Second)
+	ctx, cancel := contextWithTimeout(r, 3*time.Minute)
 	defer cancel()
 	task, err := p.CreateVM(ctx, spec)
 	if err != nil {

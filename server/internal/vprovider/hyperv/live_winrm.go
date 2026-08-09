@@ -99,12 +99,26 @@ import (
 //   - CapReconfigureVM. Identical story: no ModifySystemSettings / ModifyResourceSettings
 //     call exists here, so the vCPU/memory/disk/NIC edits were written to a discarded
 //     struct. Returns when winrmBackend implements reconfigureBackend (provider.go).
+//   - CapClone. createVM below is DefineSystem + AddResourceSettings for a NEW machine;
+//     there is no Export-VM/Import-VM and not one byte of VHDX is ever copied. The old
+//     Provider.Clone handed a deep copy of the in-memory *hypervVM to that method, so the
+//     source's disks existed in the clone as Go struct fields and nowhere else: the
+//     operator got "clone succeeded" and an EMPTY VM (audit finding §6). Returns when
+//     winrmBackend implements cloneBackend (provider.go).
+//   - CapEvents. There is no event source in this file at all: no
+//     Register-CimIndicationEvent, no long-lived remote shell, no poller. Provider.
+//     StreamEvents fell back to a one-shot snapshot that emitted each VM's current state
+//     and closed the channel — every sample truthful, but a CLOSED channel is not a
+//     stream, and the "events" token promised the UI live transitions it would never
+//     receive. Returns when winrmBackend implements eventBackend (provider.go).
 //
-// The last two are ALSO cleared centrally by liveHonestCaps in New() for every live
-// backend (that is what covers the windows build, whose liveFullCaps is a different
-// constant). Clearing them here as well is deliberate defence-in-depth and documentation:
-// this constant must never again promise something this file does not implement.
-const liveFullCaps = (FullCaps &^ vp.CapExport &^ vp.CapMetrics &^ vp.CapMigrate &^ vp.CapReconfigureVM) |
+// CapMigrate, CapReconfigureVM and CapClone are ALSO cleared centrally by liveHonestCaps
+// in New() for every live backend (that is what covers the windows build, whose
+// liveFullCaps is a different constant). Clearing them here as well is deliberate
+// defence-in-depth and documentation: this constant must never again promise something
+// this file does not implement.
+const liveFullCaps = (FullCaps &^ vp.CapExport &^ vp.CapMetrics &^ vp.CapMigrate &^
+	vp.CapReconfigureVM &^ vp.CapClone &^ vp.CapEvents) |
 	vp.CapConsole | vp.CapNativeConsole
 
 // winrmCallTimeout is the per-cmdlet WinRM deadline used for inventory/lifecycle calls

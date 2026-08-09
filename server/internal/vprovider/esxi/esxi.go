@@ -22,6 +22,11 @@ import (
 // relocate), disk export for V2V (OVF/VMDK), cluster topology (DRS/HA), per-host
 // node state, performance metrics (PerformanceManager) and the event stream
 // (EventManager / property collector). All bits are therefore set.
+//
+// It is what the PLATFORM can do, and what the in-memory simulator genuinely does (there
+// the model IS the system of record). It is NOT what the live provider advertises:
+// NewLive passes LiveCaps (live_vsphere.go), which adds the extension bits and REMOVES
+// CapClone, because no CloneVM_Task is implemented here.
 const FullCaps = vp.CapListHosts | vp.CapListVMs | vp.CapGetVM | vp.CapListClusters |
 	vp.CapListStorage | vp.CapListNetworks | vp.CapCreateVM | vp.CapPowerStart |
 	vp.CapPowerStop | vp.CapPowerReset | vp.CapPowerSuspend | vp.CapDeleteVM |
@@ -36,13 +41,13 @@ const FullCaps = vp.CapListHosts | vp.CapListVMs | vp.CapGetVM | vp.CapListClust
 // file carries NO build tag — govmomi is pure Go, so it is an ordinary go.mod
 // dependency and the CGO_ENABLED=0 distroless image is unaffected.
 //
-// Operations the core seam cannot express because its methods return no error
-// (migration, reset, power transitions) live on OPTIONAL seams a backend may
-// additionally satisfy — migrateBackend / resetBackend / powerBackend
-// (live_vsphere.go), metricsBackend / eventBackend (live_vsphere_metrics.go,
-// live_vsphere_events.go), extBackend, failoverBackend, placementBackend. The
-// simBackend satisfies none of them, so the Provider can always tell a live transport
-// from the model.
+// Operations the core seam cannot express because its methods return no error and carry
+// no options (migration, reset, power transitions, deletion honouring DeleteDisks) live
+// on OPTIONAL seams a backend may additionally satisfy — migrateBackend / resetBackend /
+// powerBackend / deleteBackend (live_vsphere.go), metricsBackend / eventBackend
+// (live_vsphere_metrics.go, live_vsphere_events.go), extBackend, failoverBackend,
+// placementBackend. The simBackend satisfies none of them, so the Provider can always
+// tell a live transport from the model.
 //
 // Methods operate in vSphere-native terms (managed-object refs, powerState tokens,
 // MB/KB/byte sizes); the Provider does all contract normalization and
@@ -65,7 +70,11 @@ type vsphereBackend interface {
 
 	// lifecycle
 	createVM(vm *vsphereVM) // create/register a new VM
-	destroyVM(moRef string) // delete a VM
+	// destroyVM deletes a VM. It carries NO DeleteOptions and no error return, so it
+	// cannot honour DeleteDisks and cannot report a refusal; Provider.DeleteVM prefers
+	// the deleteBackend seam (live_vsphere.go) and only falls back to this method for
+	// the in-memory model.
+	destroyVM(moRef string)
 	// setPower returns nothing, so it CANNOT report a refusal. Provider.PowerOp
 	// therefore prefers the powerBackend seam (live_vsphere.go) and only falls back
 	// to this method for the in-memory model.
@@ -421,18 +430,39 @@ func (p *Provider) DeleteVM(ctx context.Context, vmID string, opts vp.DeleteOpti
 	if normalizeState(vm.Power) == vp.StateRunning && !opts.Force {
 		return nil, vp.ErrConflict
 	}
-	// Force on a running VM powers it off first (PowerOffVM_Task).
-	//
-	// HONEST NOTE (2026-08-09): this call goes through the no-error seam, so a refused
-	// PowerOffVM_Task is discarded here, and destroyVM below discards its own error the
-	// same way — DeleteVM can still report a success for a VM vCenter did not delete
-	// (audit 2026-08-08 finding #15, plus DeleteOptions.DeleteDisks never honoured).
-	// That is a separate defect from the power-op propagation fixed above and is
-	// deliberately NOT patched half-way here: making the power-off honest while the
-	// destroy stays silent would only move the lie one line down.
+	// Force on a running VM powers it off first (PowerOffVM_Task), through the
+	// error-returning powerBackend seam so a REFUSED power-off aborts the delete: a
+	// Destroy_Task / UnregisterVM on a still-running VM faults anyway, and reporting a
+	// deletion that did not happen is the fake success this provider is being cleaned of.
+	// Only the sim (whose model cannot refuse) takes the void seam.
 	if normalizeState(vm.Power) == vp.StateRunning && opts.Force {
-		p.backend.setPower(vmID, powerOff)
+		if pb, wired := p.backend.(powerBackend); wired {
+			if err := pb.powerVM(ctx, vmID, powerOff); err != nil {
+				return nil, err
+			}
+		} else {
+			p.backend.setPower(vmID, powerOff)
+		}
 	}
+	// LIVE path: deleteBackend performs the deletion vSphere actually offers for the
+	// requested option and RETURNS the fault.
+	//
+	// This is where DeleteOptions.DeleteDisks was INVERTED until 2026-08-09: the core seam
+	// destroyVM is object.VirtualMachine.Destroy (Destroy_Task), which deletes the VM AND
+	// every file of its home directory, VMDKs included — unconditionally. An operator who
+	// left the "also delete the disks" box unticked, precisely to keep the data, watched
+	// vCenter erase it and was shown a success (audit finding §7). Doing the opposite of
+	// what was asked is worse than refusing, and here it is worse than the general case:
+	// it is silent data loss.
+	if db, wired := p.backend.(deleteBackend); wired {
+		if err := db.deleteVM(ctx, vmID, opts.DeleteDisks); err != nil {
+			return nil, err
+		}
+		return p.finishTask("deleteVM", vmID), nil
+	}
+	// SIM/TEST backend only (never a live provider): the in-memory model IS the inventory,
+	// and a modelled VM's disks are fields of its own record — destroying the record
+	// destroys them with it, so both values of DeleteDisks are honoured by construction.
 	p.backend.destroyVM(vmID)
 	return p.finishTask("deleteVM", vmID), nil
 }
@@ -542,6 +572,29 @@ func (p *Provider) Clone(ctx context.Context, vmID string, spec vp.CloneSpec) (*
 	if strings.TrimSpace(spec.Name) == "" {
 		return nil, vp.ErrInvalidSpec
 	}
+	// LIVE path: a real vCenter/ESXi connection is attached, so the copy must be a REAL
+	// CloneVM_Task (object.VirtualMachine.Clone with a VirtualMachineCloneSpec) — the only
+	// call that duplicates the VMDKs and assigns fresh MAC addresses. No such call exists
+	// anywhere in this package. Until 2026-08-09 this method fell straight into the block
+	// below, deep-copying the vsphereVM struct and handing it to createVM, which is
+	// CreateVM_Task for a BRAND-NEW machine (live_vsphere.go createVM): the source's disk
+	// list existed in the clone as Go struct fields and nowhere on the datastore. The
+	// operator got "clone succeeded" and an EMPTY VM (audit finding §6), started as well
+	// when spec.PowerOn was set.
+	//
+	// NewLive no longer advertises CapClone (LiveCaps), so the cap gate at the top of this
+	// method normally fires first and the UI greys the action out; this branch is the
+	// defence-in-depth that guarantees no build can fake the copy even if a matrix is
+	// overridden — the same rule MigrateVM and ExportVM are locked to.
+	if _, isLive := p.backend.(*liveBackend); isLive {
+		return nil, fmt.Errorf(
+			"%w: esxi VM clone is not implemented on this build (no CloneVM_Task); "+
+				"VM %s was NOT cloned and no VM named %q was created",
+			vp.ErrUnsupported, vmID, spec.Name)
+	}
+	// SIM/TEST backend only: the in-memory model IS the inventory, so registering a deep
+	// copy of the source record IS the clone — the copied disk list is the clone's disk
+	// list, there are no datastore files behind it to duplicate.
 	moRef := p.nextID("vm")
 	clone := *src
 	clone.MoRef = moRef

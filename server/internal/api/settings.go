@@ -4,9 +4,11 @@ import (
 	"encoding/json"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/gtek-it/castor/server/internal/authz"
+	bk "github.com/gtek-it/castor/server/internal/backup"
 	"github.com/gtek-it/castor/server/internal/store"
 )
 
@@ -64,6 +66,11 @@ func (s *Server) GetSettings(w http.ResponseWriter, r *http.Request) {
 		store.SettingTOTPRequiredForMut: all[store.SettingTOTPRequiredForMut] == "true",
 		"session.ttl_seconds":           parseIntDefault(all[store.SettingSessionTTLSeconds], ttlDefault),
 		"security.protected_labels":     parseJSONStringList(all[store.SettingProtectedLabels]),
+		// Whether a backup encryption key is installed — never the key itself, and
+		// not even the sealed row (all[...] is deliberately not read here). Without
+		// it every backup is refused, so the UI needs this to disable "Back up now"
+		// with a named reason instead of letting the operator discover it on click.
+		"backup.encryption_key_configured": s.backupEng != nil && s.backupEng.EncryptionConfigured(),
 	}
 	authz.WriteJSON(w, http.StatusOK, out)
 }
@@ -112,6 +119,91 @@ func (s *Server) UpdateSettings(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.GetSettings(w, r)
+}
+
+/* ---------------------- backup encryption key (write-only) ---------------------- */
+
+// backupEncryptionKeyInput is the PUT /settings/backup-encryption-key body.
+// Exactly one of Key / Generate must be set.
+type backupEncryptionKeyInput struct {
+	// Key is the AES-256 key in its stored form: 64 hex characters, or base64 of
+	// 32 bytes (bk.ParseEncryptionKey decides, so this layer and the engine cannot
+	// disagree on the encoding).
+	Key string `json:"key"`
+	// Generate asks the server to mint a key. It is returned ONCE in the response.
+	Generate bool `json:"generate"`
+	// ReplaceExisting confirms overwriting an installed key. Required because every
+	// EXISTING artifact was encrypted under the current key and nothing re-encrypts
+	// them: replacing it makes those backups undecryptable by this server.
+	ReplaceExisting bool `json:"replaceExisting"`
+}
+
+// SetBackupEncryptionKey installs the AES-256 key the backup engine requires,
+// sealed under CASTOR_SECRET_KEY in the settings table.
+//
+// The key is never returned by any read route, and only ever returned here in the
+// "generate" response — once. That is deliberate: a key the operator cannot copy
+// into an escrow is a set of backups nobody can decrypt, which is the failure mode
+// this whole wave exists to prevent. It also means the response body must be
+// treated as a secret; it is already Cache-Control: no-store (every response goes
+// through authz.WriteJSON), the route is settings.update + step-up gated, and
+// AuditWrap records the action and outcome only — never the body.
+func (s *Server) SetBackupEncryptionKey(w http.ResponseWriter, r *http.Request) {
+	var in backupEncryptionKeyInput
+	if err := decodeJSON(w, r, &in); err != nil {
+		authz.WriteError(w, r, err)
+		return
+	}
+	supplied := strings.TrimSpace(in.Key)
+	if (supplied != "") == in.Generate {
+		authz.WriteError(w, r, authz.Errorf(authz.ErrValidation,
+			`Provide either "key" (64 hex characters, or base64 of 32 bytes) or "generate": true — not both, not neither.`))
+		return
+	}
+	if s.backupEng == nil {
+		authz.WriteError(w, r, authz.Errorf(authz.ErrNotConfigured, "The backup engine is not running in this instance."))
+		return
+	}
+	if s.backupEng.EncryptionConfigured() && !in.ReplaceExisting {
+		authz.WriteError(w, r, authz.Errorf(authz.ErrConflict,
+			"A backup encryption key is already installed. Replacing it does NOT re-encrypt existing "+
+				"backups: every artifact already in the storage backend was encrypted under the current "+
+				`key and this server will no longer be able to decrypt it. Re-send with "replaceExisting": true to confirm.`))
+		return
+	}
+
+	generated := ""
+	if in.Generate {
+		k, err := bk.NewEncryptionKey()
+		if err != nil {
+			writeMapped(w, r, err)
+			return
+		}
+		generated, supplied = k, k
+	}
+	// Validate the encoding here so a mistyped key is a 422 naming the expected form.
+	// setBackupEncryptionKey validates again before writing (it is the function that
+	// must never persist an unusable key), but its parse error is not shaped for the
+	// wire, and a 500 for a typo would be a lie about who is at fault.
+	if _, err := bk.ParseEncryptionKey(supplied); err != nil {
+		authz.WriteError(w, r, authz.Errorf(authz.ErrValidation, authz.SanitizeMessage(err.Error())))
+		return
+	}
+	if err := s.setBackupEncryptionKey(r.Context(), supplied); err != nil {
+		// Everything left is a store/seal failure: genuinely internal, logged with
+		// the request id by writeMapped rather than blamed on the caller.
+		writeMapped(w, r, err)
+		return
+	}
+
+	out := map[string]any{"configured": true}
+	if generated != "" {
+		out["key"] = generated
+		out["warning"] = "This key is shown once and is never returned again. Store it in your password " +
+			"manager or key escrow now: without it the encrypted backup artifacts cannot be decrypted, " +
+			"by this server or by anyone else."
+	}
+	ok(w, out)
 }
 
 func parseJSONStringList(s string) []string {

@@ -51,6 +51,19 @@ var (
 	// inside Castor and "try again once the backend is back" is the true advice,
 	// which a 500 "An internal error occurred." actively hides.
 	ErrUnavailable = newErr(http.StatusServiceUnavailable, "unavailable", "The backend for this resource is currently unavailable.")
+	// ErrNotConfigured is a 409: the request was well formed and permitted, but a
+	// REQUIRED server-side setting is missing, so the operation was refused instead
+	// of being performed in a degraded, unsafe way. Its first user is the backup
+	// encryption key (backup.SettingBackupEncryptionKey): with no key installed the
+	// backup engine refuses rather than pushing a plaintext disk image to
+	// S3/Azure/NFS.
+	//
+	// It is deliberately NOT ErrValidation: no change to the request body fixes it,
+	// and answering "The request payload is invalid" when the true answer is
+	// "install a key in Settings" sends the operator to the wrong place. It is not a
+	// 500 either — nothing is broken, the server is simply not set up yet — and not
+	// a 503, which would promise that waiting helps.
+	ErrNotConfigured = newErr(http.StatusConflict, "not_configured", "A required server setting is missing; the operation was refused rather than performed unsafely.")
 )
 
 // Errorf returns a copy of a canonical error with a custom message.

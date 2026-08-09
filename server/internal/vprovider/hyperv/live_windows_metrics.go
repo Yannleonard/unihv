@@ -8,10 +8,15 @@
 // real Hyper-V performance counters via WMI (root\cimv2 Win32_PerfFormattedData_HyperV_*)
 // using go-ole COM — the same transport live_windows.go uses for root\virtualization\v2.
 //
-// The whole point: a STOPPED VM reports ZERO — no CPU%, no usage — and a RUNNING
-// VM reports REAL Hyper-V perf counters. NOTHING is fabricated.
+// The whole point: a STOPPED VM reports ZERO samples — no CPU%, no usage — a RUNNING
+// VM reports REAL Hyper-V perf counters, and a counter that publishes NOTHING for the
+// VM is an ERROR. NOTHING is fabricated, and in particular no field of a MetricSample
+// is ever published at its Go zero value as if it had been read: a MetricSample carries
+// no "unmeasured" marker, so a 0 in CPUPercent is indistinguishable from a measured 0%.
+// Both metrics paths therefore carry explicit `measured` flags (see hostMetrics, which
+// has had them since the alarm engine was found to be consuming unmeasured zeros).
 //
-// WMI classes used (root\cimv2, FORMATTED perf data — pre-computed values, so no
+// WMI classes queried (root\cimv2, FORMATTED perf data — pre-computed values, so no
 // raw-counter delta math is needed):
 //
 //	Win32_PerfFormattedData_HyperV_HyperV_Hypervisor_Virtual_Processor
@@ -22,8 +27,23 @@
 //	    ReadBytesPersec / WriteBytesPersec (bytes/sec)
 //	Win32_PerfFormattedData_HyperV_HyperV_Virtual_Network_Adapter
 //	    BytesReceivedPersec / BytesSentPersec (bytes/sec)
-//	host : Win32_OperatingSystem (TotalVisibleMemorySize / FreePhysicalMemory, in KB)
+//	host : Win32_PerfFormattedData_HvStats_HyperVHypervisorLogicalProcessor
+//	    PercentTotalRunTime (_Total instance) + Win32_OperatingSystem
+//	    (TotalVisibleMemorySize / FreePhysicalMemory, in KB)
 //	events: Msvm_ComputerSystem EnabledState polling (real state transitions)
+//
+// UNVERIFIED (2026-08-09): the four per-VM class names above have NEVER been checked
+// against a real Hyper-V host, and the capability audit reports them as nonexistent —
+// note that the host path 40 lines further down uses a visibly different naming shape
+// (..._HvStats_HyperVHypervisorLogicalProcessor) for the sibling counter. perfQuery
+// returns nil for a class WMI does not know, which is why every one of those queries
+// used to yield a silent zero. Correcting the list requires running
+// `Get-CimClass -Namespace root\cimv2 -ClassName Win32_PerfFormattedData_*HyperV*` on
+// the reference host and freezing the real names here; that measurement is scheduled in
+// docs/PLAN-LIVRAISON-2026-08-09.md wave V2 and is deliberately NOT guessed here. Until
+// it happens, the honest outcome of the VM path on a live host is very probably the
+// error below rather than a sample — which is the point: an error degrades the Monitor
+// tab, a fabricated zero arms and silences alarms (server/internal/api/alarms.go).
 //
 // NOTE on net/disk byte fields: Hyper-V perf counters expose throughput as
 // bytes/sec (ReadBytesPersec / BytesReceivedPersec ...), not cumulative byte
@@ -77,6 +97,13 @@ func (l *liveBackend) metrics(ctx context.Context, entityID string, window vp.Me
 
 	vmName := strings.TrimSpace(vm.Name)
 	cimOK := true
+	// measured flags — the VM-path mirror of hostMetrics' cpuMeasured. A flag is raised
+	// when a perf-counter INSTANCE belonging to this VM was actually found, not when its
+	// value is non-zero: an adapter genuinely idling at 0 bytes/sec is a measurement, a
+	// class WMI does not publish is not. Without them, perfQuery returning nil (unknown
+	// class, ACL failure, counters disabled) produced a fully-zero sample that the API
+	// serves as a reading and the alarm engine treats as one.
+	var cpuMeasured, memMeasured, netMeasured, diskMeasured bool
 	l.withCOM(func() {
 		svc := l.cimv2()
 		if svc == nil {
@@ -105,11 +132,13 @@ func (l *liveBackend) metrics(ctx context.Context, entityID string, window vp.Me
 		}
 		if cpuN > 0 {
 			sample.CPUPercent = clampPct(cpuSum / float64(cpuN))
+			cpuMeasured = true
 		}
 
 		// Memory: PhysicalMemory (bytes) for the VM (instance Name == vm name).
 		for _, o := range l.perfQuery(svc, "Win32_PerfFormattedData_HyperV_HyperV_VM_Memory") {
 			if instanceForVM(prop(o, "Name"), vmName) {
+				memMeasured = true
 				if pm := propInt(o, "PhysicalMemory"); pm > 0 {
 					sample.MemUsageBytes = uint64(pm)
 				}
@@ -120,6 +149,7 @@ func (l *liveBackend) metrics(ctx context.Context, entityID string, window vp.Me
 		// Network: sum BytesReceivedPersec / BytesSentPersec across the VM's adapters.
 		for _, o := range l.perfQuery(svc, "Win32_PerfFormattedData_HyperV_HyperV_Virtual_Network_Adapter") {
 			if instanceForVM(prop(o, "Name"), vmName) {
+				netMeasured = true
 				if v := propInt(o, "BytesReceivedPersec"); v > 0 {
 					sample.NetRxBytes += uint64(v)
 				}
@@ -133,6 +163,7 @@ func (l *liveBackend) metrics(ctx context.Context, entityID string, window vp.Me
 		// Disk: sum ReadBytesPersec / WriteBytesPersec across the VM's storage devices.
 		for _, o := range l.perfQuery(svc, "Win32_PerfFormattedData_HyperV_HyperV_Virtual_Storage_Device") {
 			if instanceForVM(prop(o, "Name"), vmName) {
+				diskMeasured = true
 				if v := propInt(o, "ReadBytesPersec"); v > 0 {
 					sample.DiskReadBytes += uint64(v)
 				}
@@ -150,6 +181,45 @@ func (l *liveBackend) metrics(ctx context.Context, entityID string, window vp.Me
 		// a partial / fabricated series. (A merely STOPPED VM took the zero-sample
 		// path above; this is the genuine "WMI metrics unavailable" case.)
 		return nil, vp.ErrUnsupported
+	}
+	// Every field of the sample below must have been MEASURED, because the sample is
+	// published as one reading and nothing downstream can tell an unread field from a
+	// field read as zero. This is the VM-path equivalent of hostMetrics' cpuMeasured
+	// check, and it exists for the same consumer: server/internal/api/alarms.go feeds
+	// LatestSample straight into the threshold comparison, so a VM whose counters were
+	// never found would make "CPU > 90%" unfireable and "CPU < 10%" permanently true.
+	//
+	// A running VM always has virtual processors and memory, so those two counters are
+	// unconditionally required. Net and disk are required only when the VM actually has
+	// adapters / disks attached: a VM with no NIC genuinely transfers 0 bytes/sec, and
+	// that zero is a fact rather than a gap.
+	if !cpuMeasured {
+		return nil, fmt.Errorf(
+			"hyperv: CPU unavailable for running VM %s (%q): no instance of "+
+				"Win32_PerfFormattedData_HyperV_HyperV_Hypervisor_Virtual_Processor was published "+
+				"for it (class name unverified on a real host — see the note at the top of this file)",
+			entityID, vmName)
+	}
+	if !memMeasured {
+		return nil, fmt.Errorf(
+			"hyperv: memory usage unavailable for running VM %s (%q): no instance of "+
+				"Win32_PerfFormattedData_HyperV_HyperV_VM_Memory was published for it "+
+				"(class name unverified on a real host — see the note at the top of this file)",
+			entityID, vmName)
+	}
+	if len(vm.NICs) > 0 && !netMeasured {
+		return nil, fmt.Errorf(
+			"hyperv: network throughput unavailable for running VM %s (%q), which has %d "+
+				"adapter(s): no instance of Win32_PerfFormattedData_HyperV_HyperV_Virtual_Network_Adapter "+
+				"was published for it (class name unverified on a real host — see the note at the "+
+				"top of this file)", entityID, vmName, len(vm.NICs))
+	}
+	if len(vm.Disks) > 0 && !diskMeasured {
+		return nil, fmt.Errorf(
+			"hyperv: disk throughput unavailable for running VM %s (%q), which has %d disk(s): "+
+				"no instance of Win32_PerfFormattedData_HyperV_HyperV_Virtual_Storage_Device was "+
+				"published for it (class name unverified on a real host — see the note at the top "+
+				"of this file)", entityID, vmName, len(vm.Disks))
 	}
 
 	series.Samples = append(series.Samples, sample)

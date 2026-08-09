@@ -147,27 +147,58 @@ func (s *Server) RunReplicationPolicy(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	cyc, err := s.replEng.RunNow(ctx, id)
 	if err != nil {
-		authz.WriteError(w, r, authz.Errorf(authz.ErrValidation, err.Error()))
+		// A cycle that moved no data is now an error (replication.ErrNoDataTransferred)
+		// instead of an "idle" policy with a fresh RPO, so this path fires on every
+		// run today. writeEngineError gives it a 422 carrying the engine's sentence
+		// rather than a 422 "The request payload is invalid" or a bare 500.
+		writeEngineError(w, r, err)
 		return
 	}
 	ok(w, cyc)
 }
 
 // FailoverReplicationPolicy powers on the replica + marks the policy failed-over.
+//
+// It refuses BEFORE calling the engine when the policy's live DR state shows no
+// replica, or a replica no cycle has ever written data into. The engine refuses on
+// exactly the same condition (that is the point of the replication wave: powering
+// on an empty VM during an outage is presented as a recovered workload), but it
+// does so with a plain error that would surface as a 500. A 409 naming the state is
+// the truthful answer: the request is fine, the DR state cannot support it.
 func (s *Server) FailoverReplicationPolicy(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
 	if _, err := s.store.GetReplicationPolicy(r.Context(), id); err != nil {
 		authz.WriteError(w, r, err)
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Minute)
-	defer cancel()
-	st, err := s.replEng.Failover(ctx, id)
-	if err != nil {
-		authz.WriteError(w, r, authz.Errorf(authz.ErrValidation, err.Error()))
+	// Deliberately NOT re-registering an unknown policy the way RunReplicationPolicy
+	// does: Upsert schedules an enabled policy, and the reason the engine does not
+	// know this one is usually that it is already failed over (LoadReplicationPolicies
+	// skips those rows). Restarting replication as a side effect of a failover click
+	// is not something this handler gets to decide.
+	st, known := s.replEng.State(id)
+	if !known {
+		authz.WriteError(w, r, authz.Errorf(authz.ErrConflict,
+			"Failover refused: this policy is not registered in the replication engine — it is already "+
+				"failed over, or the server restarted since its last cycle. The replica id and the byte "+
+				"accounting a failover needs are held in memory and are gone."))
 		return
 	}
-	ok(w, st)
+	if st.ReplicaDataBytes <= 0 {
+		authz.WriteError(w, r, authz.Errorf(authz.ErrConflict,
+			"Failover refused: no cycle of this policy has written data into a replica on the target "+
+				"(replicaDataBytes = 0), so there is nothing to power on. Powering on an empty VM would "+
+				"present it as the recovered workload."))
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Minute)
+	defer cancel()
+	out, err := s.replEng.Failover(ctx, id)
+	if err != nil {
+		writeEngineError(w, r, err)
+		return
+	}
+	ok(w, out)
 }
 
 // LoadReplicationPolicies registers + starts all enabled persisted policies. Called

@@ -5,13 +5,20 @@ import (
 	"net/http"
 
 	"github.com/gtek-it/castor/server/internal/authz"
+	bk "github.com/gtek-it/castor/server/internal/backup"
+	"github.com/gtek-it/castor/server/internal/migrate"
 	"github.com/gtek-it/castor/server/internal/provider"
+	"github.com/gtek-it/castor/server/internal/replication"
 	"github.com/gtek-it/castor/server/internal/store"
 )
 
 // mapError translates provider/store/vprovider errors into the shared API error
 // envelope:
 //
+//	migrate/backup/replication      -> delegated to engineError (below):
+//	                                   422 for a refused V2V/restore/DR cycle,
+//	                                   409 not_configured for a missing setting,
+//	                                   409 conflict for a corrupted artifact
 //	provider.ErrUnsupported         -> 405 method_not_allowed
 //	provider.ErrNotFound            -> 404 not_found
 //	provider.ErrContainerRunning    -> 409 conflict (with MsgContainerRunning)
@@ -38,6 +45,14 @@ func mapError(err error) error {
 	var ae *authz.APIError
 	if errors.As(err, &ae) {
 		return ae
+	}
+	// --- cross-cutting engine (V2V / backup / replication) sentinels ---
+	// Checked first: these are the most specific errors in the tree, and they are
+	// the refusals this wave introduced. Left to the generic branches below they
+	// would all come out as 500 "An internal error occurred.", which hides the one
+	// thing the operator needs — WHY the engine refused.
+	if ee := engineError(err); ee != nil {
+		return ee
 	}
 	switch {
 	// --- container-domain (provider) sentinels ---
@@ -68,6 +83,70 @@ func mapError(err error) error {
 		return mapped
 	}
 	return authz.ErrInternal
+}
+
+// engineError maps the sentinels of the three cross-cutting ENGINES — V2V
+// (migrate), VM backup and DR replication — onto the shared envelope, and returns
+// nil for anything it does not recognise so the caller can keep looking.
+//
+// These three engines were rewritten to REFUSE where they used to fabricate a
+// success (an empty VM reported as a completed migration/restore/replica). A
+// refusal is only worth anything if it reaches the operator with its reason
+// intact, so the whole engine sentence is preserved rather than replaced by the
+// canonical one: it names the target provider, the artifact key, the missing
+// setting. Messages longer than authz's 400-rune cap are truncated there; the
+// backup record itself still carries the artifact key and digest for the long
+// restore message.
+//
+// Status choices, each of which is a claim about what the operator should do:
+//
+//   - a refused V2V / restore / replication cycle -> 422. The plan's acceptance
+//     criterion fixes this one ("Une V2V vers un provider sans seam d'import
+//     retourne 422"). Read as "this request cannot be carried out as specified":
+//     the target named in the payload has no disk-import path. See the report note
+//     — 501 would describe the missing capability more precisely, but the contract
+//     here has no 501 and a 5xx invites "retry later", which is false.
+//   - a missing encryption key -> 409 not_configured. Not a payload problem: no
+//     body change fixes it, only a setting does.
+//   - a corrupted/unverifiable artifact -> 409 conflict. The request is fine; the
+//     stored object is not what the manifest says it is.
+func engineError(err error) *authz.APIError {
+	detail := authz.SanitizeMessage(err.Error())
+	switch {
+	case errors.Is(err, migrate.ErrNoImportSeam),
+		errors.Is(err, bk.ErrRestoreUnsupported),
+		errors.Is(err, replication.ErrNoDataTransferred):
+		return authz.Errorf(authz.ErrValidation, detail)
+	case errors.Is(err, bk.ErrEncryptionKeyMissing):
+		return authz.Errorf(authz.ErrNotConfigured, detail)
+	case errors.Is(err, bk.ErrIntegrityMismatch):
+		return authz.Errorf(authz.ErrConflict, detail)
+	}
+	return nil
+}
+
+// writeEngineError writes an error returned by the V2V, backup or replication
+// engine. It is the engine-facing twin of writeMapped and exists because those
+// three handlers used to flatten EVERY failure into
+// authz.Errorf(authz.ErrValidation, err.Error()) — a 422 "validation_failed" for
+// an unreachable NAS, a revoked S3 credential or a refused snapshot, none of
+// which the caller's payload can fix.
+//
+// Recognised errors (engine sentinels, store.ErrNotFound, vprovider sentinels
+// raised by the underlying provider call) get their true status. Anything else is
+// answered 500 — we genuinely do not know what failed, and inventing a 4xx would
+// be the same class of lie this wave is removing — but the engine's own sentence
+// is preserved in the message and logged against the request id by WriteError,
+// which is the pattern vmProviderError already uses for an unmodelled agent error.
+func writeEngineError(w http.ResponseWriter, r *http.Request, err error) {
+	if err == nil {
+		return
+	}
+	if mapped := mapError(err); mapped != authz.ErrInternal {
+		authz.WriteError(w, r, mapped)
+		return
+	}
+	authz.WriteError(w, r, authz.Errorf(authz.ErrInternal, authz.SanitizeMessage(err.Error())))
 }
 
 // writeMapped writes err through mapError using the shared envelope. When mapping

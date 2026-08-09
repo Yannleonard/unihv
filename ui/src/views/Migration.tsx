@@ -5,8 +5,27 @@
 //   2. run POST /v2v/preflight -> show ok / blocking issues + the disk-format
 //      conversion (sourceFormat -> targetFormat, sourceKind -> targetKind)
 //   3. POST /v2v/migrate -> enqueue, then poll GET /v2v/jobs/{id} and render a
-//      progress bar (phase + percent + message) until done/failed.
+//      progress bar (phase + percent + message) until it reaches a terminal phase.
 // A recent-jobs table (GET /v2v/jobs) sits below, polled live.
+//
+// WHAT THIS VIEW MAY AND MAY NOT CLAIM (V1, 2026-08-09)
+//
+// The engine no longer fabricates a completed migration. It used to pipe the
+// converted disk into io.Discard, size an empty VM from the byte count and report
+// phase "done" at 100 % — and this view rendered "Migration complete" over it
+// (audit finding §1). server/internal/migrate/migrate.go now refuses in Preflight
+// and in Run, because no provider exposes a disk-import seam, so:
+//
+//   - Preflight returns ok=false with a blocking issue naming the target provider.
+//     "Start migration" is therefore gated on a PASSING preflight, not merely on
+//     "no preflight has contradicted me yet" — an ungated button meant the operator
+//     met the refusal only after enqueuing a job.
+//   - phase "done" is currently unreachable. The completion block below is kept for
+//     the day the import seam lands, but it only claims a migration produced
+//     something when the server NAMES what it produced (targetVmId). A "done" with
+//     no target id is rendered as the anomaly it is.
+//   - a failed job always renders its server-supplied error; a failure with no
+//     message says so rather than showing an idle progress bar.
 
 import { useMemo, useState } from "react";
 import { useVMProviders, useVMs, useV2VJobs } from "../lib/hooks";
@@ -240,11 +259,21 @@ export function Migration() {
               <ActionButton variant="ghost" loading={preflightBusy} disabled={!formValid} onClick={runPreflight}>
                 Run preflight
               </ActionButton>
+              {/* Gated on a preflight that PASSED. Before V1 this button was enabled
+                  whenever no preflight had run, so the operator learned that the
+                  target has no disk-import path only after a job had been enqueued.
+                  Preflight is the only surface that carries the server's reason. */}
               <ActionButton
                 variant="primary"
                 loading={migrateBusy}
-                disabled={!formValid || (preflight ? !preflight.ok : false)}
-                tooltip={preflight && !preflight.ok ? "Resolve the preflight issues first" : undefined}
+                disabled={!formValid || !preflight?.ok}
+                tooltip={
+                  !preflight
+                    ? "Run preflight first — it reports what the target hypervisor can and cannot do"
+                    : !preflight.ok
+                      ? "Resolve the preflight issues first"
+                      : undefined
+                }
                 onClick={runMigrate}
               >
                 <IconMigrate size={15} />
@@ -337,16 +366,36 @@ function ActiveJobCard({ job }: { job: V2VProgress }) {
       <div className="card-body col" style={{ gap: "var(--sp-3)" }}>
         <ProgressBar percent={job.percent} color={phaseColor(job.phase)} showLabel />
         {job.message ? <span className="text-sm secondary">{job.message}</span> : null}
-        {job.error ? (
-          <div className="banner warning">
+        {/* The server's own error text, verbatim. A job that reaches "failed" without
+            one is still reported as a failure — never as a stalled progress bar. */}
+        {job.error || job.phase === "failed" ? (
+          <div className="banner danger">
             <span style={{ color: "var(--danger)" }}>
               <IconAlert size={16} />
             </span>
-            <span>{job.error}</span>
+            <span>{job.error || "The migration failed and the server returned no message."}</span>
           </div>
         ) : null}
         {job.phase === "done" ? (
-          <EmptyState icon={<IconCheck size={28} />} title="Migration complete" message={job.targetVmId ? `Imported as ${job.targetVmId}.` : undefined} />
+          job.targetVmId ? (
+            <EmptyState
+              icon={<IconCheck size={28} />}
+              title="Migration finished"
+              message={`The target hypervisor reports the VM as ${job.targetVmId}. Verify it boots before deleting the source.`}
+            />
+          ) : (
+            /* "done" with nothing to point at. Announcing a completion here is the
+               exact shape of audit finding §1, so it is reported as an anomaly. */
+            <div className="banner warning">
+              <span style={{ color: "var(--warning)" }}>
+                <IconAlert size={16} />
+              </span>
+              <span>
+                The job reports phase &quot;done&quot; but names no VM on the target, so nothing can be
+                shown to have been migrated. Check the target hypervisor before trusting this job.
+              </span>
+            </div>
+          )
         ) : null}
       </div>
     </div>

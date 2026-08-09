@@ -53,8 +53,8 @@ func wqlEscape(s string) string {
 // It is ALSO the matrix the in-memory WMI fake advertises verbatim, and there every bit
 // is genuinely backed because the model IS the system of record. It is NOT what a live
 // backend ends up advertising: New() clears, for a live backend, every bit whose
-// transport seam that backend does not implement (see liveHonestCaps) — today CapMigrate
-// and CapReconfigureVM, which NO Hyper-V transport in this package backs.
+// transport seam that backend does not implement (see liveHonestCaps) — today CapMigrate,
+// CapReconfigureVM and CapClone, which NO Hyper-V transport in this package backs.
 const FullCaps = vp.CapListHosts | vp.CapListVMs | vp.CapGetVM | vp.CapListClusters |
 	vp.CapListStorage | vp.CapListNetworks | vp.CapCreateVM | vp.CapPowerStart |
 	vp.CapPowerStop | vp.CapPowerReset | vp.CapPowerSuspend | vp.CapDeleteVM |
@@ -188,6 +188,28 @@ type reconfigureBackend interface {
 	reconfigureVM(ctx context.Context, vmID string, spec vp.VMReconfigureSpec) error
 }
 
+// cloneBackend is the OPTIONAL seam a wmiBackend may satisfy to perform a REAL Hyper-V
+// clone — Export-VM followed by Import-VM -Copy -GenerateNewId, i.e. a genuine copy of
+// the source VM's VHDX files plus a new VM identity (new VM GUID, new MAC addresses).
+//
+// NO Hyper-V transport in this package implements it: neither backend copies a single
+// byte of VHDX. Provider.Clone therefore hard-errors on any live backend and New()
+// clears CapClone for live backends (liveHonestCaps). What Clone did until 2026-08-09
+// was DefineSystem(settings, nil, nil) from a deep copy of the in-memory *hypervVM: on a
+// live host that registered a VM with NO disks at all — an empty machine reported as a
+// successful clone (audit finding §6).
+//
+// It is declared with an error return, and returns the identifier the HYPERVISOR
+// assigned, because the core wmiBackend seam can express neither: a clone that fails
+// must be able to say so, and Task.EntityID must name an object that exists (the local
+// "vm-N" counter this method used before names nothing — audit finding §15).
+type cloneBackend interface {
+	// cloneVM copies srcVMID into a new VM per spec and returns the new VM's real
+	// identifier (Msvm_ComputerSystem.Name). A transport error or a WMI ReturnValue
+	// refusal must surface as a mapped contract sentinel — never a fabricated success.
+	cloneVM(ctx context.Context, srcVMID string, spec vp.CloneSpec) (string, error)
+}
+
 // Provider is the Microsoft Hyper-V HypervisorProvider. The core is CGO-free; the
 // Hyper-V/WMI-specific bits live behind the wmiBackend seam.
 type Provider struct {
@@ -254,11 +276,13 @@ func New(id string, opts ...Option) *Provider {
 // migrate/reconfigure genuinely do what they say and the conformance suite keeps
 // exercising them.
 //
-// Cleared today, in both cases because the seam has ZERO implementations in this package:
+// Cleared today, in every case because the seam has ZERO implementations in this package:
 //   - CapMigrate — no migrateBackend: no Move-VM and no
 //     Msvm_VirtualSystemMigrationService call exists anywhere here.
 //   - CapReconfigureVM — no reconfigureBackend: no ModifySystemSettings /
 //     ModifyResourceSettings call exists anywhere here.
+//   - CapClone — no cloneBackend: no Export-VM/Import-VM and no VHDX copy exists
+//     anywhere here, so a "clone" on a real host produced a VM with no disks.
 //
 // Each bit comes back automatically the day a backend implements the matching seam; no
 // constant has to be edited.
@@ -271,6 +295,9 @@ func liveHonestCaps(caps vp.CapabilityMatrix, b wmiBackend) vp.CapabilityMatrix 
 	}
 	if _, ok := b.(reconfigureBackend); !ok {
 		caps &^= vp.CapReconfigureVM
+	}
+	if _, ok := b.(cloneBackend); !ok {
+		caps &^= vp.CapClone
 	}
 	return caps
 }
@@ -553,6 +580,26 @@ func (p *Provider) DeleteVM(ctx context.Context, vmID string, opts vp.DeleteOpti
 	if normalizeState(vm.State) == vp.StateRunning && !opts.Force {
 		return nil, vp.ErrConflict
 	}
+	// DeleteDisks on a LIVE host: REFUSE. Both live transports deregister the VM and
+	// nothing else — the COM one calls Msvm_VirtualSystemManagementService.DestroySystem
+	// (live_windows.go destroyVM) and the WinRM one runs Remove-VM / DestroySystem
+	// (live_winrm.go destroyVM, whose own comment states "Does NOT delete the VHDX files
+	// on disk"). Neither enumerates Msvm_StorageAllocationSettingData.HostResource and
+	// neither deletes a file. The option was accepted, persisted and displayed by the UI,
+	// and honoured by nobody (audit finding §7): the operator ticked "also delete the
+	// disks", got a success, and the VHDX files stayed on the CSV consuming space nobody
+	// tracks any more. Refusing names the gap; deleting the VM anyway would silently
+	// perform a DIFFERENT operation from the one requested.
+	//
+	// DeleteDisks:false is honoured exactly as asked on both transports — that IS what
+	// Remove-VM / DestroySystem does — so the common path is unaffected.
+	if opts.DeleteDisks && p.backend.isLive() {
+		return nil, fmt.Errorf(
+			"%w: hyperv cannot delete a VM's virtual hard disks: Remove-VM / DestroySystem "+
+				"only deregisters the VM and no VHDX deletion is implemented on this build; "+
+				"VM %s was NOT deleted. Re-run without deleteDisks to remove the VM and delete "+
+				"its VHDX files manually", vp.ErrUnsupported, vmID)
+	}
 	// Force on a running VM stops it first (Stop-VM -Force). A REFUSED stop aborts the
 	// delete: Remove-VM / DestroySystem on a still-running VM fails anyway, and reporting
 	// a deletion that did not happen is the same fake success this provider is being
@@ -706,7 +753,37 @@ func (p *Provider) Clone(ctx context.Context, vmID string, spec vp.CloneSpec) (*
 	if strings.TrimSpace(spec.Name) == "" {
 		return nil, vp.ErrInvalidSpec
 	}
-	// Hyper-V clone = Export-VM then Import-VM (-Copy -GenerateNewId).
+	// LIVE path: a real Hyper-V host is attached, so the copy must go through the
+	// cloneBackend transport (Export-VM + Import-VM -Copy -GenerateNewId). Until
+	// 2026-08-09 this method fell straight into the block below and handed the deep-copied
+	// *hypervVM to createVM, which on both live backends is DefineSystem(settings, nil,
+	// nil) / New-VM: the disk list was copied into a Go struct and then dropped on the
+	// floor. The operator got "clone succeeded" and a brand-new EMPTY VM sharing none of
+	// the source's data (audit finding §6) — and, when spec.PowerOn was set, that empty
+	// VM was started.
+	//
+	// NO Hyper-V backend implements the seam yet, so on a live host this hard-errors —
+	// exactly like MigrateVM and ExportVM above. New() also clears CapClone for live
+	// backends, so the cap gate at the top normally fires first and the UI greys the
+	// action out; this branch guarantees no build can fake the copy even if a matrix is
+	// overridden.
+	if cb, wired := p.backend.(cloneBackend); wired {
+		newVMID, err := cb.cloneVM(ctx, vmID, spec)
+		if err != nil {
+			return nil, err
+		}
+		return p.finishTask("clone", newVMID), nil
+	}
+	if p.backend.isLive() {
+		return nil, fmt.Errorf(
+			"%w: hyperv VM clone is not implemented on this build "+
+				"(Export-VM + Import-VM -Copy -GenerateNewId / VHDX copy); "+
+				"VM %s was NOT cloned and no VM named %q was created",
+			vp.ErrUnsupported, vmID, spec.Name)
+	}
+	// SIM/TEST backend only (isLive()==false): the in-memory model IS the inventory, so
+	// registering a deep copy of the source record IS the clone — the copied disk list is
+	// the clone's disk list, there are no files behind it to duplicate.
 	newID := p.nextID("vm")
 	clone := *src
 	clone.VMID = newID
@@ -873,8 +950,9 @@ func (p *Provider) NodeState(ctx context.Context, nodeID string) (*vp.NodeState,
 // GetMetrics therefore has two other outcomes, and NEITHER invents numbers for a real
 // host: a LIVE backend without this seam gets a hard error, and only the non-live sim
 // backend gets the deterministic test fixture. The same rule holds inside the windows
-// implementation: a stopped VM yields ZERO samples, and an unreachable root\cimv2
-// yields ErrUnsupported — never fabricated load.
+// implementation: a stopped VM yields ZERO samples, an unreachable root\cimv2 yields
+// ErrUnsupported, and a perf counter that publishes no instance for the VM yields an
+// error naming the class — never a sample whose unread fields default to zero.
 type metricsBackend interface {
 	// metrics returns the real metric series for entityID (a VM GUID or host id).
 	// ErrNotFound means the entity is unknown to this backend; an empty Samples
@@ -901,10 +979,15 @@ func (p *Provider) GetMetrics(ctx context.Context, entityID string, window vp.Me
 	if !vmOK && !hostOK {
 		return nil, vp.ErrNotFound
 	}
-	// LIVE path (windows build): the real WMI backend serves REAL per-VM/host metrics
-	// via the root\cimv2 Hyper-V perf counters (Win32_PerfFormattedData_HyperV_*).
-	// NOTHING is fabricated there; a non-running VM yields ZERO samples and an
-	// unreachable perf namespace yields ErrUnsupported (see live_windows_metrics.go).
+	// LIVE path (windows build): the real WMI backend queries the root\cimv2 Hyper-V perf
+	// counters. A non-running VM yields ZERO samples, an unreachable perf namespace yields
+	// an error, and — since 2026-08-09 — a counter that publishes NO instance for the VM
+	// also yields an error instead of a sample whose fields default to 0
+	// (live_windows_metrics.go). That last case is not hypothetical: the four per-VM class
+	// names that file queries have never been verified against a real Hyper-V host and the
+	// audit reports them as wrong, so until the class list is measured on the reference
+	// host the honest outcome of this path on a live VM may well be an ERROR. That is the
+	// intended behaviour — an error degrades the Monitor tab, a zero corrupts the alarms.
 	if mb, ok := p.backend.(metricsBackend); ok {
 		return mb.metrics(ctx, entityID, window)
 	}
@@ -962,18 +1045,16 @@ func (p *Provider) StreamEvents(ctx context.Context) (<-chan vp.Event, error) {
 		go eb.streamEvents(ctx, p.id, ch)
 		return ch, nil
 	}
-	// SNAPSHOT path: every OTHER backend — the in-memory fake AND, on the cross-platform
-	// build, the LIVE WinRM transport (live_winrm.go implements no eventBackend). The
-	// comment here used to claim the live backend always took the branch above; that is
-	// false on !windows, i.e. on the container build that manages the real customer host,
-	// which lands here.
+	// SNAPSHOT path: in practice the in-memory fake ONLY. It emits one truthful vm.state
+	// event per VM reflecting its CURRENT state and then CLOSES the channel.
 	//
-	// It emits one truthful vm.state event per VM reflecting its CURRENT state — read from
-	// the real host when the backend is live — and then CLOSES the channel. Nothing is
-	// fabricated: what is missing is the ongoing watch, not the truth of the samples. A
-	// continuous WinRM stream would need Register-CimIndicationEvent on
-	// Msvm_ComputerSystem __InstanceModificationEvent over a long-lived remote shell;
-	// until that exists this one-shot snapshot is the honest surface.
+	// The LIVE WinRM transport (live_winrm.go) implements no eventBackend and used to land
+	// here. As of 2026-08-09 it no longer advertises CapEvents at all (liveFullCaps), so
+	// the gate at the top of this method returns ErrUnsupported before reaching this code:
+	// a one-shot snapshot that closes immediately is NOT an event stream, and the "events"
+	// token told the UI it would receive live transitions it never got. The bit returns the
+	// day winrmBackend implements eventBackend (Register-CimIndicationEvent on
+	// Msvm_ComputerSystem __InstanceModificationEvent over a long-lived remote shell).
 	go func() {
 		defer close(ch)
 		now := time.Now().UTC()

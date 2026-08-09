@@ -99,6 +99,10 @@ func (s *Server) Router() http.Handler {
 			s.mountMigrateRoutes(pr)
 			s.mountReplicationRoutes(pr)
 			s.mountHypervisorConnRoutes(pr)
+			s.mountHyperVAgentRoutes(pr)
+			s.RegisterContainerRoutes(pr) // multi-host container endpoints (remote Docker/Swarm/K8s)
+			s.RegisterStorageEnterpriseRoutes(pr) // TrueNAS / NetApp / Ceph SAN-NAS backends
+			s.RegisterNetworkPhysicalRoutes(pr) // OVS / HAProxy / switches + VLAN centralised
 			s.mountStorageBackendRoutes(pr)
 			s.mountVMBackupRoutes(pr)
 			s.mountLot4BRoutes(pr)
@@ -435,6 +439,13 @@ func (s *Server) mountAdminRoutes(pr chi.Router) {
 
 	pr.With(az.RequirePermission("settings.read", g)).Get("/settings", s.GetSettings)
 	pr.With(az.AuditWrap("settings.update"), az.RequireAAL, az.RequirePermission("settings.update", g)).Put("/settings", s.UpdateSettings)
+	// The backup encryption key gets its own route rather than a field on PUT
+	// /settings: it is the one setting whose value must never appear in a read
+	// response, whose replacement is destructive (existing artifacts stop being
+	// decryptable), and which the server can generate on request. Its own audit
+	// action makes "who installed/rotated the backup key" a single grep.
+	pr.With(az.AuditWrap("settings.backup_encryption_key"), az.RequireAAL, az.RequirePermission("settings.update", g)).
+		Put("/settings/backup-encryption-key", s.SetBackupEncryptionKey)
 }
 
 // mountAuthAdminRoutes wires the admin-only SSO configuration surface: auth

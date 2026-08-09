@@ -80,7 +80,15 @@ type liveBackend struct {
 // (ClusterComputeResource.Recommendation). The sim-backed esxi.New keeps plain
 // FullCaps (no live backend behind it), so the default provider does NOT advertise
 // these bits and the extension methods return ErrUnsupported.
-const LiveCaps = FullCaps | vp.CapStorageWrite | vp.CapNetworkWrite |
+//
+// MINUS CapClone (2026-08-09): there is no CloneVM_Task anywhere in this package.
+// Provider.Clone built a Go copy of the vsphereVM struct and handed it to createVM,
+// which is CreateVM_Task for a NEW machine — so on a real vCenter a "clone" produced an
+// empty VM with none of the source's VMDKs, reported as a succeeded task (audit finding
+// §6). A capability bit is a promise the UI turns into an enabled button; the honest
+// state is a greyed-out Clone with a reason. The bit returns the day this backend grows
+// a real CloneVM_Task implementation (see Provider.Clone).
+const LiveCaps = (FullCaps &^ vp.CapClone) | vp.CapStorageWrite | vp.CapNetworkWrite |
 	vp.CapFailover | vp.CapDRSPlacement
 
 // NewLive constructs a Provider backed by a REAL vSphere connection. endpoint is the
@@ -430,26 +438,58 @@ func (b *liveBackend) createVM(vm *vsphereVM) {
 	}
 }
 
+// destroyVM is the core vsphereBackend seam method, which by construction takes no
+// option and returns no error. It delegates to deleteVM with deleteDisks=true — the only
+// behaviour Destroy_Task has — and DISCARDS the answer.
+//
+// NOTHING should call this: Provider.DeleteVM takes the deleteBackend seam below
+// precisely so DeleteOptions.DeleteDisks selects the right vSphere operation and so a
+// refused deletion can no longer be reported as a succeeded task. It remains only because
+// the core interface requires the method, and it delegates rather than duplicating.
 func (b *liveBackend) destroyVM(moRef string) {
-	c, vm, ok := b.vmObject(moRef)
+	_ = b.deleteVM(context.Background(), moRef, true)
+}
+
+// deleteVM removes moRef with the vSphere operation that MATCHES the caller's intent,
+// and returns what vCenter answered. It satisfies the deleteBackend seam consumed by
+// Provider.DeleteVM.
+//
+//   - deleteDisks=true  -> object.VirtualMachine.Destroy (Destroy_Task): deletes the VM
+//     and every file in its home directory, VMDKs included. This is "Delete from Disk".
+//   - deleteDisks=false -> object.VirtualMachine.Unregister (UnregisterVM): removes the
+//     VM from inventory and leaves every file on the datastore. This is "Remove from
+//     Inventory", and it is the operation that matches an unticked "also delete the
+//     disks" box — the same semantics Hyper-V's Remove-VM, libvirt's undefine and XAPI's
+//     VM.destroy have, none of which touch the disks either.
+//
+// Before 2026-08-09 both cases ran Destroy_Task, so a delete meant to PRESERVE the data
+// erased it (audit finding §7). UnregisterVM returns no task — it completes or faults
+// synchronously — which is why only one branch waits for a task.
+func (b *liveBackend) deleteVM(ctx context.Context, moRef string, deleteDisks bool) error {
+	_, vm, ok := b.vmObject(moRef)
 	if !ok {
-		return
+		return vp.ErrNotFound
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 	defer cancel()
-	_ = c
-	t, err := vm.Destroy(ctx)
-	if err != nil {
+	if deleteDisks {
+		t, err := vm.Destroy(ctx)
+		if err != nil {
+			b.fail(err)
+			return mapVimErr(err)
+		}
+		if _, err := t.WaitForResult(ctx, nil); err != nil {
+			b.fail(err)
+			return mapVimErr(err)
+		}
+	} else if err := vm.Unregister(ctx); err != nil {
 		b.fail(err)
-		return
-	}
-	if _, err := t.WaitForResult(ctx, nil); err != nil {
-		b.fail(err)
-		return
+		return mapVimErr(err)
 	}
 	b.mu.Lock()
 	delete(b.vmRefs, moRef)
 	b.mu.Unlock()
+	return nil
 }
 
 // setPower is the core vsphereBackend seam method, which by construction returns no
@@ -459,9 +499,9 @@ func (b *liveBackend) destroyVM(moRef string) {
 //
 // NOTHING should call this when it needs to know whether the host obeyed:
 // Provider.PowerOp takes the powerBackend seam precisely so a refused PowerOnVM_Task /
-// PowerOffVM_Task / SuspendVM_Task can no longer be reported as a succeeded task. The
-// remaining caller inside this package is DeleteVM's force power-off (esxi.go), which
-// still discards the answer — see the honest note there.
+// PowerOffVM_Task / SuspendVM_Task can no longer be reported as a succeeded task. Since
+// 2026-08-09 DeleteVM's force power-off (esxi.go) takes that seam too, so this void
+// variant has no caller left on a live connection.
 func (b *liveBackend) setPower(moRef string, s powerState) {
 	_ = b.powerVM(context.Background(), moRef, s)
 }
@@ -710,6 +750,24 @@ type resetBackend interface {
 	// resetVM hard power-cycles vmID. The caller has already verified the VM is
 	// powered on (vSphere faults with InvalidPowerState otherwise).
 	resetVM(ctx context.Context, vmID string) error
+}
+
+// deleteBackend is the OPTIONAL seam a vsphereBackend may satisfy to delete a VM while
+// HONOURING vp.DeleteOptions.DeleteDisks and reporting the fault. It exists because the
+// core vsphereBackend.destroyVM can express neither: it takes no option and returns no
+// error, so it could only ever perform ONE of the two deletions vSphere offers — and the
+// one it performs (Destroy_Task) is the destructive one, which made an unticked "also
+// delete the disks" box silently erase the disks anyway (audit finding §7).
+//
+// The live govmomi backend implements it; the simBackend does NOT, so Provider.DeleteVM
+// keeps deleting the in-memory record for the sim and takes this transport for anything
+// live.
+type deleteBackend interface {
+	// deleteVM removes vmID. deleteDisks selects which vSphere operation is issued —
+	// Destroy_Task (VM + all its files) or UnregisterVM (VM removed from inventory,
+	// files left on the datastore). A vim fault surfaces as a mapped contract sentinel;
+	// nothing is ever deleted that the caller did not ask to delete.
+	deleteVM(ctx context.Context, vmID string, deleteDisks bool) error
 }
 
 // migrateVM performs a REAL vMotion / relocate onto the target host (official
@@ -1051,4 +1109,5 @@ var (
 	_ migrateBackend = (*liveBackend)(nil)
 	_ resetBackend   = (*liveBackend)(nil)
 	_ powerBackend   = (*liveBackend)(nil)
+	_ deleteBackend  = (*liveBackend)(nil)
 )

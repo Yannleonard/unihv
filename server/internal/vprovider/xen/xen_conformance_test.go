@@ -9,6 +9,13 @@ import (
 	"github.com/gtek-it/castor/server/internal/vprovider/xen"
 )
 
+// NOTE: everything in this file builds the in-memory XAPI FAKE, so it proves the
+// normalization core and the capability gating and NOTHING about live_xapi*.go. The LIVE
+// run — the same suite driven through the real XML-RPC client against the recorded XAPI
+// wire, with the LiveCaps matrix — lives in live_conformance_test.go, which also states
+// plainly which subtests that replay-only harness cannot support and what has to be
+// built to support them.
+//
 // TestXenConformance_FullCaps validates the Xen/XAPI provider, built against its
 // in-memory XAPI fake (no XenServer, CGO_ENABLED=0, no XAPI SDK in go.mod),
 // against the single contract conformance suite at 100%. The fake is seeded with

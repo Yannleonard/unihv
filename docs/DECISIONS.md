@@ -44,6 +44,15 @@
 
 ## D-003 — Persistence: keep SQLite, add Postgres for the unified multi-domain inventory
 
+> ⚠️ **STATUT (audit 2026-07-09):** Non implémenté en code. SQLite reste le seul
+> backend réellement câblé (`server/internal/store` n'importe QUE
+> `modernc.org/sqlite` ; aucun driver postgres/redis, aucune lecture de
+> `UNIHV_DB_DRIVER` / `UNIHV_POSTGRES_DSN` / `UNIHV_REDIS_ADDR` côté Go).
+> Postgres + Redis tournent dans `deploy/docker-compose.unihv.yml` en prévision
+> mais ne sont PAS câblés par le code Go. La décision reste valide comme
+> direction cible ; la mise en œuvre (driver postgres du store + pool Redis)
+> reste à faire.
+
 - **Context.** Castor uses pure-Go SQLite (modernc) — great for self-host single-binary.
   The prompt requires Postgres for unified inventory + RBAC + audit + billing across both
   domains and 500+ tenants. SQLite does not fit multi-tenant 500+ concurrent.

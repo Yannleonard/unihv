@@ -9,6 +9,12 @@ import (
 	"github.com/gtek-it/castor/server/internal/vprovider/kvm"
 )
 
+// NOTE: everything in this file builds the in-memory SIMULATOR, so it proves the
+// normalization core and the capability gating and NOTHING about live_libvirt.go. The
+// LIVE run — the same suite driven through the real libvirt RPC client against a
+// reachable libvirtd, with the LiveCaps matrix — lives in live_conformance_test.go,
+// together with the generic "no success on failure" invariant.
+//
 // TestKVMConformance_FullCaps validates the KVM provider, built against its in-memory
 // libvirt simulator (no libvirtd, CGO_ENABLED=0), against the single contract
 // conformance suite at 100%. The simulator is seeded with 1 logical cluster,

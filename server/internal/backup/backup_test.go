@@ -1,7 +1,13 @@
 package backup
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
 	"io"
 	"sort"
 	"strings"
@@ -157,8 +163,26 @@ func (r *memRecorder) count() int {
 	return n
 }
 
-// newEngine wires the sim provider + in-memory store/recorder + passthrough conv.
+// testEncKey is the AES-256 key the test engines install. Encryption is NOT optional
+// in this engine: BackupNow refuses without a key, so every test that expects a
+// backup to happen must configure one. TestBackupNowRefusesWithoutEncryptionKey
+// covers the refusing path on purpose.
+func testEncKey() []byte { return bytes.Repeat([]byte{0x42}, aes256KeyLen) }
+
+// newEngine wires the sim provider + in-memory store/recorder + passthrough conv,
+// with an encryption key installed (see testEncKey).
 func newEngine(t *testing.T) (*Engine, *sim.Provider, *memStore, *memRecorder) {
+	t.Helper()
+	e, p, ms, mr := newEngineNoKey(t)
+	if err := e.SetEncryptionKey(testEncKey()); err != nil {
+		t.Fatalf("SetEncryptionKey: %v", err)
+	}
+	return e, p, ms, mr
+}
+
+// newEngineNoKey builds the same wiring WITHOUT an encryption key, for the tests
+// that assert the engine refuses to produce a plaintext artifact.
+func newEngineNoKey(t *testing.T) (*Engine, *sim.Provider, *memStore, *memRecorder) {
 	t.Helper()
 	p := sim.New("sim-1")
 	reg := &singleReg{id: "sim-1", p: p}
@@ -240,6 +264,102 @@ func TestBackupNowLifecycle(t *testing.T) {
 	if err != nil || got.Status != "completed" {
 		t.Fatalf("recorder row not completed: %+v err=%v", got, err)
 	}
+	// Every artifact carries an integrity digest and is stored as ciphertext: an
+	// artifact without a digest cannot be told apart from a truncated upload, and a
+	// plaintext qcow2 on the backend is the failure the encryption gate exists for.
+	art := rec.Disks[0]
+	if art.SHA256 == "" || art.PlainSHA256 == "" {
+		t.Fatalf("artifact has no integrity digests: %+v", art)
+	}
+	if !art.Encrypted {
+		t.Fatalf("artifact is not marked encrypted: %+v", art)
+	}
+	stored := ms.objs[art.Key]
+	if !bytes.HasPrefix(stored, []byte(backupEncMagic)) {
+		t.Fatalf("stored artifact is not ciphertext: %d bytes starting %x", len(stored), stored)
+	}
+	if sum := sha256.Sum256(stored); hex.EncodeToString(sum[:]) != art.SHA256 {
+		t.Fatalf("recorded sha256 %s does not match the stored bytes %s", art.SHA256, hex.EncodeToString(sum[:]))
+	}
+}
+
+// TestBackupNowRefusesWithoutEncryptionKey pins the V1 decision: with no key
+// configured the backup does NOT run and does NOT fall back to plaintext. Nothing
+// observable may be left behind — no object in the backend, no row in the store —
+// and the message must name the setting the operator has to fill in.
+func TestBackupNowRefusesWithoutEncryptionKey(t *testing.T) {
+	e, p, ms, mr := newEngineNoKey(t)
+	vmID := firstVMID(t, p)
+	ctx := context.Background()
+
+	rec, err := e.BackupNow(ctx, BackupRequest{ProviderID: "sim-1", VMID: vmID, BackendID: "be-1"})
+	if err == nil {
+		t.Fatalf("BackupNow succeeded without an encryption key: %+v", rec)
+	}
+	if !errors.Is(err, ErrEncryptionKeyMissing) {
+		t.Fatalf("error is not ErrEncryptionKeyMissing: %v", err)
+	}
+	if !strings.Contains(err.Error(), SettingBackupEncryptionKey) {
+		t.Fatalf("error does not name the missing setting %q: %v", SettingBackupEncryptionKey, err)
+	}
+	// The refusal happens before anything is written.
+	if objs, _ := ms.ListObjects(ctx, ""); len(objs) != 0 {
+		t.Fatalf("objects were written despite the refusal: %+v", objs)
+	}
+	mr.mu.Lock()
+	rows := len(mr.rows)
+	mr.mu.Unlock()
+	if rows != 0 {
+		t.Fatalf("%d backup row(s) recorded despite the refusal", rows)
+	}
+
+	// A per-request key unblocks the same call, proving the gate is the key and not
+	// something else in the pipeline.
+	if _, err := e.BackupNow(ctx, BackupRequest{
+		ProviderID: "sim-1", VMID: vmID, BackendID: "be-1", EncryptKey: testEncKey(),
+	}); err != nil {
+		t.Fatalf("BackupNow with a per-request key: %v", err)
+	}
+}
+
+// TestEncryptionKeyPlumbing covers the helpers the API/config layer uses to turn the
+// SettingBackupEncryptionKey value into a usable key.
+func TestEncryptionKeyPlumbing(t *testing.T) {
+	e, _, _, _ := newEngineNoKey(t)
+	if e.EncryptionConfigured() {
+		t.Fatal("a fresh engine must report no encryption key")
+	}
+	if err := e.SetEncryptionKey([]byte("too-short")); err == nil {
+		t.Fatal("SetEncryptionKey accepted a key that is not 32 bytes")
+	}
+	if e.EncryptionConfigured() {
+		t.Fatal("a rejected key must not be installed")
+	}
+	if err := e.SetEncryptionKey(testEncKey()); err != nil {
+		t.Fatalf("SetEncryptionKey: %v", err)
+	}
+	if !e.EncryptionConfigured() {
+		t.Fatal("EncryptionConfigured is false after installing a valid key")
+	}
+
+	gen, err := NewEncryptionKey()
+	if err != nil {
+		t.Fatalf("NewEncryptionKey: %v", err)
+	}
+	parsed, err := ParseEncryptionKey(gen)
+	if err != nil || len(parsed) != aes256KeyLen {
+		t.Fatalf("ParseEncryptionKey(hex)=%d bytes err=%v", len(parsed), err)
+	}
+	b64, err := ParseEncryptionKey(base64.StdEncoding.EncodeToString(parsed))
+	if err != nil || !bytes.Equal(b64, parsed) {
+		t.Fatalf("ParseEncryptionKey(base64) mismatch: err=%v", err)
+	}
+	if _, err := ParseEncryptionKey(""); !errors.Is(err, ErrEncryptionKeyMissing) {
+		t.Fatalf("empty setting must report ErrEncryptionKeyMissing, got %v", err)
+	}
+	if _, err := ParseEncryptionKey("not-a-key"); err == nil {
+		t.Fatal("ParseEncryptionKey accepted garbage")
+	}
 }
 
 func TestStoragePutGetRoundTripLocal(t *testing.T) {
@@ -288,13 +408,18 @@ func TestRetentionPruning(t *testing.T) {
 	vmID := firstVMID(t, p)
 	ctx := context.Background()
 
-	// Create 5 completed backups for policy p1.
+	// Create 5 completed backups for policy p1. These all run inside the same second,
+	// which is exactly the case that used to collapse them onto one key prefix.
+	prefixes := map[string]bool{}
 	for i := 0; i < 5; i++ {
 		rec, err := e.BackupNow(ctx, BackupRequest{ProviderID: "sim-1", VMID: vmID, BackendID: "be-1", PolicyID: "p1"})
 		if err != nil {
 			t.Fatalf("BackupNow %d: %v", i, err)
 		}
-		_ = rec
+		if prefixes[rec.KeyPrefix] {
+			t.Fatalf("backup %d reuses key prefix %q: the two backups overwrite each other's artifact", i, rec.KeyPrefix)
+		}
+		prefixes[rec.KeyPrefix] = true
 	}
 	if mr.count() != 5 {
 		t.Fatalf("expected 5 backups, got %d", mr.count())
@@ -324,9 +449,28 @@ func TestRetentionPruning(t *testing.T) {
 			t.Fatalf("orphan artifact survived prune: %s", o.Key)
 		}
 	}
+	// ...and the SURVIVING backups must still have their artifacts. The previous
+	// assertion only looked for orphans, so a prune that deleted every artifact under
+	// a shared prefix — which is what same-second backups produced — passed.
+	for _, r := range remaining {
+		kept, _ := ms.ListObjects(ctx, r.KeyPrefix)
+		if len(kept) < 2 {
+			t.Fatalf("retained backup %s lost its artifacts: %d object(s) under %q", r.ID, len(kept), r.KeyPrefix)
+		}
+		if err := e.VerifyBackup(ctx, r.ID, testEncKey()); err != nil {
+			t.Fatalf("retained backup %s no longer verifies after prune: %v", r.ID, err)
+		}
+	}
 }
 
-func TestRestoreCreatesNewVM(t *testing.T) {
+// TestRestoreRefusesInsteadOfCreatingAnEmptyVM INVERTS the former
+// TestRestoreCreatesNewVM, which asserted that Restore returned a new VM id and that
+// a VM by that name existed on the target. That assertion pinned the lie: the engine
+// deleted the converted disk and created a hardcoded 2 vCPU / 4096 MB VM with no
+// data in it, and the test called that a successful restore because the sim happily
+// creates empty VMs. There is no disk-import seam on any provider, so the only
+// correct behaviour today is a refusal — and, above all, NOT creating a VM.
+func TestRestoreRefusesInsteadOfCreatingAnEmptyVM(t *testing.T) {
 	e, p, _, _ := newEngine(t)
 	vmID := firstVMID(t, p)
 	ctx := context.Background()
@@ -335,24 +479,40 @@ func TestRestoreCreatesNewVM(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BackupNow: %v", err)
 	}
+	before, err := p.ListVMs(ctx, vp.ListOptions{})
+	if err != nil {
+		t.Fatalf("ListVMs: %v", err)
+	}
+
 	newID, err := e.Restore(ctx, RestoreRequest{
-		BackupID: rec.ID, TargetProviderID: "sim-1", TargetName: "restored-vm",
+		BackupID: rec.ID, TargetProviderID: "sim-1", TargetName: "restored-vm", PowerOnAfter: true,
 	})
+	if err == nil {
+		t.Fatalf("Restore reported success (%q) — it cannot import disk data", newID)
+	}
+	if !errors.Is(err, ErrRestoreUnsupported) {
+		t.Fatalf("error is not ErrRestoreUnsupported: %v", err)
+	}
+	if newID != "" {
+		t.Fatalf("Restore returned a VM id (%q) alongside its refusal", newID)
+	}
+	// The refusal must name the artifact so the operator can recover it by hand.
+	if !strings.Contains(err.Error(), rec.Disks[0].Key) || !strings.Contains(err.Error(), rec.Disks[0].SHA256) {
+		t.Fatalf("refusal does not name the artifact key + digest: %v", err)
+	}
+
+	// Nothing was created on the target: no VM added, and none named as requested.
+	after, err := p.ListVMs(ctx, vp.ListOptions{})
 	if err != nil {
-		t.Fatalf("Restore: %v", err)
+		t.Fatalf("ListVMs: %v", err)
 	}
-	if newID == "" {
-		t.Fatal("Restore returned empty VM id")
+	if len(after) != len(before) {
+		t.Fatalf("Restore created %d VM(s) on the target despite refusing", len(after)-len(before))
 	}
-	// The restored VM must exist on the target with the requested name. (We assert
-	// presence + name rather than a count delta: the sim's id generator can reuse a
-	// seeded id, which is a sim quirk unrelated to the restore import path.)
-	d, err := p.GetVM(ctx, newID)
-	if err != nil {
-		t.Fatalf("restored VM %q not found: %v", newID, err)
-	}
-	if d.Name != "restored-vm" {
-		t.Fatalf("restored VM name=%q want restored-vm", d.Name)
+	for _, d := range after {
+		if d.Name == "restored-vm" {
+			t.Fatalf("Restore created VM %q on the target despite refusing", d.ID)
+		}
 	}
 }
 
@@ -378,4 +538,202 @@ func TestPolicySchedulingTick(t *testing.T) {
 	if mr.count() < 1 {
 		t.Fatal("scheduler did not produce a backup within the deadline")
 	}
+}
+
+// TestBackupEncryptionStreamRoundTrip validates the AES-256-GCM chunked stream
+// format directly: encrypt then decrypt yields the original plaintext, the
+// ciphertext is framed (magic header) and is not the raw plaintext, a wrong key
+// fails GCM authentication, and a tampered byte fails authentication.
+func TestBackupEncryptionStreamRoundTrip(t *testing.T) {
+	key := bytes.Repeat([]byte{0x42}, 32) // 32-byte AES-256 key
+	plaintext := []byte("the quick brown fox jumps over the lazy dog. " + strings.Repeat("X", 200000)) // >1 chunk
+
+	var enc bytes.Buffer
+	encR, err := encryptStream(key, bytes.NewReader(plaintext))
+	if err != nil {
+		t.Fatalf("encryptStream: %v", err)
+	}
+	if _, err := io.Copy(&enc, encR); err != nil {
+		t.Fatalf("copy ciphertext: %v", err)
+	}
+	if !bytes.HasPrefix(enc.Bytes(), []byte(backupEncMagic)) {
+		t.Fatal("ciphertext missing magic header")
+	}
+	if bytes.Equal(enc.Bytes(), plaintext) {
+		t.Fatal("ciphertext equals plaintext (no encryption happened)")
+	}
+	if enc.Len() <= len(plaintext) {
+		t.Fatalf("ciphertext should be larger than plaintext (frames+tags): %d <= %d", enc.Len(), len(plaintext))
+	}
+
+	// Round-trip decrypt with the correct key.
+	decR, err := decryptStream(key, bytes.NewReader(enc.Bytes()))
+	if err != nil {
+		t.Fatalf("decryptStream: %v", err)
+	}
+	got, err := io.ReadAll(decR)
+	if err != nil {
+		t.Fatalf("decrypt read: %v", err)
+	}
+	if !bytes.Equal(got, plaintext) {
+		t.Fatalf("round-trip mismatch: got %d bytes want %d", len(got), len(plaintext))
+	}
+
+	// Wrong key must fail authentication.
+	wrongKey := bytes.Repeat([]byte{0x99}, 32)
+	badR, err := decryptStream(wrongKey, bytes.NewReader(enc.Bytes()))
+	if err != nil {
+		t.Fatalf("decryptStream(wrong): %v", err)
+	}
+	if _, err := io.ReadAll(badR); err == nil {
+		t.Fatal("expected authentication failure with wrong key")
+	}
+
+	// Tampered ciphertext (flip a byte inside the first frame body) must fail.
+	tampered := append([]byte{}, enc.Bytes()...)
+	tampered[len(backupEncMagic)+4+12] ^= 0x01 // first ciphertext byte after header+len+nonce
+	tamR, err := decryptStream(key, bytes.NewReader(tampered))
+	if err != nil {
+		t.Fatalf("decryptStream(tampered): %v", err)
+	}
+	if _, err := io.ReadAll(tamR); err == nil {
+		t.Fatal("expected authentication failure on tampered ciphertext")
+	}
+}
+
+// TestBackupArtifactIsEncryptedAtRest checks what actually lands on the backend: the
+// disk object is UNIHBK1 ciphertext (never a plaintext qcow2), the manifest records
+// encrypted=true, and the manifest itself stays readable without the key because
+// VerifyBackup and Restore have to read the digests from it.
+//
+// This replaces the encrypted-backup half of the former
+// TestBackupEncryptedBackupRoundTrip; its restore half moved to
+// TestRestoreRefusesInsteadOfCreatingAnEmptyVM, because a restore that "succeeds"
+// against the sim was the lie, not the proof.
+func TestBackupArtifactIsEncryptedAtRest(t *testing.T) {
+	e, p, ms, _ := newEngine(t)
+	vmID := firstVMID(t, p)
+	key := bytes.Repeat([]byte{0x07}, aes256KeyLen)
+	if err := e.SetEncryptionKey(key); err != nil {
+		t.Fatalf("SetEncryptionKey: %v", err)
+	}
+	ctx := context.Background()
+
+	rec, err := e.BackupNow(ctx, BackupRequest{ProviderID: "sim-1", VMID: vmID, BackendID: "be-1"})
+	if err != nil {
+		t.Fatalf("BackupNow: %v (err=%q)", err, rec.Error)
+	}
+	if rec.Status != "completed" {
+		t.Fatalf("status=%q err=%q", rec.Status, rec.Error)
+	}
+	if len(rec.Disks) == 0 || !rec.Disks[0].Encrypted {
+		t.Fatalf("expected an encrypted disk artifact, got %+v", rec.Disks)
+	}
+	// The stored artifact must be ciphertext, not the plaintext qcow2.
+	stored, ok := ms.objs[rec.Disks[0].Key]
+	if !ok {
+		t.Fatal("encrypted artifact not stored")
+	}
+	if !bytes.HasPrefix(stored, []byte(backupEncMagic)) {
+		t.Fatalf("stored artifact is not encrypted (missing magic header): %d bytes starting %x", len(stored), stored)
+	}
+	// The manifest must record encrypted=true and stay plaintext JSON.
+	manBytes, ok := ms.objs[rec.KeyPrefix+manifestKey]
+	if !ok {
+		t.Fatal("manifest not stored")
+	}
+	if !strings.Contains(string(manBytes), `"encrypted":true`) {
+		t.Fatalf("manifest did not record encryption: %s", manBytes)
+	}
+	var man manifest
+	if err := json.Unmarshal(manBytes, &man); err != nil {
+		t.Fatalf("manifest is not readable without the key: %v", err)
+	}
+	if len(man.Disks) != 1 || man.Disks[0].SHA256 != rec.Disks[0].SHA256 {
+		t.Fatalf("manifest digests do not match the record: %+v vs %+v", man.Disks, rec.Disks)
+	}
+
+	// Verification passes both without the key (stored bytes) and with it (plaintext).
+	if err := e.VerifyBackup(ctx, rec.ID, nil); err != nil {
+		t.Fatalf("VerifyBackup without key: %v", err)
+	}
+	if err := e.VerifyBackup(ctx, rec.ID, key); err != nil {
+		t.Fatalf("VerifyBackup with key: %v", err)
+	}
+	// A wrong key must fail GCM authentication rather than reporting a good backup.
+	wrong := bytes.Repeat([]byte{0xEE}, aes256KeyLen)
+	if err := e.VerifyBackup(ctx, rec.ID, wrong); err == nil {
+		t.Fatal("VerifyBackup accepted a wrong decryption key")
+	}
+}
+
+// TestVerifyBackupDetectsTruncationAndCorruption is the point of storing a digest at
+// all: before this change a truncated upload was recorded "completed" and the loss
+// was discovered during the incident. Each case mutates the object in the backend
+// exactly as a broken upload or a bit-rotted bucket would.
+func TestVerifyBackupDetectsTruncationAndCorruption(t *testing.T) {
+	ctx := context.Background()
+
+	newBackup := func(t *testing.T) (*Engine, *memStore, *Record) {
+		t.Helper()
+		e, p, ms, _ := newEngine(t)
+		rec, err := e.BackupNow(ctx, BackupRequest{ProviderID: "sim-1", VMID: firstVMID(t, p), BackendID: "be-1"})
+		if err != nil {
+			t.Fatalf("BackupNow: %v", err)
+		}
+		return e, ms, rec
+	}
+
+	t.Run("flipped byte", func(t *testing.T) {
+		e, ms, rec := newBackup(t)
+		key := rec.Disks[0].Key
+		b := append([]byte{}, ms.objs[key]...)
+		b[len(b)-1] ^= 0x01 // inside the last frame's GCM tag
+		ms.objs[key] = b
+		err := e.VerifyBackup(ctx, rec.ID, nil)
+		if !errors.Is(err, ErrIntegrityMismatch) {
+			t.Fatalf("a corrupted artifact was not reported as an integrity mismatch: %v", err)
+		}
+	})
+
+	t.Run("truncated upload", func(t *testing.T) {
+		e, ms, rec := newBackup(t)
+		key := rec.Disks[0].Key
+		b := ms.objs[key]
+		ms.objs[key] = b[:len(b)/2]
+		err := e.VerifyBackup(ctx, rec.ID, nil)
+		if !errors.Is(err, ErrIntegrityMismatch) {
+			t.Fatalf("a truncated artifact was not reported as an integrity mismatch: %v", err)
+		}
+	})
+
+	t.Run("artifact without a digest is unverifiable, not assumed good", func(t *testing.T) {
+		e, ms, rec := newBackup(t)
+		// Rewrite the manifest as one written before digests existed.
+		var man manifest
+		if err := json.Unmarshal(ms.objs[rec.KeyPrefix+manifestKey], &man); err != nil {
+			t.Fatalf("unmarshal manifest: %v", err)
+		}
+		man.Disks[0].SHA256 = ""
+		man.Disks[0].PlainSHA256 = ""
+		mb, _ := json.Marshal(man)
+		ms.objs[rec.KeyPrefix+manifestKey] = mb
+		if err := e.VerifyBackup(ctx, rec.ID, nil); !errors.Is(err, ErrIntegrityMismatch) {
+			t.Fatalf("a digest-less artifact was reported verifiable: %v", err)
+		}
+	})
+
+	t.Run("missing manifest", func(t *testing.T) {
+		e, ms, rec := newBackup(t)
+		delete(ms.objs, rec.KeyPrefix+manifestKey)
+		if err := e.VerifyBackup(ctx, rec.ID, nil); err == nil {
+			t.Fatal("VerifyBackup passed with no manifest in the backend")
+		}
+		// Restore must not fall back to the database row either.
+		if _, err := e.Restore(ctx, RestoreRequest{BackupID: rec.ID, TargetProviderID: "sim-1"}); err == nil {
+			t.Fatal("Restore accepted a backup whose manifest is gone")
+		} else if errors.Is(err, ErrRestoreUnsupported) {
+			t.Fatalf("Restore reported the import-seam refusal instead of the missing manifest: %v", err)
+		}
+	})
 }

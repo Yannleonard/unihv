@@ -23,6 +23,12 @@ import (
 // CapClusterTopology + CapNodeState (see D-005 / prompt item 4). All bits are
 // therefore set.
 //
+// CapClone caveat: the bit is REAL on both backends, but they honour it differently and
+// the live one has a precondition. The live backend copies every disk volume with
+// StorageVolCreateXMLFrom and regenerates the MACs (cloneBackend, live_libvirt.go), which
+// requires the SOURCE DOMAIN TO BE SHUT OFF — copying an image a guest is writing to
+// yields a torn filesystem, so Clone returns ErrConflict for a running domain. See Clone.
+//
 // CapMigrate caveat: the bit is REAL for the in-memory backend (where moving a domain
 // between the modelled hosts is the whole system of record) and for the degenerate
 // "migrate to the host it is already on" case. A CROSS-HOST migration against a real
@@ -513,6 +519,33 @@ func (p *Provider) DeleteVM(ctx context.Context, vmID string, opts vp.DeleteOpti
 	if normalizeState(d.State) == vp.StateRunning && !opts.Force {
 		return nil, vp.ErrConflict
 	}
+	// DeleteDisks on a REAL libvirt connection: REFUSE. undefineDomain is
+	// DomainUndefineFlags (live_libvirt.go) — it removes the domain definition, its
+	// managed-save image, its snapshot metadata and its NVRAM, and deliberately touches no
+	// storage volume. Deleting the data is the separate `virsh undefine
+	// --remove-all-storage` pass: enumerate the domain's <disk><source file>, resolve each
+	// to a StorageVol and StorageVolDelete it — while skipping the cdroms and refusing to
+	// destroy an image another domain still references. None of that is implemented here.
+	// The option was accepted, persisted and displayed by the UI, and honoured by nobody
+	// (audit finding §7): the operator ticked "also delete the disks", got a success, and
+	// the qcow2 files stayed in the pool consuming space nobody tracks any more. Refusing
+	// names the gap; deleting the domain anyway would silently perform a DIFFERENT
+	// operation from the one requested.
+	//
+	// DeleteDisks:false is honoured exactly as asked — that IS what undefine does — so the
+	// common path is unaffected. extBackend is the live marker here (the sim implements
+	// none of the extension seams), and on the sim a modelled domain's disks are fields of
+	// its own record, so destroying the record destroys them with it.
+	if opts.DeleteDisks {
+		if _, live := p.ext(); live {
+			return nil, fmt.Errorf(
+				"%w: kvm cannot delete a domain's storage volumes: DomainUndefineFlags removes "+
+					"the domain definition only, and no volume-deletion pass (the equivalent of "+
+					"`virsh undefine --remove-all-storage`) is implemented on this build; domain %s "+
+					"was NOT deleted. Re-run without deleteDisks to undefine it and delete its "+
+					"volumes from the pool manually", vp.ErrUnsupported, vmID)
+		}
+	}
 	// Force on a running domain destroys it first (virDomainDestroy).
 	if normalizeState(d.State) == vp.StateRunning && opts.Force {
 		if err := p.backend.setDomainState(vmID, domShutoff); err != nil {
@@ -656,6 +689,17 @@ func (p *Provider) Clone(ctx context.Context, vmID string, spec vp.CloneSpec) (*
 	if strings.TrimSpace(spec.Name) == "" {
 		return nil, vp.ErrInvalidSpec
 	}
+	// A REAL clone copies the source's disk images block for block, so the source must be
+	// SHUT OFF: copying a qcow2 that a running guest is writing to yields a torn image
+	// whose filesystem may not even mount. virt-clone refuses the same way. This applies
+	// to any backend that actually copies bytes (cloneBackend); the in-memory model has no
+	// bytes to tear.
+	if _, wired := p.backend.(cloneBackend); wired && normalizeState(src.State) == vp.StateRunning {
+		return nil, fmt.Errorf(
+			"%w: kvm cannot clone a RUNNING domain: the disk copy would be taken while the "+
+				"guest is writing to it and the clone's filesystem would be inconsistent; "+
+				"shut down %s first (or snapshot it and clone the snapshot)", vp.ErrConflict, vmID)
+	}
 	uuid := p.nextID("dom")
 	clone := *src
 	clone.UUID = uuid
@@ -673,9 +717,24 @@ func (p *Provider) Clone(ctx context.Context, vmID string, spec vp.CloneSpec) (*
 	// label from the clone (Lot 4A).
 	clone.IsTemplate = false
 	delete(clone.Labels, labelTemplate)
-	// deep-copy disks/NICs so the clone is independent
+	// deep-copy the disk/NIC SLICES so rewriting the clone's disk sources below cannot
+	// touch the source's records. This alone does NOT make the clone independent on a real
+	// host: the copied libvirtDisk values still name the source's qcow2 files, and that is
+	// what cloneDomain fixes.
 	clone.Disks = append([]libvirtDisk(nil), src.Disks...)
 	clone.NICs = append([]libvirtNIC(nil), src.NICs...)
+	// LIVE path: copy each backing volume into a new independent image
+	// (StorageVolCreateXMLFrom), regenerate the MACs and define the copy. cloneDomain
+	// hard-errors — and deletes whatever it had already copied — rather than defining a
+	// domain that shares an image with the source.
+	if cb, wired := p.backend.(cloneBackend); wired {
+		if err := cb.cloneDomain(src, &clone); err != nil {
+			return nil, err
+		}
+		return p.finishTask("clone", clone.UUID), nil
+	}
+	// SIM/TEST backend only: the model IS the system of record, so the copied disk/NIC
+	// records ARE the clone's disks and NICs; there are no images to duplicate.
 	if err := p.backend.defineDomain(&clone); err != nil {
 		return nil, err
 	}
@@ -742,6 +801,28 @@ func cpuTopologyVCPUs(c *vp.CPUSpec) int {
 //     re-pointing a struct field would report a migration that never happened.
 type hostMigrator interface {
 	migrate(uuid, destURI string, live bool) error
+}
+
+// cloneBackend is the OPTIONAL seam a libvirtBackend satisfies when it can perform a REAL
+// clone: copy every backing volume of the source domain into a NEW, independent volume
+// and define the copy with fresh MAC addresses. The live backend implements it with
+// StorageVolCreateXMLFrom (libvirt's own volume copy — what virt-clone uses); the
+// in-memory sim does not, and does not need to: there the disks are struct fields, so
+// copying the record IS copying the disks.
+//
+// Its presence is what stops Provider.Clone from doing what it did until 2026-08-09:
+// hand defineDomain a struct copy whose Disks still carried the SOURCE's <source file>
+// paths. defineDomain only provisions a volume for a disk with an EMPTY Source
+// (live_libvirt.go), so the clone was defined pointing at the original's qcow2 — two
+// domains writing the same image — and renderDomainXML re-emitted the source's MAC
+// verbatim. Starting that clone corrupted the source's filesystem and duplicated its
+// address on the network (audit finding §6).
+type cloneBackend interface {
+	// cloneDomain copies src's disks into new independent volumes, rewrites clone's disk
+	// sources onto them, gives clone fresh MACs and defines it. It returns the REAL
+	// libvirt error on any failure, having removed any volume it had already created, so
+	// a failed clone leaves neither a half-copied image nor a domain behind.
+	cloneDomain(src, clone *libvirtDomain) error
 }
 
 // MigrateVM moves a domain to targetHost.

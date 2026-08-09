@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/gtek-it/castor/server/internal/alarms"
+	"github.com/gtek-it/castor/server/internal/agentgateway"
 	"github.com/gtek-it/castor/server/internal/authz"
 	bk "github.com/gtek-it/castor/server/internal/backup"
 	"github.com/gtek-it/castor/server/internal/cache"
@@ -50,7 +51,19 @@ type Server struct {
 	// a storage backend, with retention pruning + restore. Scheduling starts in
 	// LoadVMBackupPolicies (called from main after providers are registered).
 	backupEng *bk.Engine
+	// netDevs is the live PHYSICAL-network device cache (OVS / SNMP switches /
+	// HAProxy load balancers): a fast in-memory map of connected handles keyed by
+	// device id — the network-domain twin of provider.Registry. Populated at boot
+	// by LoadNetworkDevices and on enrollment (CreateNetworkDevice); read by the
+	// VLAN / load-balancer / topology handlers. See network_physical.go.
+	netDevs *networkDeviceCache
+	agents  *agentgateway.Manager
 }
+
+// SetAgentManager enables the Hyper-V agent administration routes. The
+// enrollment and mTLS connection endpoints remain isolated on the dedicated
+// gateway listener rather than the browser/API listener.
+func (s *Server) SetAgentManager(m *agentgateway.Manager) { s.agents = m }
 
 // NewServer constructs the API server. vreg is the hypervisor registry (may be an
 // empty registry); it is wired into the unified inventory aggregator alongside the
@@ -69,7 +82,10 @@ func NewServer(cfg *config.Config, st *store.Store, az *authz.Deps, guard *authz
 		vreg:    vreg,
 	}
 	s.agg = inventory.New(vreg, containerSnapshotAdapter{mgr: mgr})
-	s.migEng = migrate.New(vreg, nil) // nil -> qemu-img converter (passthrough fallback)
+	// nil converter -> the strict qemu-img converter. There is no passthrough
+	// fallback any more: without qemu-img the conversion errors instead of copying
+	// the bytes through unchanged and calling the result a converted disk.
+	s.migEng = migrate.New(vreg, nil)
 	// Replication engine reuses the SAME converter selection as the V2V engine and
 	// persists per-policy DR summaries to the store. Scheduling starts in
 	// LoadReplicationPolicies (called from main after providers are registered).
@@ -84,11 +100,19 @@ func NewServer(cfg *config.Config, st *store.Store, az *authz.Deps, guard *authz
 		alarms.NewHTTPNotifier(cfg),
 		30*time.Second,
 	)
-	// Backup engine (Lot 5B): snapshot -> export -> store to a storage backend.
-	// Resolves storage backends (opening sealed secrets) + persists backup rows via
-	// the API adapters; reuses the qemu-img converter. Scheduling starts in
-	// LoadVMBackupPolicies (called from main after providers are registered).
+	// Backup engine (Lot 5B): snapshot -> export -> encrypt -> store to a storage
+	// backend. Resolves storage backends (opening sealed secrets) + persists backup
+	// rows via the API adapters; reuses the qemu-img converter.
+	//
+	// It is constructed WITHOUT an encryption key and refuses every backup until one
+	// is installed (bk.ErrEncryptionKeyMissing) rather than shipping a plaintext
+	// qcow2 to S3/Azure/NFS. LoadVMBackupPolicies — called from main after providers
+	// are registered — installs the sealed key from the settings table and starts the
+	// scheduler.
 	s.backupEng = bk.New(vreg, backupBackendResolver{s: s}, backupRecorder{s: s}, nil, store.NewUUID)
+	// Physical-network device cache (OVS / SNMP switches / HAProxy). Pre-initialized
+	// here; filled by LoadNetworkDevices at boot and by CreateNetworkDevice on enroll.
+	s.netDevs = newNetworkDeviceCache()
 	return s
 }
 

@@ -1,22 +1,38 @@
 // Package backup implements UniHV SCHEDULED VM BACKUPS (Lot 5B): point-in-time,
 // crash/app-consistent backups of a VM's disks pushed to a pluggable storage
 // backend (S3 / Azure Blob / SAN-NAS / local filesystem), with retention pruning
-// and one-click restore as a NEW VM.
+// and on-demand integrity verification. Restore is NOT implemented (see below): no
+// provider can import a disk image yet, so the engine refuses rather than creating
+// an empty VM and calling it a restore.
 //
 // A backup is composed from the SAME primitives the V2V/replication engines use:
 //
 //	BackupNow(vm) =
+//	  0. resolve the AES-256 backup encryption key. There is NO plaintext mode: a
+//	     backup with no key configured refuses to start, before any snapshot is
+//	     taken and before any row is recorded (see ErrEncryptionKeyMissing),
 //	  1. consistency snapshot on the source (quiesced via the guest agent when
 //	     available; best-effort — a crash-consistent export still protects data),
 //	  2. export each disk (provider.ExportVM) and convert to qcow2 (qemu-img),
-//	  3. upload each artifact to the chosen storage backend under a keyed path
-//	     vm/<vmId>/<timestamp>/<disk>.qcow2 (+ a manifest.json),
+//	  3. encrypt the artifact (AES-256-GCM, chunked) and upload it to the chosen
+//	     storage backend under a keyed path vm/<vmId>/<timestamp>/<disk>.qcow2,
+//	     alongside a manifest.json that carries the SHA-256 of the stored bytes AND
+//	     of the plaintext qcow2,
 //	  4. record a Backup row (vm, provider, backend, size, disks[]) ,
 //	  5. drop the snapshot.
 //
+//	VerifyBackup(backupId) =
+//	  re-read the stored artifact and check it against the manifest digests, so a
+//	  truncated or corrupted upload is discovered on demand rather than during the
+//	  incident it was taken for.
+//
 //	Restore(backupId, targetProvider) =
-//	  pull the manifest + disk artifacts and import them as a NEW VM on the target
-//	  (provider.CreateVM), reusing the migrate hardware-mapping path.
+//	  REFUSED (ErrRestoreUnsupported). No provider in this tree exposes a
+//	  disk-import seam, so the only VM this engine could create on the target is an
+//	  EMPTY one; it used to do exactly that, sizing the disks from a temp file it
+//	  then deleted. Restore now validates the backup, reads the manifest and fails
+//	  naming the artifact key + digest so an operator can restore by hand. The seam
+//	  (vprovider.ImportProvider) is wave V4 of docs/PLAN-LIVRAISON-2026-08-09.md.
 //
 // Scheduling mirrors server/internal/replication: one goroutine per enabled
 // policy runs BackupNow on its interval, then prunes backups beyond
@@ -26,10 +42,19 @@ package backup
 
 import (
 	"context"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -67,6 +92,22 @@ type DiskArtifact struct {
 	Key       string        `json:"key"`
 	SizeBytes int64         `json:"sizeBytes"`
 	Format    vp.DiskFormat `json:"format"`
+	// Encrypted is true when the stored bytes are AES-256-GCM ciphertext (the
+	// logical Format above still describes the plaintext, e.g. qcow2). Every
+	// artifact written by this engine is encrypted; the field stays because
+	// manifests written before encryption became mandatory carry false.
+	Encrypted bool `json:"encrypted,omitempty"`
+	// SHA256 is the hex digest of the bytes AS STORED in the backend (ciphertext
+	// when Encrypted). VerifyBackup recomputes it WITHOUT needing the encryption
+	// key, so a truncated or corrupted upload is caught on demand instead of being
+	// discovered during the incident the backup was taken for.
+	SHA256 string `json:"sha256,omitempty"`
+	// PlainSHA256 is the hex digest of the plaintext qcow2 before encryption. SHA256
+	// proves the backend returned the bytes we uploaded; this one proves the image
+	// that comes OUT of the decryptor is the image that went in — the check a restore
+	// must run once an import seam exists. It also survives key rotation, which
+	// rewrites the ciphertext and therefore SHA256.
+	PlainSHA256 string `json:"plainSha256,omitempty"`
 }
 
 // Record is the engine's view of a persisted backup (mirrors store.VMBackup).
@@ -88,18 +129,56 @@ type Record struct {
 	CreatedAt  int64          `json:"createdAt"`
 }
 
-// manifest is the JSON descriptor uploaded alongside the disk artifacts; Restore
-// reads it to reconstruct the VM spec.
+// manifest is the JSON descriptor uploaded alongside the disk artifacts. It is the
+// authoritative description of what was stored: Restore and VerifyBackup read it,
+// and a backup whose manifest is missing or disk-less is treated as unusable rather
+// than reconstructed from the database row.
 type manifest struct {
-	VMID      string         `json:"vmId"`
-	VMName    string         `json:"vmName"`
-	GuestOS   string         `json:"guestOs,omitempty"`
-	Firmware  vp.Firmware    `json:"firmware,omitempty"`
-	Disks     []DiskArtifact `json:"disks"`
-	CreatedAt int64          `json:"createdAt"`
+	VMID     string         `json:"vmId"`
+	VMName   string         `json:"vmName"`
+	GuestOS  string         `json:"guestOs,omitempty"`
+	Firmware vp.Firmware    `json:"firmware,omitempty"`
+	Disks    []DiskArtifact `json:"disks"`
+	// Encrypted is true when the disk artifacts are AES-256-GCM ciphertext (always,
+	// for anything this engine writes today). The manifest itself stays plaintext:
+	// it holds VM metadata and the artifact digests, which VerifyBackup must be able
+	// to read without the encryption key.
+	Encrypted bool  `json:"encrypted,omitempty"`
+	CreatedAt int64 `json:"createdAt"`
 }
 
 const manifestKey = "manifest.json"
+
+// SettingBackupEncryptionKey is the settings key the API/config layer MUST provide
+// so the engine can encrypt artifacts. Its value is a 32-byte AES-256 key encoded
+// as 64 hex characters or standard base64 (see ParseEncryptionKey), stored sealed
+// under CASTOR_SECRET_KEY and handed to Engine.SetEncryptionKey at boot. It is
+// declared here, next to the code that refuses without it, so the error message
+// and the settings row cannot drift apart.
+const SettingBackupEncryptionKey = "backup.encryption_key"
+
+// aes256KeyLen is the only accepted key length (AES-256).
+const aes256KeyLen = 32
+
+var (
+	// ErrEncryptionKeyMissing is returned by BackupNow when no encryption key is
+	// configured. The engine has NO plaintext fallback: pushing an unencrypted
+	// qcow2 to S3/Azure/NFS is the failure this refusal exists to prevent, and a
+	// client under HDS/PCI DSS/NIS2 cannot accept it. Callers should surface this
+	// as a configuration error naming SettingBackupEncryptionKey, not as a
+	// transient backup failure.
+	ErrEncryptionKeyMissing = errors.New("backup: refusing to run: no backup encryption key is configured, the artifact would be stored in plaintext")
+
+	// ErrRestoreUnsupported is returned by Restore. No provider exposes a
+	// disk-import seam yet (vprovider.ImportProvider, wave V4), so this engine
+	// cannot place the backed-up bytes on a target. It refuses instead of creating
+	// an empty VM and calling that a restore.
+	ErrRestoreUnsupported = errors.New("backup: restore cannot import disk data: no target provider exposes a disk-import seam")
+
+	// ErrIntegrityMismatch is returned by VerifyBackup when a stored artifact does
+	// not match the digest recorded in its manifest.
+	ErrIntegrityMismatch = errors.New("backup: artifact integrity check failed")
+)
 
 // Policy is the engine's scheduled-backup definition (mirrors store.VMBackupPolicy).
 type Policy struct {
@@ -131,6 +210,7 @@ type Engine struct {
 	conv     migrate.Converter
 	newID    IDGen
 	now      func() time.Time
+	encKey   []byte // REQUIRED default AES-256 backup encryption key (see SetEncryptionKey)
 
 	mu      sync.RWMutex
 	jobs    map[string]*job
@@ -294,11 +374,24 @@ type BackupRequest struct {
 	VMID       string
 	BackendID  string
 	PolicyID   string // empty for ad-hoc backups
+	// EncryptKey overrides the engine default for this one backup (32 bytes,
+	// AES-256). When nil the engine default installed by SetEncryptionKey is used.
+	// When NEITHER is set the backup does not run: see ErrEncryptionKeyMissing.
+	EncryptKey []byte
 }
 
 // BackupNow performs a single backup: snapshot -> export+convert -> upload ->
 // record -> drop snapshot. Returns the completed Record.
 func (e *Engine) BackupNow(ctx context.Context, req BackupRequest) (*Record, error) {
+	// Resolve the encryption key BEFORE anything observable happens. A backup with
+	// no key would push a plaintext qcow2 to S3/Azure/NFS, so it must not start at
+	// all: no snapshot on the source, no "pending" row in the store, no object in
+	// the backend. Failing here is the whole point — the previous code silently
+	// fell back to plaintext because no caller ever supplied a key.
+	encKey, err := e.resolveEncryptionKey(req.EncryptKey)
+	if err != nil {
+		return nil, err
+	}
 	src, ok := e.reg.Get(req.ProviderID)
 	if !ok {
 		return nil, fmt.Errorf("backup: unknown provider %q", req.ProviderID)
@@ -326,9 +419,21 @@ func (e *Engine) BackupNow(ctx context.Context, req BackupRequest) (*Record, err
 		}
 	}
 
+	// ExportVM yields ONE image stream, so a multi-disk VM would be recorded as a
+	// completed one-disk backup and the other disks would be silently absent at
+	// restore time. Refuse instead: a multi-disk export container is wave V4.
+	if diskCount > 1 {
+		return nil, fmt.Errorf("backup: VM %q has %d disks and the export pipeline yields a single image stream: "+
+			"backing it up would silently drop %d disk(s)", req.VMID, diskCount, diskCount-1)
+	}
+
 	ts := e.now()
 	id := e.newID()
-	keyPrefix := fmt.Sprintf("vm/%s/%d/", req.VMID, ts.Unix())
+	// The prefix carries the backup id, not just the timestamp: two backups of the
+	// same VM in the same second (a manual run racing a tick, or a retention test)
+	// would otherwise share a prefix, overwrite each other's disk-0.qcow2, and then
+	// pruning the older row would delete the newer row's only artifact.
+	keyPrefix := fmt.Sprintf("vm/%s/%d-%s/", req.VMID, ts.Unix(), id)
 
 	rec := &Record{
 		ID: id, VMID: req.VMID, VMName: vmName, ProviderID: req.ProviderID,
@@ -354,8 +459,8 @@ func (e *Engine) BackupNow(ctx context.Context, req BackupRequest) (*Record, err
 		// A failed snapshot is non-fatal (crash-consistent export still protects data).
 	}
 
-	// --- steps 2-3: export each disk -> convert to qcow2 -> upload ---
-	disks, total, err := e.exportAndUpload(ctx, src, objs, req.VMID, keyPrefix, diskCount)
+	// --- steps 2-3: export the disk -> convert to qcow2 -> encrypt -> upload ---
+	disks, total, err := e.exportAndUpload(ctx, src, objs, req.VMID, keyPrefix, encKey)
 
 	// --- step 5: drop the snapshot (best-effort) ---
 	if snapTaken {
@@ -378,7 +483,11 @@ func (e *Engine) BackupNow(ctx context.Context, req BackupRequest) (*Record, err
 	}
 
 	// --- step 4: write the manifest + finalize the record ---
-	man := manifest{VMID: req.VMID, VMName: vmName, GuestOS: guestOS, Firmware: firmware, Disks: disks, CreatedAt: ts.Unix()}
+	// Encrypted is unconditionally true: exportAndUpload cannot have returned without
+	// a 32-byte key (resolveEncryptionKey gated it above, and exportAndUpload
+	// re-checks). The manifest itself stays plaintext — it holds VM metadata and the
+	// artifact digests, which Restore/VerifyBackup must read without the key.
+	man := manifest{VMID: req.VMID, VMName: vmName, GuestOS: guestOS, Firmware: firmware, Disks: disks, Encrypted: true, CreatedAt: ts.Unix()}
 	manBytes, _ := json.Marshal(man)
 	if _, perr := objs.PutObject(ctx, keyPrefix+manifestKey, byteReader(manBytes), int64(len(manBytes))); perr != nil {
 		rec.Status = "error"
@@ -402,10 +511,19 @@ func (e *Engine) BackupNow(ctx context.Context, req BackupRequest) (*Record, err
 	return rec, nil
 }
 
-// exportAndUpload exports each disk, converts it to qcow2, and uploads it. The
-// stream is staged to a temp file so the upload has a known content length (Azure)
-// and so qemu-img (which needs seekable files) can run.
-func (e *Engine) exportAndUpload(ctx context.Context, src vp.HypervisorProvider, objs storage.ObjectStore, vmID, keyPrefix string, diskCount int) ([]DiskArtifact, int64, error) {
+// exportAndUpload exports the disk, converts it to qcow2, encrypts it, and uploads
+// it. The stream is staged to a temp file so the upload has a known content length
+// (Azure) and so qemu-img (which needs seekable files) can run. The staged qcow2 is
+// then encrypted (AES-256-GCM, chunked) into a second temp file, which is what
+// reaches the backend — the artifact at rest is always ciphertext. Both temp files
+// are hashed in the same pass that writes the ciphertext, so the returned artifact
+// carries the digest of the stored bytes and of the plaintext image at no extra I/O.
+func (e *Engine) exportAndUpload(ctx context.Context, src vp.HypervisorProvider, objs storage.ObjectStore, vmID, keyPrefix string, encKey []byte) ([]DiskArtifact, int64, error) {
+	// BackupNow already gated this through resolveEncryptionKey; re-check so that no
+	// future caller of this unexported helper can slip a plaintext artifact past it.
+	if len(encKey) != aes256KeyLen {
+		return nil, 0, fmt.Errorf("backup: internal: exportAndUpload requires a %d-byte key, got %d", aes256KeyLen, len(encKey))
+	}
 	srcFmt := nativeFormat(src.Kind())
 	rc, info, err := src.ExportVM(ctx, vmID, srcFmt)
 	if err != nil {
@@ -432,25 +550,41 @@ func (e *Engine) exportAndUpload(ctx context.Context, src vp.HypervisorProvider,
 		return nil, 0, fmt.Errorf("stage close: %w", err)
 	}
 
-	st, err := os.Stat(tmpPath)
-	if err != nil {
-		return nil, 0, fmt.Errorf("stage stat: %w", err)
+	// Encrypt the staged artifact at rest (P0: never push plaintext qcow2 to
+	// S3/Azure/NFS). encryptFile produces a ciphertext temp file whose size becomes
+	// the upload's content length, and returns the SHA-256 of both the plaintext it
+	// read and the ciphertext it wrote — computed in the copy that was happening
+	// anyway, so integrity costs no extra pass over the image.
+	encPath, encSize, plainSHA, cipherSHA, encErr := encryptFile(tmpPath, encKey)
+	if encErr != nil {
+		return nil, 0, fmt.Errorf("encrypt: %w", encErr)
 	}
-	f, err := os.Open(tmpPath)
+	defer os.Remove(encPath)
+
+	f, err := os.Open(encPath)
 	if err != nil {
 		return nil, 0, fmt.Errorf("stage open: %w", err)
 	}
 	defer func() { _ = f.Close() }()
 
-	// The export pipeline yields ONE combined image stream; store it as disk-0.
-	// (Per-disk export is a provider-internal detail; a single qcow2 captures the
-	// VM's disk content for restore, matching the V2V/replication export model.)
+	// The export pipeline yields ONE image stream; store it as disk-0. BackupNow
+	// refuses multi-disk VMs outright rather than recording this single artifact as
+	// if it covered all of them.
 	key := keyPrefix + "disk-0.qcow2"
-	n, perr := objs.PutObject(ctx, key, f, st.Size())
+	n, perr := objs.PutObject(ctx, key, f, encSize)
 	if perr != nil {
 		return nil, 0, fmt.Errorf("upload: %w", perr)
 	}
-	disks := []DiskArtifact{{Key: key, SizeBytes: n, Format: vp.DiskQcow2}}
+	// A backend that reports fewer bytes than we staged stored a truncated artifact.
+	// Recording that as a completed backup is precisely the failure mode this engine
+	// must never produce, so it is a hard error and the row is finalized as "error".
+	if n != encSize {
+		return nil, 0, fmt.Errorf("upload: truncated artifact %s: backend stored %d of %d bytes", key, n, encSize)
+	}
+	disks := []DiskArtifact{{
+		Key: key, SizeBytes: n, Format: vp.DiskQcow2, Encrypted: true,
+		SHA256: cipherSHA, PlainSHA256: plainSHA,
+	}}
 	return disks, n, nil
 }
 
@@ -466,19 +600,33 @@ func (e *Engine) dropSnapshot(ctx context.Context, src vp.HypervisorProvider, vm
 	return nil
 }
 
-// RestoreRequest parameterizes a restore.
+// RestoreRequest parameterizes a restore. TargetHostID, TargetName and
+// PowerOnAfter describe the VM Restore WOULD create; they are carried so the API
+// surface does not have to change when the import seam lands, and are not consumed
+// today because Restore refuses before creating anything (ErrRestoreUnsupported).
 type RestoreRequest struct {
 	BackupID         string
 	TargetProviderID string
 	TargetHostID     string
-	TargetName       string // defaults to "<vmName>-restored"
+	TargetName       string // would default to "<vmName>-restored"
 	PowerOnAfter     bool
 }
 
-// Restore pulls a backup's artifacts and imports them as a NEW VM on the target
-// provider. It returns the new VM id. The disk image is streamed from the backend
-// through the converter into the target's native format and a new VM is created
-// via CreateVM (the same import path V2V uses).
+// Restore is REFUSED. Restoring a backup means writing the backed-up bytes onto the
+// target hypervisor's storage, and no provider in this tree exposes a seam that can
+// do it (see vprovider.ImportProvider, wave V4). The previous implementation hid
+// that: it downloaded the artifact, converted it to a temp file, read the file's
+// SIZE, deleted the file, and created a VM with a hardcoded 2 vCPU / 4096 MB and
+// disks sized from that number — an empty VM, reported to the operator as a
+// successful restore, discovered during the incident the backup existed for.
+//
+// Restore now validates everything it can cheaply validate (record, status, target
+// provider, backend, manifest, artifact presence) so the operator learns about a
+// broken backup here rather than later, then fails with ErrRestoreUnsupported
+// naming the artifact key and its SHA-256 so the image can be recovered by hand.
+// Use VerifyBackup to prove the artifact is intact before relying on it.
+//
+// It never creates, powers on, or otherwise touches a VM on the target.
 func (e *Engine) Restore(ctx context.Context, req RestoreRequest) (string, error) {
 	if e.rec == nil {
 		return "", fmt.Errorf("backup: restore requires a persistence layer")
@@ -501,78 +649,136 @@ func (e *Engine) Restore(ctx context.Context, req RestoreRequest) (string, error
 	if err != nil {
 		return "", fmt.Errorf("backup: storage backend: %w", err)
 	}
+	man, err := e.readManifest(ctx, objs, rec)
+	if err != nil {
+		return "", err
+	}
+	art := man.Disks[0]
+	// Confirm the artifact is actually addressable on the backend before reporting a
+	// recovery path that names it — a manifest pointing at a deleted object is a
+	// separate, worse problem and the operator must hear about that one instead.
+	ar, aerr := objs.GetObject(ctx, art.Key)
+	if aerr != nil {
+		return "", fmt.Errorf("backup: backup %q manifest references artifact %q which the backend cannot serve: %w", req.BackupID, art.Key, aerr)
+	}
+	_ = ar.Close()
 
-	// Read the manifest for hardware metadata (fall back to the record's disks).
-	man := manifest{VMID: rec.VMID, VMName: rec.VMName, GuestOS: rec.GuestOS, Firmware: rec.Firmware, Disks: rec.Disks}
-	if mr, merr := objs.GetObject(ctx, rec.KeyPrefix+manifestKey); merr == nil {
-		mb, _ := io.ReadAll(mr)
-		_ = mr.Close()
-		var parsed manifest
-		if json.Unmarshal(mb, &parsed) == nil && len(parsed.Disks) > 0 {
-			man = parsed
-		}
+	digest := art.SHA256
+	if digest == "" {
+		digest = "none recorded (artifact predates integrity digests)"
+	}
+	recovery := "qemu-img convert the qcow2 onto the target"
+	if art.Encrypted || man.Encrypted {
+		recovery = "decrypt it with the " + SettingBackupEncryptionKey + " key (AES-256-GCM, UNIHBK1 framing), then qemu-img convert the qcow2 onto the target"
+	}
+	return "", fmt.Errorf("%w: target provider %q (%s) cannot import a disk image. The backup itself is present on backend %q: artifact %q, %d bytes, sha256 %s — recover it by hand: %s",
+		ErrRestoreUnsupported, req.TargetProviderID, tgt.Kind(), rec.BackendID, art.Key, art.SizeBytes, digest, recovery)
+}
+
+// readManifest loads and parses a backup's manifest.json. A manifest that is
+// missing, unparseable or disk-less is a hard error: the previous code silently
+// fell back to the database row's disk list, which meant a backup whose manifest
+// had never been written still looked restorable.
+func (e *Engine) readManifest(ctx context.Context, objs storage.ObjectStore, rec *Record) (manifest, error) {
+	var man manifest
+	mr, merr := objs.GetObject(ctx, rec.KeyPrefix+manifestKey)
+	if merr != nil {
+		return man, fmt.Errorf("backup: backup %q has no readable %s under %q: %w", rec.ID, manifestKey, rec.KeyPrefix, merr)
+	}
+	mb, rerr := io.ReadAll(mr)
+	_ = mr.Close()
+	if rerr != nil {
+		return man, fmt.Errorf("backup: read %s for backup %q: %w", manifestKey, rec.ID, rerr)
+	}
+	if uerr := json.Unmarshal(mb, &man); uerr != nil {
+		return man, fmt.Errorf("backup: %s for backup %q is not valid JSON: %w", manifestKey, rec.ID, uerr)
 	}
 	if len(man.Disks) == 0 {
-		return "", fmt.Errorf("backup: backup %q has no disk artifacts", req.BackupID)
+		return man, fmt.Errorf("backup: backup %q has no disk artifacts", rec.ID)
 	}
+	return man, nil
+}
 
-	// Pull the first disk artifact, convert qcow2 -> target native format, measure.
-	tgtFmt := nativeFormat(tgt.Kind())
-	dr, err := objs.GetObject(ctx, man.Disks[0].Key)
+// VerifyBackup re-reads a backup's stored artifact and checks it against the
+// digests recorded in its manifest. This is the integrity gate a restore would run;
+// it is exported so an operator can prove a backup is usable BEFORE the incident
+// instead of discovering a truncated upload during it.
+//
+// With key nil it verifies the stored bytes against DiskArtifact.SHA256, which needs
+// no secret and catches a truncated or corrupted upload — including a ciphertext cut
+// on a GCM frame boundary, which decrypts without an authentication error. With the
+// AES-256 key it additionally decrypts the stream and checks PlainSHA256, proving the
+// key on file still yields the image that was captured.
+//
+// A backup written before digests existed cannot be verified; that is reported as
+// an error rather than passing silently.
+func (e *Engine) VerifyBackup(ctx context.Context, backupID string, key []byte) error {
+	if e.rec == nil {
+		return fmt.Errorf("backup: verify requires a persistence layer")
+	}
+	rec, err := e.rec.GetBackupRecord(ctx, backupID)
 	if err != nil {
-		return "", fmt.Errorf("backup: download artifact: %w", err)
+		return err
 	}
-	defer func() { _ = dr.Close() }()
-
-	tmp, err := os.CreateTemp("", "unihv-restore-*.img")
+	objs, err := e.backends.ObjectStore(ctx, rec.BackendID)
 	if err != nil {
-		return "", fmt.Errorf("backup: stage: %w", err)
+		return fmt.Errorf("backup: storage backend: %w", err)
 	}
-	tmpPath := tmp.Name()
-	defer os.Remove(tmpPath)
-	if _, cerr := e.conv.Convert(ctx, dr, tmp, vp.DiskQcow2, tgtFmt); cerr != nil {
-		_ = tmp.Close()
-		return "", fmt.Errorf("backup: convert: %w", cerr)
+	man, err := e.readManifest(ctx, objs, rec)
+	if err != nil {
+		return err
 	}
-	_ = tmp.Close()
-	st, _ := os.Stat(tmpPath)
-	var sizeBytes int64
-	if st != nil {
-		sizeBytes = st.Size()
-	}
-
-	name := req.TargetName
-	if name == "" {
-		base := man.VMName
-		if base == "" {
-			base = rec.VMID
+	for _, art := range man.Disks {
+		if art.SHA256 == "" {
+			return fmt.Errorf("%w: artifact %q carries no sha256 (written before integrity digests existed); it cannot be verified", ErrIntegrityMismatch, art.Key)
 		}
-		name = base + "-restored"
+		if err := e.verifyArtifact(ctx, objs, art, key); err != nil {
+			return err
+		}
 	}
-	fw := man.Firmware
-	if fw == "" {
-		fw = vp.FirmwareUEFI
-	}
-	gb := float64(sizeBytes) / (1 << 30)
-	if gb < 1 {
-		gb = 20
-	}
-	spec := vp.VMSpec{
-		Name: name, HostID: req.TargetHostID, VCPUs: 2, MemoryMB: 4096,
-		GuestOS: man.GuestOS, Firmware: fw,
-	}
-	for range man.Disks {
-		spec.Disks = append(spec.Disks, vp.DiskSpec{CapacityGB: gb, Format: tgtFmt})
-	}
-	task, err := tgt.CreateVM(ctx, spec)
+	return nil
+}
+
+// verifyArtifact streams one artifact and compares its digests to the manifest.
+func (e *Engine) verifyArtifact(ctx context.Context, objs storage.ObjectStore, art DiskArtifact, key []byte) error {
+	rc, err := objs.GetObject(ctx, art.Key)
 	if err != nil {
-		return "", fmt.Errorf("backup: create restored VM: %w", err)
+		return fmt.Errorf("backup: download artifact %q: %w", art.Key, err)
 	}
-	newID := task.EntityID
-	if req.PowerOnAfter && tgt.Capabilities().Has(vp.CapPowerStart) {
-		_, _ = tgt.PowerOp(ctx, newID, vp.PowerStart)
+	defer func() { _ = rc.Close() }()
+
+	// Hash the stored bytes as they stream past; when a key is supplied the same
+	// stream is decrypted on the way through, so both digests cost one download.
+	cipherHash := sha256.New()
+	var stored io.Reader = io.TeeReader(rc, cipherHash)
+	plainHash := sha256.New()
+	verifyPlain := len(key) > 0 && art.Encrypted && art.PlainSHA256 != ""
+	var sink io.Writer = io.Discard
+	src := stored
+	if verifyPlain {
+		dec, derr := decryptStream(key, stored)
+		if derr != nil {
+			return fmt.Errorf("backup: decrypt %q: %w", art.Key, derr)
+		}
+		src = dec
+		sink = plainHash
 	}
-	return newID, nil
+	n, cerr := io.Copy(sink, src)
+	if cerr != nil {
+		return fmt.Errorf("backup: read artifact %q: %w", art.Key, cerr)
+	}
+	if !verifyPlain && n != art.SizeBytes {
+		return fmt.Errorf("%w: artifact %q is %d bytes, manifest records %d", ErrIntegrityMismatch, art.Key, n, art.SizeBytes)
+	}
+	if got := hex.EncodeToString(cipherHash.Sum(nil)); got != art.SHA256 {
+		return fmt.Errorf("%w: artifact %q sha256 is %s, manifest records %s", ErrIntegrityMismatch, art.Key, got, art.SHA256)
+	}
+	if verifyPlain {
+		if got := hex.EncodeToString(plainHash.Sum(nil)); got != art.PlainSHA256 {
+			return fmt.Errorf("%w: artifact %q decrypts to plaintext sha256 %s, manifest records %s", ErrIntegrityMismatch, art.Key, got, art.PlainSHA256)
+		}
+	}
+	return nil
 }
 
 // DeleteBackup removes a backup's artifacts from the backend AND its row.
@@ -645,4 +851,339 @@ func (s *sliceReader) Read(p []byte) (int, error) {
 	n := copy(p, s.b[s.off:])
 	s.off += n
 	return n, nil
+}
+
+// --- at-rest encryption for backup artifacts (P0) ---
+//
+// Backup artifacts (qcow2 disk images) MUST NOT be pushed to S3/Azure/NFS in
+// plaintext, so encryption is not optional: exportAndUpload encrypts every staged
+// artifact with AES-256-GCM before upload, and BackupNow refuses to run at all when
+// no key is configured. The format is a simple framed stream:
+//
+//	magic("UNIHBK1\n") { frame: uint32 BE len || nonce(12) || ciphertext || tag(16) }*
+//
+// Each 64KB plaintext chunk gets a fresh random nonce + its own GCM tag, so the
+// stream is integrity-protected end-to-end. The manifest stays plaintext (it holds
+// only VM metadata: name/guestOS/firmware/disk keys plus the artifact digests, all
+// of which VerifyBackup must read without the key); it records `encrypted:true`.
+// The encrypt/decrypt readers are pull-based (no io.Pipe goroutine), so they cannot
+// leak on early termination.
+//
+// GCM authenticates each frame, but NOT the number of frames: a ciphertext cut on a
+// frame boundary decrypts cleanly to a SHORT image with no authentication error. The
+// artifact's stored SHA-256 is what catches that, which is why an artifact without a
+// digest is treated as unverifiable rather than assumed good (see VerifyBackup).
+const (
+	backupEncMagic  = "UNIHBK1\n"         // 8-byte magic identifying an encrypted artifact
+	backupChunkSize = 64 * 1024           // 64KB plaintext chunks (AES-GCM per chunk)
+	backupMaxFrame  = backupChunkSize + 28 // max frame: nonce(12) + ct(chunk) + tag(16)
+)
+
+// SetEncryptionKey installs the default AES-256 (32-byte) backup encryption key,
+// used whenever a BackupRequest does not carry its own EncryptKey. The API/config
+// layer MUST call this at boot with the value of the SettingBackupEncryptionKey
+// setting (sealed under CASTOR_SECRET_KEY); until it does, every backup fails with
+// ErrEncryptionKeyMissing rather than storing plaintext. Passing a nil/empty key
+// clears it (returning the engine to the refusing state); any other length than 32
+// is rejected here instead of hours later at upload time.
+func (e *Engine) SetEncryptionKey(key []byte) error {
+	if len(key) != 0 && len(key) != aes256KeyLen {
+		return fmt.Errorf("backup: encryption key must be %d bytes (AES-256), got %d — check the %q setting", aes256KeyLen, len(key), SettingBackupEncryptionKey)
+	}
+	e.mu.Lock()
+	e.encKey = key
+	e.mu.Unlock()
+	return nil
+}
+
+// EncryptionConfigured reports whether a usable default key is installed. The API
+// layer uses it to tell the operator that backups are disabled for a named,
+// fixable reason instead of letting every "Back up now" click fail.
+func (e *Engine) EncryptionConfigured() bool {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return len(e.encKey) == aes256KeyLen
+}
+
+// resolveEncryptionKey picks the per-request key, else the engine default, and
+// validates its length. It is the single gate that makes a plaintext backup
+// impossible; BackupNow calls it before touching the source VM or the store.
+func (e *Engine) resolveEncryptionKey(reqKey []byte) ([]byte, error) {
+	key := reqKey
+	if len(key) == 0 {
+		e.mu.RLock()
+		key = e.encKey
+		e.mu.RUnlock()
+	}
+	if len(key) == 0 {
+		return nil, fmt.Errorf("%w: set the %q setting (a 32-byte AES-256 key as 64 hex chars or base64, sealed under CASTOR_SECRET_KEY) so the server can install it with backup.Engine.SetEncryptionKey at boot",
+			ErrEncryptionKeyMissing, SettingBackupEncryptionKey)
+	}
+	if len(key) != aes256KeyLen {
+		return nil, fmt.Errorf("backup: encryption key must be %d bytes (AES-256), got %d — check the %q setting", aes256KeyLen, len(key), SettingBackupEncryptionKey)
+	}
+	return key, nil
+}
+
+// ParseEncryptionKey decodes the stored form of SettingBackupEncryptionKey (64 hex
+// characters, or standard/URL base64 of 32 bytes) into a raw AES-256 key. It lives
+// here so the API layer and this engine cannot disagree on the encoding, and so a
+// mistyped setting is rejected at boot with a message naming the setting rather
+// than producing a key that silently fails every backup.
+func ParseEncryptionKey(s string) ([]byte, error) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return nil, fmt.Errorf("%w: the %q setting is empty", ErrEncryptionKeyMissing, SettingBackupEncryptionKey)
+	}
+	if len(s) == 2*aes256KeyLen {
+		if b, err := hex.DecodeString(s); err == nil {
+			return b, nil
+		}
+	}
+	for _, dec := range []*base64.Encoding{base64.StdEncoding, base64.RawStdEncoding, base64.URLEncoding, base64.RawURLEncoding} {
+		if b, err := dec.DecodeString(s); err == nil && len(b) == aes256KeyLen {
+			return b, nil
+		}
+	}
+	return nil, fmt.Errorf("backup: the %q setting is not a 32-byte AES-256 key: expected 64 hex characters or base64 decoding to %d bytes", SettingBackupEncryptionKey, aes256KeyLen)
+}
+
+// NewEncryptionKey mints a fresh random AES-256 key in the stored (hex) form, so
+// the API layer can offer "generate a key" without reimplementing the encoding.
+func NewEncryptionKey() (string, error) {
+	b := make([]byte, aes256KeyLen)
+	if _, err := io.ReadFull(rand.Reader, b); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b), nil
+}
+
+// encryptStream wraps r as a streaming AES-256-GCM ciphertext (framed format
+// above). The returned reader pulls plaintext from r on demand and emits framed
+// ciphertext; io.Copy it into a file or upload pipe. Goroutine-free (no io.Pipe).
+func encryptStream(key []byte, r io.Reader) (io.Reader, error) {
+	if len(key) != aes256KeyLen {
+		return nil, fmt.Errorf("backup: encryption key must be %d bytes (AES-256)", aes256KeyLen)
+	}
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return nil, err
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return nil, err
+	}
+	return &encryptReader{r: r, gcm: gcm, buf: make([]byte, backupChunkSize)}, nil
+}
+
+// encryptReader is the pull-based streaming AES-GCM encryptor.
+type encryptReader struct {
+	r   io.Reader
+	gcm cipher.AEAD
+	buf []byte // plaintext chunk buffer
+	out []byte // pending ciphertext (header or a full frame) to emit
+	off int    // read offset into out
+	hdr bool   // magic header emitted
+	eof bool   // plaintext source reached EOF
+	err error  // sticky error
+}
+
+func (e *encryptReader) Read(p []byte) (int, error) {
+	if e.err != nil {
+		return 0, e.err
+	}
+	// 1) Drain any pending ciphertext (a partially-served header/frame).
+	if e.off < len(e.out) {
+		n := copy(p, e.out[e.off:])
+		e.off += n
+		return n, nil
+	}
+	if e.eof {
+		return 0, io.EOF
+	}
+	// 2) Emit the magic header exactly once.
+	if !e.hdr {
+		e.out = []byte(backupEncMagic)
+		e.off = 0
+		e.hdr = true
+		n := copy(p, e.out)
+		e.off = n
+		return n, nil
+	}
+	// 3) Read one plaintext chunk and frame it.
+	n, rerr := e.r.Read(e.buf)
+	if n > 0 {
+		nonce := make([]byte, e.gcm.NonceSize())
+		if _, nerr := io.ReadFull(rand.Reader, nonce); nerr != nil {
+			e.err = nerr
+			return 0, nerr
+		}
+		ct := e.gcm.Seal(nonce, nonce, e.buf[:n], nil) // nonce || ct || tag
+		e.out = make([]byte, 4+len(ct))
+		binary.BigEndian.PutUint32(e.out[:4], uint32(len(ct)))
+		copy(e.out[4:], ct)
+		e.off = 0
+		served := copy(p, e.out)
+		e.off = served
+		if rerr == io.EOF {
+			e.eof = true // data + EOF in one read: this was the last chunk
+		}
+		return served, nil
+	}
+	if rerr == io.EOF {
+		e.eof = true
+		return 0, io.EOF
+	}
+	if rerr != nil {
+		e.err = rerr
+		return 0, rerr
+	}
+	return 0, nil // n==0, rerr==nil: let the caller retry (io.Reader contract)
+}
+
+// decryptStream wraps r (a ciphertext artifact produced by encryptStream) and
+// returns a plaintext reader. It verifies the magic header and each frame's GCM
+// tag; a bad key or corrupted byte fails authentication (the backup then errors
+// rather than importing a tampered disk). Goroutine-free (no io.Pipe leak).
+func decryptStream(key []byte, r io.Reader) (io.Reader, error) {
+	if len(key) != aes256KeyLen {
+		return nil, fmt.Errorf("backup: decryption key must be %d bytes (AES-256)", aes256KeyLen)
+	}
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return nil, err
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return nil, err
+	}
+	return &decryptReader{r: r, gcm: gcm, ns: gcm.NonceSize()}, nil
+}
+
+// decryptReader is the pull-based streaming AES-GCM decryptor.
+type decryptReader struct {
+	r     io.Reader
+	gcm   cipher.AEAD
+	ns    int    // nonce size
+	plain []byte // decrypted plaintext pending to serve
+	off   int    // read offset into plain
+	hdr   bool   // magic header read + verified
+	eof   bool   // no more frames
+	err   error  // sticky error
+}
+
+func (d *decryptReader) Read(p []byte) (int, error) {
+	if d.err != nil {
+		return 0, d.err
+	}
+	// 1) Drain any pending decrypted plaintext.
+	if d.off < len(d.plain) {
+		n := copy(p, d.plain[d.off:])
+		d.off += n
+		return n, nil
+	}
+	if d.eof {
+		return 0, io.EOF
+	}
+	// 2) Read + verify the magic header once.
+	if !d.hdr {
+		hdr := make([]byte, len(backupEncMagic))
+		if _, err := io.ReadFull(d.r, hdr); err != nil {
+			d.err = fmt.Errorf("backup: decrypt: missing/short header: %w", err)
+			return 0, d.err
+		}
+		if string(hdr) != backupEncMagic {
+			d.err = fmt.Errorf("backup: decrypt: not an encrypted backup artifact (bad magic)")
+			return 0, d.err
+		}
+		d.hdr = true
+	}
+	// 3) Read the next frame length.
+	var lenBuf [4]byte
+	_, err := io.ReadFull(d.r, lenBuf[:])
+	if err == io.EOF {
+		d.eof = true // clean end: exactly at a frame boundary
+		d.plain = nil
+		d.off = 0
+		return 0, io.EOF
+	}
+	if err == io.ErrUnexpectedEOF {
+		d.err = fmt.Errorf("backup: decrypt: truncated frame length (corrupted artifact)")
+		return 0, d.err
+	}
+	if err != nil {
+		d.err = fmt.Errorf("backup: decrypt: read frame length: %w", err)
+		return 0, d.err
+	}
+	ctLen := binary.BigEndian.Uint32(lenBuf[:])
+	if ctLen == 0 || ctLen > backupMaxFrame {
+		d.err = fmt.Errorf("backup: decrypt: invalid frame length %d", ctLen)
+		return 0, d.err
+	}
+	// 4) Read + decrypt the frame body (nonce || ciphertext || tag).
+	frame := make([]byte, ctLen)
+	if _, err := io.ReadFull(d.r, frame); err != nil {
+		d.err = fmt.Errorf("backup: decrypt: read frame body: %w", err)
+		return 0, d.err
+	}
+	if len(frame) < d.ns {
+		d.err = fmt.Errorf("backup: decrypt: frame too short for nonce")
+		return 0, d.err
+	}
+	nonce, ct := frame[:d.ns], frame[d.ns:]
+	pt, err := d.gcm.Open(nil, nonce, ct, nil)
+	if err != nil {
+		d.err = fmt.Errorf("backup: decrypt: authentication failed (wrong key or corrupted): %w", err)
+		return 0, d.err
+	}
+	d.plain = pt
+	d.off = 0
+	n := copy(p, d.plain)
+	d.off = n
+	return n, nil
+}
+
+// encryptFile stages the encrypted form of srcPath into a new temp file and returns
+// its path, its size, and the SHA-256 of the plaintext it read and of the ciphertext
+// it wrote. Used by exportAndUpload so the upload keeps a known content length
+// (Azure), the plaintext qcow2 never touches the backend, and the manifest can carry
+// integrity digests without a second pass over a multi-GB image: the plaintext is
+// hashed by a TeeReader on the way into the encryptor and the ciphertext by a
+// MultiWriter on the way out of it, both inside the copy that had to happen anyway.
+func encryptFile(srcPath string, key []byte) (path string, size int64, plainSHA, cipherSHA string, err error) {
+	in, err := os.Open(srcPath)
+	if err != nil {
+		return "", 0, "", "", err
+	}
+	defer in.Close()
+	plainHash := sha256.New()
+	enc, err := encryptStream(key, io.TeeReader(in, plainHash))
+	if err != nil {
+		return "", 0, "", "", err
+	}
+	out, err := os.CreateTemp("", "unihv-backup-*.enc")
+	if err != nil {
+		return "", 0, "", "", err
+	}
+	outPath := out.Name()
+	success := false
+	defer func() {
+		_ = out.Close()
+		if !success {
+			_ = os.Remove(outPath)
+		}
+	}()
+	cipherHash := sha256.New()
+	n, err := io.Copy(io.MultiWriter(out, cipherHash), enc)
+	if err != nil {
+		return "", 0, "", "", err
+	}
+	// Flush to disk before the caller reopens the file for upload: a short read here
+	// would upload fewer bytes than cipherSHA describes, and the artifact would fail
+	// its own verification.
+	if err := out.Sync(); err != nil {
+		return "", 0, "", "", err
+	}
+	success = true
+	return outPath, n, hex.EncodeToString(plainHash.Sum(nil)), hex.EncodeToString(cipherHash.Sum(nil)), nil
 }

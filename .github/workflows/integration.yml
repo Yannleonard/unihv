@@ -1,0 +1,194 @@
+# =============================================================================
+# UniHV integration (opt-in) — delivery plan V0, item 6: "rendre les skips
+# bruyants".
+#
+# The problem this workflow solves: several tests gate themselves on a tool or an
+# environment variable and call t.Skip() when it is absent. `go test` prints SKIP
+# and exits 0, so on the normal CI runner those tests are indistinguishable from
+# passing tests. The build is green and nothing was proved. Affected today:
+#
+#   server/internal/migrate/realconv_test.go:23   TestRealQemuImgConversionChain
+#   server/internal/migrate/realconv_test.go:81   TestRealV2VEndToEnd
+#   server/internal/vprovider/kvm/realexport_test.go:20,23,33,43  TestRealExportDisk
+#
+# This job installs qemu-img and libvirt, seeds a libvirt domain that owns a real
+# qcow2 disk, points UNIHV_LIBVIRT_URI at the daemon socket, runs those packages —
+# and then FAILS if any of the three named tests skipped or did not run at all.
+#
+# The skip detection parses `go test -v` output rather than asking the tests to
+# cooperate, because the test files belong to their package owners, not to CI.
+# The better long-term shape is for each of those tests to fail instead of skip
+# when an env flag (e.g. UNIHV_REQUIRE_LIVE=1) is set; until that exists, this
+# workflow is the noise.
+#
+# Opt-in on purpose: it installs system packages and takes minutes. It runs on
+# manual dispatch, or on a pull request labelled `ci:integration`.
+#
+# No secrets, no registry, no published artefacts.
+# =============================================================================
+name: integration (opt-in)
+
+on:
+  workflow_dispatch:
+  pull_request:
+    # `labeled` starts it the moment the label is applied; `synchronize` re-runs
+    # it on later pushes to an already-labelled PR.
+    types: [labeled, synchronize, reopened]
+
+concurrency:
+  group: integration-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  GO_VERSION: "1.25.11"
+  # The tests that must genuinely run here. If one of them SKIPs, this job has
+  # failed at its only purpose and says so.
+  #
+  # Deliberately NOT in this list: migrate_test.go:114
+  # TestV2V_QemuImgStrictNoPassthrough, whose gate is inverted — it skips *because*
+  # qemu-img is installed. It is the assertion for environments without qemu-img,
+  # so it is expected to skip in this job and to run in the normal Linux job.
+  MUST_RUN: "TestRealQemuImgConversionChain TestRealV2VEndToEnd TestRealExportDisk"
+
+jobs:
+  live-tools:
+    name: qemu-img + libvirt (skips become failures)
+    runs-on: ubuntu-latest
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      contains(github.event.pull_request.labels.*.name, 'ci:integration')
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+
+      - name: Install qemu-img and libvirt
+        run: |
+          set -euxo pipefail
+          sudo apt-get update
+          # qemu-utils      -> qemu-img, used by migrate.QemuImgConverter and by
+          #                    kvm liveBackend.exportDisk (live_libvirt.go:1653).
+          # qemu-system-x86 -> the emulator binary libvirt validates against when a
+          #                    domain is defined.
+          # libvirt-*       -> the daemon the go-libvirt client dials.
+          sudo apt-get install -y --no-install-recommends \
+            qemu-utils qemu-system-x86 libvirt-daemon-system libvirt-clients
+          qemu-img --version
+
+      - name: Start libvirt and resolve its socket
+        run: |
+          set -euo pipefail
+          # Ubuntu ships both the monolithic libvirtd and the modular per-driver
+          # daemons depending on release; start whichever exists.
+          sudo systemctl start libvirtd 2>/dev/null || true
+          sudo systemctl start virtqemud 2>/dev/null || true
+          sock=""
+          for candidate in /var/run/libvirt/libvirt-sock /var/run/libvirt/virtqemud-sock; do
+            if [ -S "$candidate" ]; then sock="$candidate"; break; fi
+          done
+          if [ -z "$sock" ]; then
+            echo "::error title=libvirt::no libvirt socket found; the live KVM tests cannot run"
+            ls -l /var/run/libvirt/ || true
+            exit 1
+          fi
+          # The runner user is not in the libvirt group in this shell (group
+          # membership needs a re-login), and this VM is ephemeral and single-user,
+          # so widening the socket is the least surprising way in.
+          sudo chmod 0666 "$sock"
+          echo "UNIHV_LIBVIRT_URI=$sock" >> "$GITHUB_ENV"
+          sudo virsh -c qemu:///system version
+
+      - name: Seed a domain with a real disk
+        run: |
+          set -euxo pipefail
+          # kvm.realexport_test.go skips with "no disked VM to export" unless the
+          # connection reports at least one domain carrying a disk. listDomains()
+          # uses ConnectListAllDomains(1, 0) (live_libvirt.go:301), which returns
+          # inactive domains too, so a defined-but-off domain is enough — no nested
+          # virtualisation required on the runner.
+          #
+          # The qcow2 lives under $HOME so the *test process* (running as the
+          # runner user) can read it: exportDisk() runs `qemu-img convert` directly
+          # on the path from the domain XML, it does not go through the daemon.
+          seed_dir="$HOME/unihv-ci"
+          mkdir -p "$seed_dir"
+          qemu-img create -f qcow2 "$seed_dir/seed.qcow2" 64M
+          chmod 0644 "$seed_dir/seed.qcow2"
+          chmod 0755 "$HOME" "$seed_dir"
+          cat > "$seed_dir/seed.xml" <<XML
+          <domain type='qemu'>
+            <name>unihv-ci-seed</name>
+            <memory unit='MiB'>256</memory>
+            <vcpu>1</vcpu>
+            <os><type arch='x86_64' machine='pc'>hvm</type></os>
+            <devices>
+              <emulator>/usr/bin/qemu-system-x86_64</emulator>
+              <disk type='file' device='disk'>
+                <driver name='qemu' type='qcow2'/>
+                <source file='$seed_dir/seed.qcow2'/>
+                <target dev='vda' bus='virtio'/>
+              </disk>
+            </devices>
+          </domain>
+          XML
+          sudo virsh -c qemu:///system define "$seed_dir/seed.xml"
+          sudo virsh -c qemu:///system list --all
+
+      - name: Run the packages whose tests skip without these tools
+        id: run
+        run: |
+          # GitHub's default shell is `bash -e`, so -e must be turned OFF here on
+          # purpose: a test FAILURE must still reach the skip report in the next
+          # step. The exit code is carried across in `rc` and re-raised there.
+          set +e
+          set -uo pipefail
+          go test -v -count=1 \
+            ./server/internal/migrate/... \
+            ./server/internal/vprovider/kvm/... 2>&1 | tee test.log
+          echo "rc=${PIPESTATUS[0]}" >> "$GITHUB_OUTPUT"
+
+      - name: Fail on any skip that this job exists to prevent
+        run: |
+          set -uo pipefail
+          fail=0
+          for t in $MUST_RUN; do
+            # `go test -v` emits exactly "    --- SKIP: TestName (0.00s)", so the
+            # trailing space makes the match exact and prefix-safe.
+            if grep -q -- "--- SKIP: ${t} " test.log; then
+              echo "::error title=silent skip::${t} SKIPPED in the job whose whole purpose is to run it"
+              grep -A2 -- "--- SKIP: ${t} " test.log || true
+              fail=1
+            elif ! grep -qE -- "--- (PASS|FAIL): ${t} " test.log; then
+              echo "::error title=test did not run::${t} produced no PASS/FAIL/SKIP line — was it renamed or removed?"
+              fail=1
+            fi
+          done
+
+          {
+            echo "### Skips observed in this run"
+            echo ""
+            if grep -qE -- '--- SKIP: ' test.log; then
+              echo "Every line below is a test that did NOT prove anything. Each one"
+              echo "should either become unconditional or fail loudly in a job"
+              echo "declared to cover it."
+              echo ""
+              echo '```'
+              grep -E -- '--- SKIP: ' test.log
+              echo '```'
+            else
+              echo "None."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          rc="${{ steps.run.outputs.rc }}"
+          if [ "${rc:-0}" != "0" ]; then
+            echo "go test exited $rc"
+            exit "$rc"
+          fi
+          exit "$fail"

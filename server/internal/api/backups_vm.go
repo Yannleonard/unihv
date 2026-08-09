@@ -2,7 +2,11 @@ package api
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
 	"net/http"
 	"strings"
 	"time"
@@ -131,13 +135,20 @@ func (s *Server) RunVMBackup(w http.ResponseWriter, r *http.Request) {
 		authz.WriteError(w, r, authz.Errorf(authz.ErrValidation, "providerId, vmId and backendId are required"))
 		return
 	}
+	if _, found := s.vreg.Get(in.ProviderID); !found {
+		authz.WriteError(w, r, authz.Errorf(authz.ErrNotFound, "Unknown hypervisor: "+authz.SanitizeMessage(in.ProviderID)))
+		return
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Hour)
 	defer cancel()
 	rec, err := s.backupEng.BackupNow(ctx, bk.BackupRequest{
 		ProviderID: in.ProviderID, VMID: in.VMID, BackendID: in.BackendID,
 	})
 	if err != nil {
-		authz.WriteError(w, r, authz.Errorf(authz.ErrValidation, err.Error()))
+		// With no encryption key configured the engine refuses here before taking a
+		// snapshot or writing a row (bk.ErrEncryptionKeyMissing): that becomes a 409
+		// not_configured naming the setting, not a 422 blaming the caller's payload.
+		writeEngineError(w, r, err)
 		return
 	}
 	created(w, rec)
@@ -167,10 +178,43 @@ func (s *Server) DeleteVMBackup(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 	if err := s.backupEng.DeleteBackup(ctx, id); err != nil {
-		authz.WriteError(w, r, authz.Errorf(authz.ErrValidation, err.Error()))
+		writeEngineError(w, r, err)
 		return
 	}
 	noContent(w)
+}
+
+// VerifyVMBackup re-reads a backup's stored artifact and checks it against the
+// SHA-256 digests in its manifest. It is the only code path that proves a backup is
+// intact, and until this route existed the engine's VerifyBackup was unreachable
+// from outside Go — an integrity check nobody can run is not an integrity check.
+//
+// The key is deliberately NOT passed: with a nil key the engine verifies the bytes
+// AS STORED (length + ciphertext digest), which needs no secret and catches the
+// failure this is here for — a truncated or corrupted upload recorded as
+// "completed". Proving the installed key still decrypts to the captured image
+// (PlainSHA256) is a separate, heavier check and would silently pass on a backup
+// taken under a previous key.
+//
+// Gated by vm.backup (the same permission as run/delete) and audited: it streams
+// the whole artifact back out of the storage backend, which is not free.
+func (s *Server) VerifyVMBackup(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "id")
+	if _, err := s.store.GetVMBackup(r.Context(), id); err != nil {
+		writeMapped(w, r, err)
+		return
+	}
+	// Detached from the request context: a verify of a multi-GB artifact must not be
+	// aborted half-way by a browser navigating away, mirroring run/restore.
+	ctx, cancel := context.WithTimeout(context.Background(), 1*time.Hour)
+	defer cancel()
+	if err := s.backupEng.VerifyBackup(ctx, id, nil); err != nil {
+		// bk.ErrIntegrityMismatch -> 409 with the mismatch named (expected vs actual
+		// digest, or "carries no sha256" for a backup written before digests existed).
+		writeEngineError(w, r, err)
+		return
+	}
+	ok(w, ActionResult{OK: true})
 }
 
 // restoreInput is the POST /vm-backups/{id}/restore body.
@@ -181,7 +225,11 @@ type restoreInput struct {
 	PowerOn          bool   `json:"powerOn"`
 }
 
-// RestoreVMBackup imports a backup as a NEW VM on the target provider.
+// RestoreVMBackup would import a backup as a NEW VM on the target provider. The
+// engine REFUSES: no provider exposes a disk-import seam, and the previous code
+// created an empty VM and called it a restored one. The refusal reaches the
+// operator here as a 422 whose message names the artifact, its size and its SHA-256
+// so the image can be recovered by hand (bk.ErrRestoreUnsupported).
 func (s *Server) RestoreVMBackup(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
 	var in restoreInput
@@ -193,6 +241,10 @@ func (s *Server) RestoreVMBackup(w http.ResponseWriter, r *http.Request) {
 		authz.WriteError(w, r, authz.Errorf(authz.ErrValidation, "targetProviderId is required"))
 		return
 	}
+	if _, found := s.vreg.Get(in.TargetProviderID); !found {
+		authz.WriteError(w, r, authz.Errorf(authz.ErrNotFound, "Unknown target hypervisor: "+authz.SanitizeMessage(in.TargetProviderID)))
+		return
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Hour)
 	defer cancel()
 	newVMID, err := s.backupEng.Restore(ctx, bk.RestoreRequest{
@@ -200,7 +252,7 @@ func (s *Server) RestoreVMBackup(w http.ResponseWriter, r *http.Request) {
 		TargetName: in.TargetName, PowerOnAfter: in.PowerOn,
 	})
 	if err != nil {
-		authz.WriteError(w, r, authz.Errorf(authz.ErrValidation, err.Error()))
+		writeEngineError(w, r, err)
 		return
 	}
 	ok(w, map[string]any{"vmId": newVMID})
@@ -290,7 +342,7 @@ func (s *Server) RunVMBackupPolicy(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Hour)
 	defer cancel()
 	if err := s.backupEng.RunPolicyNow(ctx, id); err != nil {
-		authz.WriteError(w, r, authz.Errorf(authz.ErrValidation, err.Error()))
+		writeEngineError(w, r, err)
 		return
 	}
 	ok(w, ActionResult{OK: true})
@@ -307,10 +359,93 @@ func (s *Server) DeleteVMBackupPolicy(w http.ResponseWriter, r *http.Request) {
 	noContent(w)
 }
 
-// LoadVMBackupPolicies starts the backup engine + resumes enabled policies. Called
-// once at startup AFTER hypervisor connections load (so providers exist). Mirrors
-// LoadReplicationPolicies.
+/* ---------------------- backup encryption key (sealed) ---------------------- */
+
+// The backup engine will not run a backup without an AES-256 key: it refuses
+// rather than pushing a plaintext qcow2 to S3/Azure/NFS (bk.ErrEncryptionKeyMissing).
+// The key lives in the settings table under bk.SettingBackupEncryptionKey, SEALED
+// under CASTOR_SECRET_KEY exactly like the LDAP bind password, the OIDC client
+// secret and every storage-backend credential (authz.SealSecret / OpenSecret).
+//
+// One difference from those: the settings table's value column is TEXT while
+// SealSecret returns binary, so the sealed blob is stored base64-encoded. What is
+// sealed is the key in its OPERATOR-FACING encoding (64 hex characters), so what
+// comes back out of the store is byte-for-byte what the operator escrowed.
+//
+// Nothing seeds a value. An auto-generated key nobody wrote down is a backup
+// nobody can restore, so the honest default is "backups are refused until an
+// operator installs a key and keeps a copy of it".
+
+// loadBackupEncryptionKey installs the persisted key into the engine. An absent or
+// empty row is NOT an error — it is the "not configured yet" state, and the caller
+// tells them apart with bk.Engine.EncryptionConfigured.
+func (s *Server) loadBackupEncryptionKey(ctx context.Context) error {
+	raw, err := s.store.GetSetting(ctx, bk.SettingBackupEncryptionKey)
+	if errors.Is(err, store.ErrNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	sealed, derr := base64.StdEncoding.DecodeString(strings.TrimSpace(raw))
+	if derr != nil {
+		return fmt.Errorf("setting %q is not base64-encoded sealed data: %w", bk.SettingBackupEncryptionKey, derr)
+	}
+	plain, oerr := authz.OpenSecret(s.cfg.SecretKey, sealed)
+	if oerr != nil {
+		// Almost always CASTOR_SECRET_KEY changed since the key was stored. Say so:
+		// the row is intact and re-sealing it under the current secret is the fix,
+		// but the ORIGINAL key value is needed for that and it is not recoverable
+		// from here — which also means the existing backup artifacts are not.
+		return fmt.Errorf("cannot unseal setting %q (has CASTOR_SECRET_KEY changed?): %w", bk.SettingBackupEncryptionKey, oerr)
+	}
+	key, perr := bk.ParseEncryptionKey(string(plain))
+	if perr != nil {
+		return perr
+	}
+	return s.backupEng.SetEncryptionKey(key)
+}
+
+// setBackupEncryptionKey validates, seals, persists and installs a key. Validation
+// happens BEFORE the write so a mistyped key cannot replace a working one, and the
+// engine is updated last so a failed persist never leaves the process running with
+// a key the next restart will not have.
+func (s *Server) setBackupEncryptionKey(ctx context.Context, encoded string) error {
+	key, err := bk.ParseEncryptionKey(encoded)
+	if err != nil {
+		return err
+	}
+	sealed, serr := authz.SealSecret(s.cfg.SecretKey, []byte(strings.TrimSpace(encoded)))
+	if serr != nil {
+		return fmt.Errorf("sealing %q: %w", bk.SettingBackupEncryptionKey, serr)
+	}
+	if err := s.store.SetSetting(ctx, bk.SettingBackupEncryptionKey,
+		base64.StdEncoding.EncodeToString(sealed)); err != nil {
+		return err
+	}
+	return s.backupEng.SetEncryptionKey(key)
+}
+
+// LoadVMBackupPolicies installs the backup encryption key, starts the backup engine
+// and resumes enabled policies. Called once at startup AFTER hypervisor connections
+// load (so providers exist). Mirrors LoadReplicationPolicies.
+//
+// The key is installed FIRST: a scheduled policy that fires before it is in place
+// would be refused, and "your nightly backup failed once at boot" is a support
+// ticket nobody should have to file. Both failure modes are logged loudly, because
+// the alternative — discovering during an incident that no backup ever ran — is the
+// exact outcome this wave exists to prevent.
 func (s *Server) LoadVMBackupPolicies(ctx context.Context) {
+	if err := s.loadBackupEncryptionKey(ctx); err != nil {
+		log.Printf("castor: backup encryption key NOT installed (%s): %v — every backup will be refused until this is fixed",
+			bk.SettingBackupEncryptionKey, err)
+	} else if !s.backupEng.EncryptionConfigured() {
+		log.Printf("castor: no backup encryption key configured (%s): scheduled and ad-hoc backups will be REFUSED rather than written in plaintext; install one with PUT /api/v1/settings/backup-encryption-key",
+			bk.SettingBackupEncryptionKey)
+	}
 	s.backupEng.Start()
 	rows, err := s.store.ListVMBackupPolicies(ctx)
 	if err != nil {
@@ -322,17 +457,23 @@ func (s *Server) LoadVMBackupPolicies(ctx context.Context) {
 }
 
 // mountVMBackupRoutes wires the scheduled-VM-backup surface. Reads use vm.backup;
-// run/delete/policy-CRUD use vm.backup; restore is the most sensitive verb and
-// uses vm.backup.restore (admin-grade). Mutations follow the fixed chain
+// run/verify/delete/policy-CRUD use vm.backup; restore is the most sensitive verb
+// and uses vm.backup.restore (admin-grade). Mutations follow the fixed chain
 // AuditWrap (OUTERMOST) -> RequireAAL -> RequirePermission -> handler so a denied
 // mutation still records exactly one audit row. Global-scoped (a backup spans a
 // provider + a storage backend).
+//
+// Verify is a POST although it changes nothing: it re-downloads the entire
+// artifact from the storage backend, which is an expensive, audit-worthy action
+// rather than a cacheable read.
 func (s *Server) mountVMBackupRoutes(pr chi.Router) {
 	az := s.authz
 
 	pr.With(az.RequirePermission("vm.backup", nil)).Get("/vm-backups", s.ListVMBackups)
 	pr.With(az.AuditWrap("vm.backup.run"), az.RequireAAL, az.RequirePermission("vm.backup", nil)).
 		Post("/vm-backups/run", s.RunVMBackup)
+	pr.With(az.AuditWrap("vm.backup.verify"), az.RequireAAL, az.RequirePermission("vm.backup", nil)).
+		Post("/vm-backups/{id}/verify", s.VerifyVMBackup)
 	pr.With(az.AuditWrap("vm.backup.delete"), az.RequireAAL, az.RequirePermission("vm.backup", nil)).
 		Delete("/vm-backups/{id}", s.DeleteVMBackup)
 	pr.With(az.AuditWrap("vm.backup.restore"), az.RequireAAL, az.RequirePermission("vm.backup.restore", nil)).

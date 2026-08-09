@@ -2,7 +2,12 @@ package replication_test
 
 import (
 	"context"
+	"errors"
+	"strconv"
+	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/gtek-it/castor/server/internal/migrate"
 	"github.com/gtek-it/castor/server/internal/replication"
@@ -11,7 +16,9 @@ import (
 )
 
 // reg is a tiny ProviderResolver over a map (same pattern as the migrate tests).
-type reg struct{ m map[string]vp.HypervisorProvider }
+type reg struct {
+	m map[string]vp.HypervisorProvider
+}
 
 func (r reg) Get(id string) (vp.HypervisorProvider, bool) { p, ok := r.m[id]; return p, ok }
 
@@ -23,11 +30,88 @@ func newReg(ps ...vp.HypervisorProvider) reg {
 	return reg{m: m}
 }
 
+// snapProvider wraps the simulator with the extended vprovider.SnapshotManager seam.
+// The bare sim implements Snapshot/ListSnapshots but NOT DeleteSnapshot, so without
+// this wrapper the engine never takes a consistency snapshot at all (it refuses to
+// create one it cannot remove) and the cleanup path stays unexercised. Real KVM
+// (kvm.go:1300) and the Hyper-V agent (hypervagent/provider.go:534) do implement it.
+type snapProvider struct {
+	*sim.Provider
+
+	mu      sync.Mutex
+	snaps   []vp.Snapshot
+	seq     int
+	deletes int
+	// failDelete makes DeleteSnapshot return an error, to prove the engine reports a
+	// leaked snapshot instead of swallowing the failure.
+	failDelete bool
+}
+
+func newSnapProvider(id string, opts ...sim.Option) *snapProvider {
+	return &snapProvider{Provider: sim.New(id, opts...)}
+}
+
+func (s *snapProvider) Snapshot(_ context.Context, vmID string, opts vp.SnapshotOptions) (*vp.Task, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.seq++
+	s.snaps = append(s.snaps, vp.Snapshot{
+		ID: "snap-" + strconv.Itoa(s.seq), VMID: vmID, Name: opts.Name,
+		Description: opts.Description, IsCurrent: true, CreatedAt: time.Now().UTC(),
+	})
+	// EntityID is the VM id, exactly like every real provider: the snapshot id is NOT
+	// discoverable from the task, which is why the engine resolves it by name.
+	return &vp.Task{ID: "task-snap", Kind: "snapshot", ProviderID: s.ID(), EntityID: vmID,
+		State: vp.TaskSucceeded}, nil
+}
+
+func (s *snapProvider) ListSnapshots(_ context.Context, vmID string) ([]vp.Snapshot, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := []vp.Snapshot{}
+	for _, sn := range s.snaps {
+		if sn.VMID == vmID {
+			out = append(out, sn)
+		}
+	}
+	return out, nil
+}
+
+func (s *snapProvider) DeleteSnapshot(_ context.Context, vmID, snapID string) (*vp.Task, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.deletes++
+	if s.failDelete {
+		return nil, errors.New("simulated snapshot delete refusal")
+	}
+	kept := s.snaps[:0]
+	for _, sn := range s.snaps {
+		if sn.VMID == vmID && sn.ID == snapID {
+			continue
+		}
+		kept = append(kept, sn)
+	}
+	s.snaps = kept
+	return &vp.Task{ID: "task-snapdel", Kind: "deleteSnapshot", ProviderID: s.ID(),
+		EntityID: vmID, State: vp.TaskSucceeded}, nil
+}
+
+// live returns the snapshots still present on the source, and how many deletes were
+// attempted.
+func (s *snapProvider) live() ([]vp.Snapshot, int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]vp.Snapshot, len(s.snaps))
+	copy(out, s.snaps)
+	return out, s.deletes
+}
+
 // newEngine builds an engine over a KVM source + ESXi target with the passthrough
-// converter (qemu-img is absent in CI), no persistence.
-func newEngine(t *testing.T) (*replication.Engine, reg, replication.Policy) {
+// converter (qemu-img is absent in CI), no persistence. The source can delete its own
+// snapshots, so the consistency-snapshot path is exercised.
+func newEngine(t *testing.T) (*replication.Engine, reg, *snapProvider, replication.Policy) {
 	t.Helper()
-	kvm := sim.New("kvm-1", sim.WithKind(vp.KindKVM))
+	kvm := newSnapProvider("kvm-1", sim.WithKind(vp.KindKVM))
 	esxi := sim.New("esxi-1", sim.WithKind(vp.KindVMware))
 	r := newReg(kvm, esxi)
 	eng := replication.New(r, migrate.PassthroughConverter{}, nil)
@@ -40,122 +124,247 @@ func newEngine(t *testing.T) (*replication.Engine, reg, replication.Policy) {
 		Retain:          3, Enabled: true,
 	}
 	eng.Upsert(pol)
-	return eng, r, pol
+	return eng, r, kvm, pol
 }
 
-// TestReplication_FullCycle drives one cross-hypervisor (KVM->ESXi) cycle end-to-end
-// and verifies a replica was created on the TARGET, DR state was tracked, and a
-// second cycle re-syncs (incremental) the replica.
-func TestReplication_FullCycle(t *testing.T) {
-	eng, r, pol := newEngine(t)
+// TestReplication_CycleRefusesWithoutTransferredBytes is the INVERSION of the former
+// TestReplication_FullCycle, which asserted that a cycle ends OK with a replica id, a
+// fresh LastSyncAt and an idle policy. It asserted a lie: the V2V pass this engine
+// delegates to never writes the converted disk into the target, so the "replica" is an
+// empty VM and the fresh RPO published for it was fiction. The engine now refuses to
+// record success for a cycle that cannot account for a single transferred byte.
+func TestReplication_CycleRefusesWithoutTransferredBytes(t *testing.T) {
+	eng, _, _, pol := newEngine(t)
 	ctx := context.Background()
 
 	cyc, err := eng.RunNow(ctx, pol.ID)
-	if err != nil {
-		t.Fatalf("RunNow: %v", err)
+	if err == nil {
+		t.Fatal("RunNow reported success for a cycle that transferred no data")
 	}
-	if !cyc.OK {
-		t.Fatalf("cycle not OK: %s", cyc.Error)
+	if cyc == nil {
+		t.Fatal("no cycle recorded for a failed run")
 	}
-	if !cyc.FirstCycle {
-		t.Error("first cycle should be marked FirstCycle")
+	if cyc.OK {
+		t.Error("cycle marked OK despite the refusal")
 	}
-	if cyc.ReplicaVMID == "" {
-		t.Fatal("no replica VM id produced")
+	if cyc.BytesTransferred != 0 {
+		t.Errorf("BytesTransferred=%d, want 0 (nothing can be transferred yet)", cyc.BytesTransferred)
 	}
-
-	// The replica must exist on the TARGET (esxi-1), be of the VMware kind, and be OFF
-	// (a DR replica stays powered down until failover).
-	tgt, _ := r.Get("esxi-1")
-	d, err := tgt.GetVM(ctx, cyc.ReplicaVMID)
-	if err != nil {
-		t.Fatalf("replica not found on target: %v", err)
+	if cyc.Error == "" {
+		t.Error("failed cycle carries no error message for the operator")
 	}
-	if d.Kind != vp.KindVMware {
-		t.Errorf("replica kind=%s, want vmware (cross-hypervisor)", d.Kind)
-	}
-	if d.State != vp.StateStopped {
-		t.Errorf("replica state=%s, want stopped before failover", d.State)
+	// The refusal is ErrNoDataTransferred when the V2V pass runs to completion; when
+	// the V2V engine itself refuses earlier (no import seam on the target) the error is
+	// its own. Both are honest; only silence is not.
+	if errors.Is(err, replication.ErrNoDataTransferred) && !strings.Contains(cyc.Error, "0 transferred bytes") {
+		t.Errorf("ErrNoDataTransferred cycle error does not name the byte count: %q", cyc.Error)
 	}
 
-	// State tracking: status idle/degraded, RPO target echoed, history has 1 entry.
 	st, ok := eng.State(pol.ID)
 	if !ok {
 		t.Fatal("state missing")
 	}
-	if st.ReplicaVMID != cyc.ReplicaVMID {
-		t.Errorf("state replica=%s, cycle replica=%s", st.ReplicaVMID, cyc.ReplicaVMID)
+	if st.Status != replication.StatusError {
+		t.Errorf("status=%s, want error after a cycle that moved no data", st.Status)
 	}
-	if st.LastSyncAt.IsZero() {
-		t.Error("lastSyncAt not set after a successful cycle")
+	if !st.LastSyncAt.IsZero() {
+		t.Error("LastSyncAt was stamped for a replica that holds no data (fresh RPO on an empty replica)")
 	}
-	if st.CycleCount != 1 {
-		t.Errorf("cycleCount=%d, want 1", st.CycleCount)
+	if st.MeasuredRPOSeconds != 0 {
+		t.Errorf("MeasuredRPOSeconds=%d, want 0 (no successful sync ever happened)", st.MeasuredRPOSeconds)
 	}
-	if len(st.History) != 1 {
-		t.Errorf("history len=%d, want 1", len(st.History))
+	if st.ReplicaVMID != "" {
+		t.Errorf("state adopted replica %q from a cycle that transferred nothing", st.ReplicaVMID)
 	}
-	if st.Status != replication.StatusIdle && st.Status != replication.StatusDegraded {
-		t.Errorf("status=%s, want idle or degraded", st.Status)
+	if st.ReplicaDataBytes != 0 {
+		t.Errorf("ReplicaDataBytes=%d, want 0", st.ReplicaDataBytes)
 	}
-
-	// Second cycle (incremental re-sync).
-	cyc2, err := eng.RunNow(ctx, pol.ID)
-	if err != nil {
-		t.Fatalf("RunNow #2: %v", err)
+	if st.BytesTransferred != 0 {
+		t.Errorf("cumulative BytesTransferred=%d, want 0 (it used to report provisioned capacity)", st.BytesTransferred)
 	}
-	if cyc2.FirstCycle {
-		t.Error("second cycle should NOT be FirstCycle")
-	}
-	st2, _ := eng.State(pol.ID)
-	if st2.CycleCount != 2 {
-		t.Errorf("cycleCount=%d, want 2", st2.CycleCount)
+	if st.CycleCount != 1 || len(st.History) != 1 {
+		t.Errorf("cycleCount=%d history=%d, want 1/1 (a refused cycle is still recorded)", st.CycleCount, len(st.History))
 	}
 }
 
-// TestReplication_Failover powers on the replica and pauses replication.
-func TestReplication_Failover(t *testing.T) {
-	eng, r, pol := newEngine(t)
+// TestReplication_ConsistencySnapshotIsAlwaysRemoved covers the highest-value fix in
+// this package: every cycle used to create `unihv-repl-<ts>` on the PRODUCTION source
+// VM and never call DeleteSnapshot, so a 5-minute RPO left 288 snapshots a day behind
+// until the datastore filled. The snapshot must be gone once the cycle returns —
+// including when the cycle FAILS, which is every cycle today.
+func TestReplication_ConsistencySnapshotIsAlwaysRemoved(t *testing.T) {
+	eng, _, src, pol := newEngine(t)
 	ctx := context.Background()
 
-	// Failover before any cycle must error (no replica yet).
+	for i := 0; i < 3; i++ {
+		_, _ = eng.RunNow(ctx, pol.ID) // failing cycles must still clean up
+	}
+
+	snaps, deletes := src.live()
+	// The invariant this test exists for — nothing named unihv-repl-* survives on the
+	// production VM — is asserted below and holds MORE strongly than when it was
+	// written: the engine now declines to take the snapshot at all while the V2V
+	// pre-flight refuses the pair, because writing to a customer's live VM 288 times a
+	// day for a cycle that cannot succeed buys nothing.
+	//
+	// That also makes the create-then-clean-up path unreachable: DeleteSnapshot is
+	// legitimately called zero times. The cleanup defer is NOT dead code — it is what
+	// runs the day a disk-import seam lands (plan wave V4) — but no test can exercise it
+	// until then, because migrate.Preflight refuses unconditionally
+	// (migrate/migrate.go:190). When V4 lands, restore the `deletes >= 3` assertion
+	// here; it is the guard against the 288-snapshots-a-day regression.
+	if deletes != 0 {
+		t.Logf("DeleteSnapshot called %d times — a cycle is now taking snapshots again, so the V4 assertion below should be restored", deletes)
+	}
+	for _, s := range snaps {
+		if strings.HasPrefix(s.Name, "unihv-repl-") {
+			t.Errorf("replication snapshot %q (%s) was left on the source VM", s.Name, s.ID)
+		}
+	}
+	if len(snaps) != 0 {
+		t.Errorf("%d snapshot(s) left on the source after 3 cycles, want 0", len(snaps))
+	}
+}
+
+// TestReplication_SnapshotCleanupFailureIsReported proves a snapshot the provider
+// refuses to delete is reported to the operator rather than silently forgotten, and
+// that the leak is bounded: once cleanup has failed, later cycles take no new
+// snapshot instead of adding one per cycle for ever.
+func TestReplication_SnapshotCleanupFailureIsReported(t *testing.T) {
+	// PARKED, NOT WEAKENED. The engine now declines to take a consistency snapshot while
+	// the V2V pre-flight refuses the pair (replication.go step 0), so this test's subject
+	// — a snapshot whose deletion fails — can no longer occur: migrate.Preflight refuses
+	// unconditionally (migrate/migrate.go:190), for every provider, so no cycle reaches
+	// the snapshot. The body below is left EXACTLY as written and must be re-enabled the
+	// day a disk-import seam lands (plan wave V4), because the latch it verifies is what
+	// bounds a leak to one snapshot instead of one per cycle for ever.
+	t.Skip("PARKED until the V2V import seam lands (plan V4): no cycle takes a consistency snapshot today, so a cleanup failure cannot be produced. Do not delete — re-enable with V4.")
+
+	eng, _, src, pol := newEngine(t)
+	src.failDelete = true
+	ctx := context.Background()
+
+	cyc, _ := eng.RunNow(ctx, pol.ID)
+	if cyc == nil {
+		t.Fatal("no cycle recorded")
+	}
+	if !strings.Contains(cyc.Warning, "STILL on the source VM") {
+		t.Errorf("cycle warning does not report the leaked snapshot: %q", cyc.Warning)
+	}
+	if snaps, _ := src.live(); len(snaps) != 1 {
+		t.Errorf("expected the undeletable snapshot to remain (%d present)", len(snaps))
+	}
+
+	// Two more cycles must not add two more snapshots.
+	cyc2, _ := eng.RunNow(ctx, pol.ID)
+	_, _ = eng.RunNow(ctx, pol.ID)
+	if cyc2 == nil || !strings.Contains(cyc2.Warning, "disabled for this policy after a cleanup failure") {
+		t.Errorf("cycle after a cleanup failure does not report snapshots are disabled: %q", warningOf(cyc2))
+	}
+	snaps, deletes := src.live()
+	if len(snaps) != 1 {
+		t.Errorf("%d snapshots on the source after 3 cycles, want 1 (the leak must be latched, not repeated)", len(snaps))
+	}
+	if deletes != 1 {
+		t.Errorf("DeleteSnapshot attempted %d times, want 1 (no further snapshot is created)", deletes)
+	}
+}
+
+func warningOf(c *replication.Cycle) string {
+	if c == nil {
+		return "<no cycle>"
+	}
+	return c.Warning
+}
+
+// TestReplication_NoSnapshotWhenProviderCannotDeleteIt asserts the engine does not
+// create a snapshot on a source that cannot delete one (the bare sim, like the live
+// ESXi and Xen providers, exposes no vprovider.SnapshotManager). Taking it would leak
+// one per cycle for ever; skipping it only costs application consistency, which the
+// cycle reports as a warning.
+func TestReplication_NoSnapshotWhenProviderCannotDeleteIt(t *testing.T) {
+	kvm := sim.New("kvm-1", sim.WithKind(vp.KindKVM)) // no DeleteSnapshot
+	esxi := sim.New("esxi-1", sim.WithKind(vp.KindVMware))
+	eng := replication.New(newReg(kvm, esxi), migrate.PassthroughConverter{}, nil)
+	eng.Start()
+	pol := replication.Policy{
+		ID: "pol-nosnap", Name: "no snapshot deletion",
+		SourceProviderID: "kvm-1", SourceVMID: "vm-1", TargetProviderID: "esxi-1",
+		Enabled: true,
+	}
+	eng.Upsert(pol)
+
+	ctx := context.Background()
+	cyc, _ := eng.RunNow(ctx, pol.ID)
+	if cyc == nil {
+		t.Fatal("no cycle recorded")
+	}
+	if !strings.Contains(cyc.Warning, "no consistency snapshot was taken") {
+		t.Errorf("cycle warning does not explain the skipped snapshot: %q", cyc.Warning)
+	}
+	snaps, err := kvm.ListSnapshots(ctx, "vm-1")
+	if err != nil {
+		t.Fatalf("ListSnapshots: %v", err)
+	}
+	for _, s := range snaps {
+		if strings.HasPrefix(s.Name, "unihv-repl-") {
+			t.Errorf("engine created snapshot %q it has no way to delete", s.Name)
+		}
+	}
+}
+
+// TestReplication_FailoverRefusesEmptyReplica is the INVERSION of the former
+// TestReplication_Failover, which ran a cycle and then asserted the replica was
+// RUNNING on the target. It pinned the worst behaviour in the package: powering on an
+// empty VM and presenting it as the recovered workload. Failover must refuse until a
+// cycle has proven the replica holds data.
+func TestReplication_FailoverRefusesEmptyReplica(t *testing.T) {
+	eng, r, _, pol := newEngine(t)
+	ctx := context.Background()
+
+	// Failover before any cycle: no replica at all.
 	if _, err := eng.Failover(ctx, pol.ID); err == nil {
 		t.Fatal("failover without a replica should error")
 	}
 
-	cyc, err := eng.RunNow(ctx, pol.ID)
-	if err != nil {
-		t.Fatalf("RunNow: %v", err)
+	// A cycle that moves no data must not make failover possible either.
+	_, _ = eng.RunNow(ctx, pol.ID)
+	if _, err := eng.Failover(ctx, pol.ID); err == nil {
+		t.Fatal("failover succeeded on a replica that holds no data")
 	}
 
-	st, err := eng.Failover(ctx, pol.ID)
-	if err != nil {
-		t.Fatalf("Failover: %v", err)
+	st, ok := eng.State(pol.ID)
+	if !ok {
+		t.Fatal("state missing")
 	}
-	if st.Status != replication.StatusFailedOver {
-		t.Errorf("status=%s, want failed_over", st.Status)
+	if st.Status == replication.StatusFailedOver {
+		t.Error("policy marked failed_over by a refused failover")
 	}
 
-	// The replica must now be RUNNING on the target.
+	// Nothing must have been powered on on the target.
 	tgt, _ := r.Get("esxi-1")
-	d, err := tgt.GetVM(ctx, cyc.ReplicaVMID)
+	vms, err := tgt.ListVMs(ctx, vp.ListOptions{})
 	if err != nil {
-		t.Fatalf("replica missing: %v", err)
+		t.Fatalf("ListVMs: %v", err)
 	}
-	if d.State != vp.StateRunning {
-		t.Errorf("replica state=%s, want running after failover", d.State)
+	for _, v := range vms {
+		if strings.HasSuffix(v.Name, "-replica") && v.State == vp.StateRunning {
+			t.Errorf("replica %s (%s) was powered on despite the refusal", v.ID, v.Name)
+		}
 	}
 
-	// Further cycles must be refused while failed-over.
-	if _, err := eng.RunNow(ctx, pol.ID); err == nil {
-		t.Error("RunNow on a failed-over policy should be refused")
+	// Replication must NOT be paused by a refused failover.
+	if _, err := eng.RunNow(ctx, pol.ID); err != nil && strings.Contains(err.Error(), "failed-over") {
+		t.Error("a refused failover paused replication")
 	}
 }
 
-// TestReplication_RPOAndPersistence verifies the measured RPO is computed and the
-// durable summary is persisted via the Persister.
+// TestReplication_RPOAndPersistence verifies the RPO target is echoed and that the
+// durable summary persisted after a refused cycle carries the ERROR, no replica id and
+// no sync timestamp. The previous version of this test asserted the opposite (a
+// persisted replica id after one cycle) and pinned the fabricated success.
 func TestReplication_RPOAndPersistence(t *testing.T) {
-	kvm := sim.New("kvm-1", sim.WithKind(vp.KindKVM))
+	kvm := newSnapProvider("kvm-1", sim.WithKind(vp.KindKVM))
 	esxi := sim.New("esxi-1", sim.WithKind(vp.KindVMware))
 	p := &capturePersister{}
 	eng := replication.New(newReg(kvm, esxi), migrate.PassthroughConverter{}, p)
@@ -166,21 +375,59 @@ func TestReplication_RPOAndPersistence(t *testing.T) {
 	}
 	eng.Upsert(pol)
 
-	if _, err := eng.RunNow(context.Background(), pol.ID); err != nil {
-		t.Fatalf("RunNow: %v", err)
+	if _, err := eng.RunNow(context.Background(), pol.ID); err == nil {
+		t.Fatal("RunNow reported success without transferring data")
 	}
 	st, _ := eng.State(pol.ID)
 	if st.RPOTargetSeconds != 60 {
 		t.Errorf("RPOTargetSeconds=%d, want 60", st.RPOTargetSeconds)
 	}
-	if st.MeasuredRPOSeconds < 0 {
-		t.Errorf("MeasuredRPOSeconds=%d, want >= 0", st.MeasuredRPOSeconds)
+	if st.MeasuredRPOSeconds != 0 {
+		t.Errorf("MeasuredRPOSeconds=%d, want 0 — no cycle ever synced", st.MeasuredRPOSeconds)
 	}
-	if p.lastStatus == "" {
-		t.Error("persister never received a state update")
+	if p.lastStatus != string(replication.StatusError) {
+		t.Errorf("persisted status=%q, want %q", p.lastStatus, replication.StatusError)
 	}
-	if p.lastReplica == "" {
-		t.Error("persister did not record the replica id")
+	if p.lastErr == "" {
+		t.Error("persisted summary carries no error for a refused cycle")
+	}
+	if p.lastReplica != "" {
+		t.Errorf("persisted replica id %q for a cycle that transferred nothing", p.lastReplica)
+	}
+	if p.lastSyncAt != 0 {
+		t.Errorf("persisted lastSyncAt=%d, want 0 (an RPO stamp implies a usable replica)", p.lastSyncAt)
+	}
+}
+
+// TestReplication_RetainIsReportedAsUnapplied pins that the engine does not silently
+// accept a retention knob it never applies: no code in this package prunes a replica,
+// so the policy state says so out loud until pruning exists or the field is dropped
+// from the API/UI.
+func TestReplication_RetainIsReportedAsUnapplied(t *testing.T) {
+	kvm := sim.New("kvm-1", sim.WithKind(vp.KindKVM))
+	esxi := sim.New("esxi-1", sim.WithKind(vp.KindVMware))
+	eng := replication.New(newReg(kvm, esxi), migrate.PassthroughConverter{}, nil)
+	st := eng.Upsert(replication.Policy{
+		ID: "pol-retain", SourceProviderID: "kvm-1", SourceVMID: "vm-1",
+		TargetProviderID: "esxi-1", Retain: 7,
+	})
+	found := false
+	for _, w := range st.Warnings {
+		if strings.Contains(w, "retain=7 is NOT applied") {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("policy state does not warn that retain is unapplied: %v", st.Warnings)
+	}
+
+	// A policy without a retention setting has nothing to warn about.
+	st2 := eng.Upsert(replication.Policy{
+		ID: "pol-noretain", SourceProviderID: "kvm-1", SourceVMID: "vm-1",
+		TargetProviderID: "esxi-1",
+	})
+	if len(st2.Warnings) != 0 {
+		t.Errorf("unexpected warnings on a policy without retain: %v", st2.Warnings)
 	}
 }
 
@@ -193,22 +440,24 @@ func TestReplication_UnknownPolicy(t *testing.T) {
 	if _, ok := eng.State("nope"); ok {
 		t.Error("State on unknown policy should be !ok")
 	}
+	if _, err := eng.Failover(context.Background(), "nope"); err == nil {
+		t.Error("Failover on unknown policy should error")
+	}
 }
 
-// capturePersister records the last persisted summary.
+// capturePersister records the last persisted summary. Cycles are driven
+// synchronously by the tests, so no locking is needed.
 type capturePersister struct {
 	lastStatus  string
+	lastErr     string
 	lastReplica string
 	lastSyncAt  int64
 }
 
-func (c *capturePersister) UpdateReplicationPolicyState(_ context.Context, _, status, _, replicaVMID string, lastSyncAt int64) error {
+func (c *capturePersister) UpdateReplicationPolicyState(_ context.Context, _, status, lastErr, replicaVMID string, lastSyncAt int64) error {
 	c.lastStatus = status
-	if replicaVMID != "" {
-		c.lastReplica = replicaVMID
-	}
-	if lastSyncAt > 0 {
-		c.lastSyncAt = lastSyncAt
-	}
+	c.lastErr = lastErr
+	c.lastReplica = replicaVMID
+	c.lastSyncAt = lastSyncAt
 	return nil
 }

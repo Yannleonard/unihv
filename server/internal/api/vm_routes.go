@@ -36,6 +36,11 @@ func (s *Server) mountVMRoutes(pr chi.Router) {
 		Get("/vm/providers/{providerID}/clusters", s.VMClusters)
 	pr.With(az.RequirePermission("vm.cluster.read", scopeFromProvider)).
 		Get("/vm/providers/{providerID}/clusters/{clusterID}/topology", s.VMClusterTopology)
+	// DRS-style placement recommendations for a cluster (balance / power-on placement /
+	// rule violations). Read-only analytics, gated by inventory.read. The handler
+	// type-asserts PlacementProvider + CapDRSPlacement, else 405.
+	pr.With(az.RequirePermission("inventory.read", scopeFromProvider)).
+		Get("/vm/providers/{providerID}/clusters/{clusterID}/placement", s.VMPlacement)
 	pr.With(az.RequirePermission("vm.storage.read", scopeFromProvider)).
 		Get("/vm/providers/{providerID}/storage", s.VMStorage)
 	pr.With(az.RequirePermission("vm.network.read", scopeFromProvider)).
@@ -66,6 +71,12 @@ func (s *Server) mountVMRoutes(pr chi.Router) {
 	pr.With(az.AuditWrap("vm.migrate"), az.RequireAAL, az.RequirePermission("vm.migrate", scopeFromProvider)).
 		Post("/vm/providers/{providerID}/vms/{vmID}/migrate", s.VMMigrate)
 
+	// HA failover: relocate a VM onto a healthy node in its cluster (HA restart / host
+	// drain). Operator-grade, gated by vm.failover. The handler type-asserts
+	// FailoverProvider + CapFailover, else 405.
+	pr.With(az.AuditWrap("vm.failover"), az.RequireAAL, az.RequirePermission("vm.failover", scopeFromProvider)).
+		Post("/vm/providers/{providerID}/vms/{vmID}/failover", s.VMFailover)
+
 	// --- extension features (console / network write / storage+ISO) ---
 
 	// Graphical console (VNC/SPICE/RDP). Read-grade ticket, gated by vm.console.
@@ -83,6 +94,13 @@ func (s *Server) mountVMRoutes(pr chi.Router) {
 		Delete("/vm/providers/{providerID}/networks/{networkID}", s.VMNetworkDelete)
 
 	// Storage volumes + ISO library.
+	// The shared catalog stores each ISO once and tracks provider-native replicas.
+	pr.With(az.RequirePermission("vm.storage.read", nil)).
+		Get("/vm/iso-library", s.ISOList)
+	pr.With(az.AuditWrap("vm.iso.library.upload"), az.RequireAAL, az.RequirePermission("vm.storage.write", nil)).
+		Post("/vm/iso-library", s.ISOUpload)
+	pr.With(az.AuditWrap("vm.iso.library.sync"), az.RequireAAL, az.RequirePermission("vm.storage.write", scopeFromProvider)).
+		Post("/vm/iso-library/{isoID}/providers/{providerID}", s.ISOSync)
 	pr.With(az.RequirePermission("vm.storage.read", scopeFromProvider)).
 		Get("/vm/providers/{providerID}/storage/{storageID}/volumes", s.VMVolumes)
 	pr.With(az.AuditWrap("vm.volume.create"), az.RequireAAL, az.RequirePermission("vm.storage.write", scopeFromProvider)).

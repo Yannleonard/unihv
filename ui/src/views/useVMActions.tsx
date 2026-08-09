@@ -7,8 +7,14 @@
 // Power ops fire directly (optimistic toast + cache invalidation). Every
 // parameterized action now opens a RIGHT-SIDE DRAWER (volet latéral) instead of
 // a centered popup — see <Drawer/>. The Reconfigure drawer is a rich "Edit
-// Settings" hardware editor (vCPU / memory / disks / NICs / boot / firmware)
-// modeled on vCenter. Destructive delete keeps the small ConfirmDestructiveDialog.
+// Settings" hardware editor (vCPU / memory / disks / NICs / firmware) modeled on
+// vCenter. Destructive delete keeps the small ConfirmDestructiveDialog.
+//
+// Every control in here must correspond to something a provider actually does. As
+// of 2026-08-09 the linked-clone checkbox, the boot-order row and the TPM /
+// Secure Boot rows are gone: each sent or displayed a value no provider read or
+// reported (audit findings §6, §34). The delete dialog's disk option is worded for
+// what the request does today, including the case where it is refused outright.
 //
 // That editor also carries the Lot 5A affordances — resource allocation
 // (<cputune>/<memtune>), per-disk QoS (<iotune>) and live storage migration
@@ -67,12 +73,20 @@ interface SnapForm {
 interface CloneForm {
   vm: VM;
   name: string;
-  linked: boolean;
   powerOn: boolean;
-  // deploy=true renders the same clone drawer as "Deploy from template" — the
-  // backend Clone always yields a fresh NON-template VM (Lot 4A).
+  // deploy=true renders the same clone drawer as "Deploy from template" — where the
+  // backend supports Clone at all it yields a fresh NON-template VM (Lot 4A).
   deploy?: boolean;
 }
+// There is deliberately NO `linked` field here. The drawer used to carry a "Linked
+// clone (share base disks)" checkbox whose value travelled all the way to
+// vprovider.CloneSpec.Linked (server/internal/vprovider/types.go:316) and was then
+// read by no provider: grepping the server for `Linked` finds the request struct,
+// the spec field and nothing else. The checkbox therefore promised a copy-on-write
+// clone and always produced whatever the provider does by default. Ticking it and
+// leaving it unticked were the same operation, which is exactly the class of
+// affordance V1 removes. Re-add the control only together with a provider that
+// honours it (ESXi CloneVM_Task with a delta disk, KVM backing-file overlay).
 interface ReconfigureForm {
   vm: VM;
   vcpus: string;
@@ -165,6 +179,15 @@ export function useVMActions() {
   const [migrate, setMigrate] = useState<MigrateForm | null>(null);
   const [migrateBusy, setMigrateBusy] = useState(false);
   const [del, setDel] = useState<VM | null>(null);
+  // Delete options are held HERE rather than taken from ConfirmDestructiveDialog's
+  // built-in showRemoveOptions toggles. Those toggles are worded for Docker
+  // ("Also remove anonymous volumes", ConfirmDestructiveDialog.tsx:96), which is
+  // the wrong vocabulary for a VM and, worse, described an outcome no hypervisor
+  // produced: DeleteDisks was accepted, sent and honoured by nobody (audit §7), and
+  // was INVERTED on ESXi, where an unticked box still ran Destroy_Task and erased
+  // the VMDKs. The wording below states what the request now actually does.
+  const [delForce, setDelForce] = useState(false);
+  const [delDisks, setDelDisks] = useState(false);
 
   // hot-plug (live device management)
   const [addDisk, setAddDisk] = useState<AddDiskForm | null>(null);
@@ -208,12 +231,12 @@ export function useVMActions() {
   const triggerSnapshot = (vm: VM) =>
     setSnap({ vm, name: "", description: "", memory: false, quiesce: false });
   const triggerClone = (vm: VM) =>
-    setClone({ vm, name: `${vm.name}-clone`, linked: false, powerOn: false });
-  // Deploy a fresh VM FROM a template — reuses the clone path (the backend Clone of
-  // a template produces a NON-template runnable VM). Opens the same drawer, labeled
-  // "Deploy from template" and defaulting to power-on.
+    setClone({ vm, name: `${vm.name}-clone`, powerOn: false });
+  // Deploy a fresh VM FROM a template — reuses the clone path (a backend that
+  // supports Clone produces a NON-template runnable VM from a template). Opens the
+  // same drawer, labeled "Deploy from template" and defaulting to power-on.
   const triggerDeploy = (vm: VM) =>
-    setClone({ vm, name: `${vm.name}-vm`, linked: false, powerOn: true, deploy: true });
+    setClone({ vm, name: `${vm.name}-vm`, powerOn: true, deploy: true });
   const triggerReconfigure = (vm: VM) => {
     // Present memory in GB when it divides evenly, else MB — nicer default.
     const gbExact = vm.memoryMb % 1024 === 0 && vm.memoryMb >= 1024;
@@ -226,7 +249,11 @@ export function useVMActions() {
   };
   const triggerMigrate = (vm: VM) =>
     setMigrate({ vm, targetHost: "", live: true, targetStorage: "" });
-  const triggerDelete = (vm: VM) => setDel(vm);
+  const triggerDelete = (vm: VM) => {
+    setDelForce(false);
+    setDelDisks(false);
+    setDel(vm);
+  };
   const triggerAddDisk = (vm: VM) =>
     setAddDisk({ vm, capacityGb: "10", format: "qcow2", storageId: "", provisioning: "thin", discard: false });
   const triggerAddNic = (vm: VM) => setAddNic({ vm, networkId: "", model: "virtio" });
@@ -280,9 +307,11 @@ export function useVMActions() {
     if (!clone) return;
     setCloneBusy(true);
     try {
+      // `linked` is intentionally not sent: no provider reads CloneSpec.Linked, so
+      // sending it would record an operator choice nothing acts on. The field is
+      // optional in VMCloneRequest, so omitting it is a compile-time no-op.
       await api.vmClone(clone.vm.providerId, clone.vm.id, {
         name: clone.name.trim(),
-        linked: clone.linked,
         powerOn: clone.powerOn,
       });
       toast.success(clone.deploy ? "Deploy requested" : "Clone requested", clone.name.trim());
@@ -497,10 +526,16 @@ export function useVMActions() {
     }
   };
 
-  const confirmDelete = async (opts: { force?: boolean; volumes?: boolean }) => {
+  // confirmDelete takes no options argument on purpose: the dialog's own
+  // force/volumes toggles are switched off (see the Delete block below) and the two
+  // truthfully-labelled checkboxes rendered in its description drive delForce /
+  // delDisks instead. A provider that cannot delete the disk files answers
+  // ErrUnsupported -> HTTP 405 and the VM is left intact, so the catch below is the
+  // operator's notification that NOTHING was deleted — it must not be swallowed.
+  const confirmDelete = async () => {
     if (!del) return;
     try {
-      await api.vmDelete(del.providerId, del.id, { force: opts.force, deleteDisks: opts.volumes });
+      await api.vmDelete(del.providerId, del.id, { force: delForce, deleteDisks: delDisks });
       toast.success("Delete requested", del.name);
       invalidate(del);
     } catch (err) {
@@ -627,14 +662,6 @@ export function useVMActions() {
               autoFocus
               onChange={(e) => setClone({ ...clone, name: e.target.value })}
             />
-            <label className="checkbox-row">
-              <input
-                type="checkbox"
-                checked={clone.linked}
-                onChange={(e) => setClone({ ...clone, linked: e.target.checked })}
-              />
-              <span>Linked clone (share base disks)</span>
-            </label>
             <label className="checkbox-row">
               <input
                 type="checkbox"
@@ -983,18 +1010,43 @@ export function useVMActions() {
         ) : null}
       </Drawer>
 
-      {/* Delete */}
+      {/* Delete — options rendered here, NOT via showRemoveOptions (see delForce/delDisks) */}
       <ConfirmDestructiveDialog
         open={del !== null}
         title="Delete virtual machine"
         variant="danger"
         confirmLabel="Delete"
-        showRemoveOptions
         description={
-          <>
-            Permanently delete <strong className="mono">{del?.name}</strong>? This cannot be undone.
-            "Force removal" powers off a running VM first; "remove volumes" also deletes its disks.
-          </>
+          <div className="col" style={{ gap: "var(--sp-3)" }}>
+            <span>
+              Remove <strong className="mono">{del?.name}</strong> from the hypervisor? This cannot be
+              undone.
+            </span>
+            <label className="checkbox-row">
+              <input
+                type="checkbox"
+                checked={delForce}
+                onChange={(e) => setDelForce(e.target.checked)}
+              />
+              <span>Power off first if the VM is running</span>
+            </label>
+            <label className="checkbox-row">
+              <input
+                type="checkbox"
+                checked={delDisks}
+                onChange={(e) => setDelDisks(e.target.checked)}
+              />
+              <span>Also delete the VM&apos;s disk files from storage</span>
+            </label>
+            <div className="drawer-banner warn">
+              <IconAlert size={15} />
+              <span>
+                {delDisks
+                  ? "Deleting the disk files is not implemented on every hypervisor. Where it is not, the whole delete is REFUSED and the VM is left untouched — the message will name the hypervisor and the missing operation. Untick this box to remove the VM and keep its disks."
+                  : "The VM is removed from the hypervisor's inventory; its disk files are left in place on storage and must be reclaimed by hand."}
+              </span>
+            </div>
+          </div>
         }
         onConfirm={confirmDelete}
         onClose={() => setDel(null)}
@@ -1777,28 +1829,38 @@ function ReconfigureBody({
         ) : null}
       </div>
 
-      {/* Firmware & boot (display) */}
+      {/* Firmware (display) — ONLY the fields a provider actually reports.
+          Three rows were removed here on 2026-08-09 (audit finding §34):
+            - "Boot order: Disk -> Network -> CD/DVD" was computed in this component
+              from disks.length. No provider reports a boot order and vp.VM carries no
+              field for one, so the row was a guess rendered as a hypervisor reading.
+            - "TPM: TPM 2.0 (vTPM) | Reported by hypervisor" read vm.labels.tpm, a label
+              no provider ever sets (CreateSpec.TPM, vprovider/types.go:197, is a
+              create-time INPUT with no read-back). The branch was therefore dead and the
+              row always printed "Reported by hypervisor" about a value nobody reported.
+            - "Secure Boot: Available (UEFI) | Not available (BIOS)" was inferred from
+              vm.firmware. vp.VM has no Secure Boot field either (CreateSpec.SecureBoot,
+              types.go:199, is likewise input-only), and a VM whose firmware the provider
+              does not report was confidently labelled "Not available (BIOS)".
+          Firmware and Guest OS stay: both are real vp.VM fields populated from the
+          hypervisor (esxi/live_convert.go:33, hyperv/hyperv.go:215 normalizeFirmware,
+          kvm/live_libvirt.go:2793). Restore any of the three rows when the provider
+          contract gains the field behind it. */}
       <div className="drawer-section">
         <div className="drawer-section-head">
           <span className="drawer-section-title">
-            <IconMemory size={15} /> Boot & firmware
+            <IconMemory size={15} /> Firmware
           </span>
         </div>
         <dl className="spec-summary">
           <dt>Firmware</dt>
-          <dd>{vm.firmware || "—"}</dd>
-          <dt>Secure Boot</dt>
-          <dd>{vm.firmware === "uefi" ? "Available (UEFI)" : "Not available (BIOS)"}</dd>
-          <dt>TPM</dt>
-          <dd>{vm.labels?.tpm === "true" ? "TPM 2.0 (vTPM)" : "Reported by hypervisor"}</dd>
+          <dd>{vm.firmware || "not reported"}</dd>
           <dt>Guest OS</dt>
-          <dd>{vm.guestOs || "—"}</dd>
-          <dt>Boot order</dt>
-          <dd>{disks.length ? "Disk → Network → CD/DVD" : "Network → CD/DVD"}</dd>
+          <dd>{vm.guestOs || "not reported"}</dd>
         </dl>
         <div className="drawer-banner info">
           <IconHelp size={15} />
-          <span>Firmware, Secure Boot and TPM are set at creation and cannot be changed in place — they require recreating the VM (use the create wizard's Security step). Boot order is reported by the hypervisor.</span>
+          <span>Firmware, Secure Boot and TPM are chosen when the VM is created and cannot be changed in place — they require recreating the VM (use the create wizard&apos;s Security step). Their current state is not read back from the hypervisor, so it is not shown here.</span>
         </div>
       </div>
     </Drawer>

@@ -9,6 +9,16 @@ import (
 	"github.com/gtek-it/castor/server/internal/vprovider/hyperv"
 )
 
+// NOTE, and it matters more here than for the other three providers: the "recorded
+// fixture" this file's comment claims below is NOT a recording. sim_backend.go is a
+// hand-written in-memory model of root\virtualization\v2; no capture of a real Hyper-V
+// host exists in this repository, and NEITHER live transport (live_windows.go COM/WMI on
+// windows, live_winrm.go elsewhere) has a test double. So this file proves the
+// normalization core and the capability gating and NOTHING about either live transport.
+// What can be proved without a host lives in live_conformance_test.go (the two generic
+// invariants); the full suite against a REAL host is environment-gated in
+// live_winrm_conformance_test.go and live_com_conformance_test.go.
+//
 // TestHyperVConformance_FullCaps validates the Microsoft Hyper-V provider, built
 // against its in-memory WMI fake (a recorded fixture/mock of root\virtualization\v2,
 // faked in Go; no Windows host, CGO_ENABLED=0 on Linux/alpine, no WMI dep in go.mod),

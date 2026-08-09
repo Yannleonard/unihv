@@ -265,7 +265,15 @@ func TestLiveVSphere_RealClientPath_VCSim(t *testing.T) {
 	// fatal — but a SUCCESS is load-bearing: the VM must really be on the target host
 	// when we re-read it from the API. That is what makes a fabricated success fail
 	// this test.
-	if len(hosts) > 1 {
+	//
+	// The `len(hosts) > 1` guard used to be a SILENT hole: if the vcsim model ever
+	// stopped shipping a second host, the only vMotion assertion in the file would stop
+	// running and the suite would stay green. The VPX model ships one cluster of 3 hosts
+	// plus a standalone host, so fewer than 2 is a broken harness and is reported as one.
+	if len(hosts) < 2 {
+		t.Fatalf("vcsim VPX exposed %d host(s): the vMotion assertion below needs 2, and a model that stopped providing one would otherwise silently remove the ONLY test of RelocateVM_Task", len(hosts))
+	}
+	{
 		dstHost := hosts[len(hosts)-1].ID
 		if _, err := p.MigrateVM(ctx, target.ID, dstHost, vp.MigrateOptions{Live: true}); err != nil {
 			t.Logf("MigrateVM (vMotion) returned: %v", err) // vcsim relocate may be constrained

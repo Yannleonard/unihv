@@ -31,6 +31,8 @@
 package kvm
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/xml"
 	"fmt"
 	"io"
@@ -508,7 +510,7 @@ func (b *liveBackend) defineDomain(d *libvirtDomain) error {
 		if format == "" {
 			format = "qcow2"
 		}
-		volName := fmt.Sprintf("%s-%s.%s", sanitizeBridge(d.Name), dk.Target, format)
+		volName := volumeNameFor(d.Name, dk.Target, format)
 		// thick -> full preallocation; thin (default) -> sparse.
 		thick := strings.EqualFold(dk.Provisioning, "thick")
 		path, err := b.provisionVolumeProv(poolName, volName, dk.CapBytes, format, thick)
@@ -567,6 +569,116 @@ func (b *liveBackend) defineDomain(d *libvirtDomain) error {
 			b.mu.Unlock()
 			return mapLibvirtErr(err)
 		}
+	}
+	return nil
+}
+
+// cloneDomain performs a REAL clone of src into clone. It satisfies the cloneBackend seam
+// (kvm.go), whose presence is what tells Provider.Clone a genuine copy is possible here.
+//
+// What it does, and why each step exists:
+//
+//  1. Every disk of the clone is COPIED into a brand-new volume with
+//     StorageVolCreateXMLFrom — the libvirt RPC virt-clone itself uses — inside the same
+//     pool as the source volume, and the clone's <source file> is re-pointed at the copy.
+//     Until 2026-08-09 no copy happened at all: Provider.Clone deep-copied the
+//     libvirtDomain struct and called defineDomain, which only provisions a volume for a
+//     disk whose Source is EMPTY, so the clone was defined pointing at the SOURCE's
+//     qcow2. Booting it gave two guests write access to one image — silent, unrecoverable
+//     filesystem corruption of the original (audit finding §6).
+//  2. Every NIC loses the source's MAC. renderDomainXML omits <mac> when the field is
+//     empty, and libvirt then assigns a fresh address from its own OUI. The old code
+//     re-emitted the source's MAC verbatim, so the clone duplicated the original's
+//     address the moment it was started.
+//  3. The guest-customization inputs are dropped. A cloud-init / sysprep seed encodes the
+//     hostname, users and SSH keys of the ORIGINAL create request; carrying them into a
+//     copy — or worse, re-attaching the source's seed ISO by path — would hand the clone
+//     the source's identity.
+//
+// A disk that cannot be copied CORRECTLY aborts the whole clone: a source that is not a
+// libvirt storage volume (a block device, an RBD/iSCSI network disk, a file outside every
+// pool) has no StorageVolCreateXMLFrom path, and defining the clone anyway would either
+// share the source's storage or produce a diskless VM. Anything already copied when that
+// happens is deleted, so a failed clone leaves no orphan image and no domain.
+func (b *liveBackend) cloneDomain(src, clone *libvirtDomain) error {
+	b.mu.RLock()
+	l := b.l
+	b.mu.RUnlock()
+	if l == nil {
+		return errNoConn
+	}
+	var created []libvirt.StorageVol
+	rollback := func() {
+		for _, v := range created {
+			_ = l.StorageVolDelete(v, libvirt.StorageVolDeleteNormal)
+		}
+	}
+	for i := range clone.Disks {
+		dk := &clone.Disks[i]
+		srcPath := strings.TrimSpace(dk.Source)
+		if srcPath == "" {
+			rollback()
+			return fmt.Errorf(
+				"%w: kvm clone: disk %q of domain %q has no file source, so there is nothing to "+
+					"copy and the clone would be defined without it", vp.ErrUnsupported, dk.Target, src.Name)
+		}
+		srcVol, err := l.StorageVolLookupByPath(srcPath)
+		if err != nil {
+			rollback()
+			return fmt.Errorf(
+				"%w: kvm clone: disk %q of domain %q (%s) is not a volume of any libvirt storage "+
+					"pool, so it cannot be copied; cloning it would need a raw file/block copy that "+
+					"is not implemented on this build", vp.ErrUnsupported, dk.Target, src.Name, srcPath)
+		}
+		pool, err := l.StoragePoolLookupByVolume(srcVol)
+		if err != nil {
+			rollback()
+			b.fail(err)
+			return fmt.Errorf("kvm clone: resolve the storage pool holding %s: %w", srcPath, mapLibvirtErr(err))
+		}
+		_, capBytes, _, err := l.StorageVolGetInfo(srcVol)
+		if err != nil {
+			rollback()
+			b.fail(err)
+			return fmt.Errorf("kvm clone: read the capacity of %s: %w", srcPath, mapLibvirtErr(err))
+		}
+		// Copy in the SOURCE's format, read from the volume itself rather than trusted
+		// from the domain XML's <driver type>: the copy must be readable by the same
+		// driver the guest expects.
+		format := strings.TrimSpace(dk.Driver)
+		if xmlDesc, xerr := l.StorageVolGetXMLDesc(srcVol, 0); xerr == nil {
+			if f := volFormatFromXML(xmlDesc); f != "" {
+				format = f
+			}
+		}
+		if format == "" {
+			format = "qcow2"
+		}
+		volName := volumeNameFor(clone.Name, dk.Target, format)
+		newVol, err := l.StorageVolCreateXMLFrom(pool, renderVolumeXMLProv(volName, format, capBytes, false), srcVol, 0)
+		if err != nil {
+			rollback()
+			b.fail(err)
+			return fmt.Errorf("kvm clone: copy %s into %s: %w", srcPath, volName, mapLibvirtErr(err))
+		}
+		created = append(created, newVol)
+		newPath, err := l.StorageVolGetPath(newVol)
+		if err != nil {
+			rollback()
+			b.fail(err)
+			return fmt.Errorf("kvm clone: resolve the path of the copy %s: %w", volName, mapLibvirtErr(err))
+		}
+		dk.Source = newPath
+		dk.Driver = format
+	}
+	for i := range clone.NICs {
+		clone.NICs[i].MAC = ""
+	}
+	clone.CloudInit, clone.Sysprep = nil, nil
+	clone.SeedISO, clone.SysprepISO = "", ""
+	if err := b.defineDomain(clone); err != nil {
+		rollback()
+		return err
 	}
 	return nil
 }
@@ -1333,6 +1445,11 @@ var _ extBackend = (*liveBackend)(nil)
 // so it is the marker MigrateVM uses to refuse a model-only "migration".
 var _ hostMigrator = (*liveBackend)(nil)
 
+// ...and the one backend that can perform a genuine clone (a real StorageVolCreateXMLFrom
+// copy per disk + fresh MACs), so it is the marker Provider.Clone uses to route away from
+// the model-only "clone" that shared the source's qcow2.
+var _ cloneBackend = (*liveBackend)(nil)
+
 // =============================================================================
 // extension surface (console / network write / storage write) over the REAL
 // libvirt API. These are the methods behind the extBackend seam (kvm.go).
@@ -1787,10 +1904,57 @@ func (c *cleanupReadCloser) Close() error {
 	return err
 }
 
+// volumeNameFor builds the name of a NEW storage volume backing domain domName's disk
+// `target` (vda, vdb, ...) in format `format`.
+//
+// Every part of this matters, because the previous scheme —
+// fmt.Sprintf("%s-%s.%s", sanitizeBridge(domName), target, format) — produced silent data
+// sharing (audit finding §8, re-verified by hand):
+//
+//   - sanitizeBridge exists to derive a Linux BRIDGE name, so it stops at 8 alphanumeric
+//     characters (a bridge name is capped at IFNAMSIZ). Applied to a VM name it turned
+//     BOTH "web-server-prod-01" and "web-server-prod-02" into "webserve", so both asked
+//     for "webserve-vda.qcow2" — and provisionVolumeProv, which used to return an
+//     existing volume of that name, handed the SECOND VM the FIRST VM's disk. Two running
+//     guests, one qcow2. Here the name is sanitized with sanitizeFilename, which keeps
+//     [A-Za-z0-9._-] and does NOT truncate.
+//   - the name is still bounded (libvirt volume names live in a filesystem path), so it is
+//     capped at 48 characters — which is exactly why the random suffix is not optional:
+//     two VMs whose names differ only past character 48 must still get distinct volumes.
+//   - the 6-byte random suffix also guarantees that recreating a VM of the SAME name never
+//     collides with the previous incarnation's leftover volume, so the caller can treat a
+//     name that already exists as a genuine conflict and refuse (provisionVolumeProv)
+//     instead of silently adopting someone else's image.
+func volumeNameFor(domName, target, format string) string {
+	base := sanitizeFilename(domName)
+	if len(base) > 48 {
+		base = base[:48]
+	}
+	if strings.TrimSpace(target) == "" {
+		target = "disk"
+	}
+	if strings.TrimSpace(format) == "" {
+		format = "qcow2"
+	}
+	return fmt.Sprintf("%s-%s-%s.%s", base, sanitizeFilename(target), randomToken(6), format)
+}
+
+// randomToken returns n cryptographically random bytes, hex encoded. It is used to make
+// storage-volume names unique; a failure of crypto/rand (which does not happen on the
+// Linux hosts this backend runs on) falls back to the nanosecond clock, which still
+// distinguishes two volumes created by this process.
+func randomToken(n int) string {
+	buf := make([]byte, n)
+	if _, err := rand.Read(buf); err != nil {
+		return fmt.Sprintf("%x", time.Now().UnixNano())
+	}
+	return hex.EncodeToString(buf)
+}
+
 // provisionVolume creates a backing volume in poolName and returns its on-disk
 // path (for use as a domain disk <source file>). Used by defineDomain to back
-// size-only disks. If a volume of that name already exists, its existing path is
-// returned (idempotent).
+// size-only disks. It REFUSES when a volume of that name already exists — see
+// provisionVolumeProv.
 func (b *liveBackend) provisionVolume(poolName, volName string, capBytes int64, format string) (string, error) {
 	return b.provisionVolumeProv(poolName, volName, capBytes, format, false)
 }
@@ -1812,11 +1976,20 @@ func (b *liveBackend) provisionVolumeProv(poolName, volName string, capBytes int
 	if format != "raw" {
 		format = "qcow2"
 	}
-	// Reuse an existing volume of the same name if present.
+	// REFUSE an existing volume of that name. This branch used to return the existing
+	// volume's path instead, which is how two VMs ended up sharing one qcow2: the caller
+	// built the name from a truncated VM name (see volumeNameFor), the second VM's request
+	// matched the first VM's volume, and the second VM was defined onto the first VM's
+	// disk without one word of warning (audit finding §8). Every caller now generates a
+	// name carrying random entropy, so a name that already exists is not "the same
+	// request replayed" — it is a genuine collision with a volume this call did not
+	// create, and adopting it would attach data belonging to something else.
 	if vol, err := l.StorageVolLookupByName(pool, volName); err == nil {
-		if p, perr := l.StorageVolGetPath(vol); perr == nil {
-			return p, nil
-		}
+		existing, _ := l.StorageVolGetPath(vol)
+		return "", fmt.Errorf(
+			"%w: kvm: storage pool %q already contains a volume named %q (%s); refusing to "+
+				"reuse it — a volume this call did not create may hold another VM's data",
+			vp.ErrConflict, poolName, volName, existing)
 	}
 	xmlDesc := renderVolumeXMLProv(volName, format, uint64(capBytes), thick)
 	vol, err := l.StorageVolCreateXML(pool, xmlDesc, 0)
@@ -1958,7 +2131,7 @@ func (b *liveBackend) attachDisk(uuid string, spec vp.DiskSpec) error {
 		if poolName == "" {
 			poolName = "default"
 		}
-		volName := fmt.Sprintf("%s-hotdisk-%d.%s", sanitizeBridge(uuid), time.Now().UnixNano(), format)
+		volName := volumeNameFor(uuid, "hotdisk", format)
 		thick := strings.EqualFold(spec.Provisioning, "thick")
 		path, err := b.provisionVolumeProv(poolName, volName, int64(spec.CapacityGB*bytesPerGB), format, thick)
 		if err != nil {
@@ -2402,7 +2575,15 @@ func isISOName(name string) bool {
 	return strings.EqualFold(filepath.Ext(name), ".iso")
 }
 
-// sanitizeBridge derives a short, valid bridge-name fragment from a network name.
+// sanitizeBridge derives a short, valid bridge-name fragment from a network name. The
+// 8-character cap is what a Linux bridge name can carry once "virbr-" is prefixed
+// (IFNAMSIZ), and it is the ONLY reason this function truncates.
+//
+// Do NOT reuse it to name anything that must be unique per VM: it maps every name sharing
+// its first 8 alphanumeric characters onto one string. It was used to build storage-volume
+// names until 2026-08-09, which is how web-server-prod-01 and web-server-prod-02 both
+// asked for "webserve-vda.qcow2" and the second silently adopted the first's disk (audit
+// finding §8). Volume names come from volumeNameFor.
 func sanitizeBridge(name string) string {
 	var sb strings.Builder
 	for _, r := range name {

@@ -62,7 +62,7 @@ func (in storageBackendInput) validate() error {
 		return authz.Errorf(authz.ErrValidation, "name is required")
 	}
 	if !storage.ValidType(in.Type) {
-		return authz.Errorf(authz.ErrValidation, "type must be one of nfs|iscsi|smb|azureblob|s3")
+		return authz.Errorf(authz.ErrValidation, "type must be one of local|nfs|iscsi|smb|azureblob|s3")
 	}
 	cfg := storage.Config{
 		Type: storage.Type(in.Type), Endpoint: in.Endpoint, Target: in.Target,
