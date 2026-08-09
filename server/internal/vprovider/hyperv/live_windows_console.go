@@ -30,9 +30,11 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unsafe"
 
 	ole "github.com/go-ole/go-ole"
 	"github.com/go-ole/go-ole/oleutil"
+	"golang.org/x/sys/windows"
 
 	vp "github.com/gtek-it/castor/server/internal/vprovider"
 )
@@ -803,6 +805,60 @@ func (l *liveBackend) assocDevice(vmID, class string) *ole.IDispatch {
 
 // --- pixel decoding ---
 
+// oleaut32 exposes the two SAFEARRAY locking calls go-ole keeps unexported
+// (safeArrayAccessData / safeArrayUnaccessData in its safearray_windows.go). Binding them
+// here is what turns a per-byte element walk into a single copy; nothing else in the
+// package needs them.
+var (
+	modOleaut32               = windows.NewLazySystemDLL("oleaut32.dll")
+	procSafeArrayAccessData   = modOleaut32.NewProc("SafeArrayAccessData")
+	procSafeArrayUnaccessData = modOleaut32.NewProc("SafeArrayUnaccessData")
+)
+
+// safeArrayBytes copies a VT_UI1 SAFEARRAY's payload with one memcpy.
+//
+// SafeArrayAccessData pins the array and hands back a pointer to its data; the pointer is
+// valid only until SafeArrayUnaccessData, so the bytes are copied into Go memory
+// immediately and the pointer is never retained. The element type is checked first: reading
+// a wider element type as bytes would silently produce garbage pixels.
+func safeArrayBytes(conv *ole.SafeArrayConversion) ([]byte, error) {
+	if conv == nil || conv.Array == nil {
+		return nil, fmt.Errorf("hyperv console: nil SAFEARRAY")
+	}
+	vt, err := conv.GetType()
+	if err != nil {
+		return nil, fmt.Errorf("hyperv console: SAFEARRAY element type: %w", err)
+	}
+	if ole.VT(vt) != ole.VT_UI1 {
+		return nil, fmt.Errorf("hyperv console: SAFEARRAY holds VT %d, want VT_UI1", vt)
+	}
+	total, err := conv.TotalElements(0)
+	if err != nil {
+		return nil, fmt.Errorf("hyperv console: SAFEARRAY length: %w", err)
+	}
+	if total <= 0 {
+		return nil, fmt.Errorf("hyperv console: empty thumbnail SAFEARRAY")
+	}
+	// data is declared as unsafe.Pointer, not uintptr: SafeArrayAccessData writes the
+	// payload address into it, and converting a uintptr back into a pointer afterwards is
+	// exactly the pattern go vet rejects (the value would be an untyped integer the GC
+	// cannot reason about). The memory it points at is COM-allocated, outside the Go heap,
+	// and is copied out before the array is unlocked.
+	var data unsafe.Pointer
+	hr, _, _ := procSafeArrayAccessData.Call(
+		uintptr(unsafe.Pointer(conv.Array)), uintptr(unsafe.Pointer(&data)))
+	if hr != 0 || data == nil {
+		return nil, fmt.Errorf("hyperv console: SafeArrayAccessData failed (hresult 0x%x)", hr)
+	}
+	out := make([]byte, total)
+	copy(out, unsafe.Slice((*byte)(data), int(total)))
+	// Unlock as soon as the copy is done: the data pointer is dead after this call, and
+	// leaving a SAFEARRAY locked would keep the frame's 1.5 MB pinned for the caller's
+	// lifetime.
+	procSafeArrayUnaccessData.Call(uintptr(unsafe.Pointer(conv.Array)))
+	return out, nil
+}
+
 // variantByteArray extracts a WMI uint8[] out-parameter (a SAFEARRAY VARIANT) into a
 // Go byte slice. GetVirtualSystemThumbnailImage returns the framebuffer this way.
 //
@@ -815,6 +871,17 @@ func variantByteArray(v *ole.VARIANT) ([]byte, error) {
 	if arr == nil {
 		return nil, fmt.Errorf("hyperv console: thumbnail ImageData is not a SAFEARRAY")
 	}
+	// Fast path: lock the SAFEARRAY and copy its payload in one memcpy. The generic
+	// go-ole conversions walk the array ELEMENT BY ELEMENT — ToValueArray boxes each of
+	// the 1.5 million bytes of a 1024x768 frame into an interface{} behind a
+	// SafeArrayGetElement call, ToByteArray drops the boxing but keeps the 1.5 million
+	// calls. On the customer's 2-vCPU Hyper-V host that walk was a large part of the
+	// agent's CPU, and CPU there is what starves the capture itself.
+	if out, err := safeArrayBytes(arr); err == nil {
+		return out, nil
+	}
+	// Fall back to the element walk if the array could not be locked, so an unexpected
+	// SAFEARRAY shape degrades in speed rather than breaking the console.
 	vals := arr.ToValueArray()
 	out := make([]byte, 0, len(vals))
 	// WMI/COM marshals a uint8[] SAFEARRAY element-by-element; the concrete Go type of

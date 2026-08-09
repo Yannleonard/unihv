@@ -11,7 +11,6 @@ import (
 	"bytes"
 	"fmt"
 	"image"
-	"image/color"
 	"image/png"
 )
 
@@ -64,22 +63,41 @@ func rgb565ToPNG(raw []byte, width, height int) ([]byte, error) {
 		return nil, fmt.Errorf("rgb565ToPNG: short buffer (%d bytes for %dx%d)", len(raw), width, height)
 	}
 	img := image.NewRGBA(image.Rect(0, 0, width, height))
-	for y := 0; y < height; y++ {
-		for x := 0; x < width; x++ {
-			i := (y*width + x) * 2
-			px := uint16(raw[i]) | uint16(raw[i+1])<<8
-			r := uint8((px>>11)&0x1F) << 3
-			g := uint8((px>>5)&0x3F) << 2
-			b := uint8(px&0x1F) << 3
-			r |= r >> 5
-			g |= g >> 6
-			b |= b >> 5
-			img.Set(x, y, color.RGBA{R: r, G: g, B: b, A: 0xFF})
-		}
+	// Write straight into Pix rather than calling Set per pixel. Set re-derives the
+	// offset, bounds-checks the point and boxes a color.RGBA on every call — 786 432
+	// times for a single 1024x768 frame. The image is allocated at exactly width x
+	// height, so its stride is width*4 and pixel i lives at Pix[i*4:].
+	pix := img.Pix
+	for i, n := 0, width*height; i < n; i++ {
+		px := uint16(raw[2*i]) | uint16(raw[2*i+1])<<8
+		r := uint8((px>>11)&0x1F) << 3
+		g := uint8((px>>5)&0x3F) << 2
+		b := uint8(px&0x1F) << 3
+		o := i * 4
+		pix[o] = r | r>>5
+		pix[o+1] = g | g>>6
+		pix[o+2] = b | b>>5
+		pix[o+3] = 0xFF
 	}
 	var buf bytes.Buffer
-	if err := png.Encode(&buf, img); err != nil {
+	if err := consolePNGEncoder.Encode(&buf, img); err != nil {
 		return nil, err
 	}
 	return buf.Bytes(), nil
 }
+
+// consolePNGEncoder trades compression ratio for CPU, deliberately.
+//
+// This encoder runs on the CUSTOMER'S HYPER-V HOST, inside the outbound agent, for every
+// console frame. That host is a 2-vCPU machine also running the hypervisor: measured
+// there, the agent was burning 73% of a core and vmwp another 65%, leaving the parent
+// partition pegged — which slows the very GetVirtualSystemThumbnailImage call the next
+// frame depends on. png.DefaultCompression spends most of that CPU squeezing a screenshot
+// that is about to cross a private VPN, and it is the single most expensive thing the
+// agent does.
+//
+// BestSpeed still emits a valid, lossless PNG (any browser decodes it); it just runs a
+// cheaper deflate. The frames it produces are somewhat larger, which is the right trade
+// here: CPU on that host is the scarce resource, the link is not, and identical frames
+// are dropped before they ever reach the wire (server/internal/api/console.go).
+var consolePNGEncoder = png.Encoder{CompressionLevel: png.BestSpeed}
