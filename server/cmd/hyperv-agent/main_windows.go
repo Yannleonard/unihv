@@ -1306,7 +1306,18 @@ $w=[uint16]$p.width; $h=[uint16]$p.height
 $result=Invoke-CimMethod -InputObject $svc -MethodName GetVirtualSystemThumbnailImage -Arguments @{TargetSystem=$setting;WidthPixels=$w;HeightPixels=$h} -ErrorAction Stop
 if([uint32]$result.ReturnValue -ne 0){throw ('thumbnail WMI error '+$result.ReturnValue)}
 $raw=[byte[]]$result.ImageData
-if($raw.Length -ne ([int]$w*[int]$h*2)){throw 'invalid RGB565 framebuffer length'}
+# ImageData = 4-byte BIG-ENDIAN total-length prefix + width*height*2 RGB565 bytes.
+# Measured against a real Hyper-V host at every size: 1024x768 returns 1572868 bytes
+# (= w*h*2 + 4) whose first four bytes are 00 18 00 04 = 1572868, i.e. the total length
+# including the prefix; likewise 640x480 -> 614404 and 160x120 -> 38404. The WMI
+# documentation does not mention it. Comparing the length for strict equality with
+# w*h*2 therefore threw "invalid RGB565 framebuffer length" on EVERY frame and this
+# console never rendered a single image. Copy from the offset instead of reallocating
+# a multi-megabyte array per frame.
+$expected=[int]$w*[int]$h*2
+$offset=0
+if($raw.Length -eq ($expected+4)){$offset=4}
+elseif($raw.Length -ne $expected){throw ('unexpected thumbnail length '+$raw.Length+' for '+$w+'x'+$h+' (want '+$expected+', or '+($expected+4)+' with the length prefix)')}
 $bitmap=New-Object System.Drawing.Bitmap([int]$w,[int]$h,[System.Drawing.Imaging.PixelFormat]::Format16bppRgb565)
 $rect=New-Object System.Drawing.Rectangle(0,0,[int]$w,[int]$h)
 $bits=$bitmap.LockBits($rect,[System.Drawing.Imaging.ImageLockMode]::WriteOnly,[System.Drawing.Imaging.PixelFormat]::Format16bppRgb565)
@@ -1314,7 +1325,7 @@ try {
   $rowBytes=[int]$w*2
   for($y=0;$y -lt [int]$h;$y++){
     $dest=[IntPtr]::Add($bits.Scan0,$y*$bits.Stride)
-    [Runtime.InteropServices.Marshal]::Copy($raw,$y*$rowBytes,$dest,$rowBytes)
+    [Runtime.InteropServices.Marshal]::Copy($raw,$offset+$y*$rowBytes,$dest,$rowBytes)
   }
 } finally {$bitmap.UnlockBits($bits)}
 $stream=New-Object IO.MemoryStream

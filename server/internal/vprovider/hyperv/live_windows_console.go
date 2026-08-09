@@ -122,11 +122,15 @@ func (p *Provider) NativeConsoleFrame(ctx context.Context, vmID string, width, h
 	if callErr != nil {
 		return nil, callErr
 	}
-	if len(raw) < width*height*2 {
-		return nil, fmt.Errorf("hyperv console: short thumbnail buffer (%d bytes for %dx%d)", len(raw), width, height)
+	// ImageData carries a 4-byte big-endian length prefix ahead of the pixels; the old
+	// >= check accepted it and then decoded from offset 0, shifting the picture by two
+	// pixels. rgb565Payload strips it (console_pixels.go).
+	pixels, err := rgb565Payload(raw, width, height)
+	if err != nil {
+		return nil, err
 	}
 
-	png565, err := rgb565ToPNG(raw, width, height)
+	png565, err := rgb565ToPNG(pixels, width, height)
 	if err != nil {
 		return nil, fmt.Errorf("hyperv console: encode frame: %w", err)
 	}

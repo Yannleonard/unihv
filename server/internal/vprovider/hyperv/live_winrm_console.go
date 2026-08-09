@@ -181,7 +181,15 @@ $svc=Get-CimInstance -Namespace $ns -ClassName Msvm_VirtualSystemManagementServi
 $result=Invoke-CimMethod -InputObject $svc -MethodName GetVirtualSystemThumbnailImage -Arguments @{TargetSystem=$setting;WidthPixels=$w;HeightPixels=$h} -ErrorAction Stop
 if([uint32]$result.ReturnValue -ne 0){throw 'no framebuffer available (the VM may be off or saved)'}
 $raw=[byte[]]$result.ImageData
-if($raw.Length -ne ([int]$w*[int]$h*2)){throw 'invalid RGB565 framebuffer length'}
+# ImageData = 4-byte BIG-ENDIAN total-length prefix + width*height*2 RGB565 bytes.
+# Measured on a real host at every size (1024x768 -> 1572868 = w*h*2+4, header
+# 00 18 00 04 = 1572868). The previous strict equality rejected EVERY frame, so this
+# console never rendered once. Tolerate the bare form too, and copy from the offset
+# rather than reallocating a 1.5 MB array.
+$expected=[int]$w*[int]$h*2
+$offset=0
+if($raw.Length -eq ($expected+4)){$offset=4}
+elseif($raw.Length -ne $expected){throw ('unexpected thumbnail length '+$raw.Length+' for '+$w+'x'+$h+' (want '+$expected+', or '+($expected+4)+' with the length prefix)')}
 $bitmap=New-Object System.Drawing.Bitmap([int]$w,[int]$h,[System.Drawing.Imaging.PixelFormat]::Format16bppRgb565)
 $rect=New-Object System.Drawing.Rectangle(0,0,[int]$w,[int]$h)
 $bits=$bitmap.LockBits($rect,[System.Drawing.Imaging.ImageLockMode]::WriteOnly,[System.Drawing.Imaging.PixelFormat]::Format16bppRgb565)
@@ -189,7 +197,7 @@ try {
   $rowBytes=[int]$w*2
   for($y=0;$y -lt [int]$h;$y++){
     $dest=[IntPtr]::Add($bits.Scan0,$y*$bits.Stride)
-    [Runtime.InteropServices.Marshal]::Copy($raw,$y*$rowBytes,$dest,$rowBytes)
+    [Runtime.InteropServices.Marshal]::Copy($raw,$offset+$y*$rowBytes,$dest,$rowBytes)
   }
 } finally {$bitmap.UnlockBits($bits)}
 $stream=New-Object IO.MemoryStream
