@@ -12,7 +12,6 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
-	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
@@ -60,6 +59,29 @@ const maxInventoryFrameBytes = (8 << 20) - (64 << 10)
 // tighter than what the agent may send: this process runs as SYSTEM on a customer
 // host, and the size of what it is willing to buffer for a peer is part of that.
 const maxGatewayFrameBytes = 1 << 20
+
+// maxConsoleFrameBytes bounds ONE console framebuffer PNG. The frame leaves this agent
+// base64-encoded inside a JSON response, so it has to stay clear of the gateway's 8 MiB
+// WebSocket read limit (maxAgentFrame, server/internal/agentgateway/gateway.go) AFTER the
+// ~4/3 base64 expansion: 4 MiB of PNG is roughly 5.4 MiB on the wire. An oversized frame
+// is not a rendering glitch — it makes the gateway's read fail and drops the whole
+// session, the same trap maxInventoryFrameBytes exists for.
+//
+// Over the cap the frame is REFUSED with its real size in the message. It is never
+// truncated: half a PNG decodes to nothing, and a partially decoded screen would be a
+// picture of something that is not on that screen.
+const maxConsoleFrameBytes = 4 << 20
+
+// consoleCallTimeout is the deadline put on one console operation. The server side asks
+// for a frame with a 15 s deadline and for input with 10 s
+// (server/internal/vprovider/hypervagent/provider.go), so a console call that has not
+// finished by then has already lost its caller.
+//
+// It is a deadline the PROVIDER must observe, not a guarantee this agent can enforce:
+// hyperv's liveBackend.withCOM (server/internal/vprovider/hyperv/live_windows.go) runs
+// the SWbem call synchronously and never looks at ctx, so a wedged WMI call is bounded
+// by WMI, not by this value. Saying otherwise here would be a comment that lies.
+const consoleCallTimeout = 12 * time.Second
 
 var safeISOName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._ ()+-]{0,159}\.iso$`)
 var safeVMID = regexp.MustCompile(`(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
@@ -347,9 +369,27 @@ func runAgent(ctx context.Context) error {
 		return fmt.Errorf("Hyper-V health check: %w", err)
 	}
 
+	// ONE type assertion for the whole process. hyperv.NewLive returns the COM/WMI
+	// backed Provider, and on the windows build that Provider implements
+	// vprovider.NativeConsoleProvider directly
+	// (server/internal/vprovider/hyperv/live_windows_console.go): the framebuffer is
+	// Msvm_VirtualSystemManagementService.GetVirtualSystemThumbnailImage, the keys are
+	// Msvm_Keyboard.PressKey / ReleaseKey / TypeCtrlAltDel, and the pointer is
+	// Msvm_SyntheticMouse.SetAbsolutePosition / SetButtonState — the SAME WMI calls the
+	// console used to reach by spawning powershell.exe once per frame and TWICE per
+	// keystroke (press and release are separate RPCs).
+	//
+	// Measured on the customer's Windows Server 2022 host, VM "W2022": the WMI work is
+	// 135 ms for a 1024x768 thumbnail and 43 ms for a key press+release, while starting
+	// an EMPTY powershell.exe costs 536 ms and 657 ms once System.Drawing is loaded. The
+	// spawn, not Hyper-V, was the "1 to 2 seconds for a keystroke to show" the operator
+	// reported; it is gone from this path.
+	var provider vprovider.HypervisorProvider = p
+	console, _ := provider.(vprovider.NativeConsoleProvider)
+
 	backoff := time.Second
 	for ctx.Err() == nil {
-		err = connectAndServe(ctx, cfg, cert, pool, p)
+		err = connectAndServe(ctx, cfg, cert, pool, provider, console)
 		if ctx.Err() != nil {
 			return nil
 		}
@@ -367,7 +407,7 @@ func runAgent(ctx context.Context) error {
 	return nil
 }
 
-func connectAndServe(ctx context.Context, cfg agentConfig, cert tls.Certificate, pool *x509.CertPool, p vprovider.HypervisorProvider) error {
+func connectAndServe(ctx context.Context, cfg agentConfig, cert tls.Certificate, pool *x509.CertPool, p vprovider.HypervisorProvider, console vprovider.NativeConsoleProvider) error {
 	gatewayURL, err := url.Parse(cfg.GatewayURL)
 	if err != nil {
 		return err
@@ -390,7 +430,26 @@ func connectAndServe(ctx context.Context, cfg agentConfig, cert tls.Certificate,
 		defer writeMu.Unlock()
 		return wsjson.Write(writeCtx, conn, value)
 	}
+	// console.native is advertised only when the local provider really exposes the
+	// native console. It always does on this build (live_windows_console.go asserts the
+	// interface at compile time), but deriving the token from the same assertion the
+	// handlers use means the agent can never claim a console it would then refuse.
+	capabilities := []string{
+		"inventory.read", "vm.power", "vm.create", "vm.delete", "iso.cache",
+		"metrics", "vm.snapshot", "network.write", "cluster.read",
+	}
+	if console != nil {
+		capabilities = append(capabilities, "console.native")
+	}
 	if err := write(ctx, map[string]any{
+		// 0.8.0 runs the console IN THIS PROCESS: console.frame / console.key /
+		// console.mouse / console.ctrl_alt_del call the local provider's
+		// NativeConsole* methods (direct COM/WMI) instead of spawning powershell.exe
+		// per operation, and the request loop no longer serializes them behind
+		// inventory reads or a multi-minute checkpoint. The wire protocol is
+		// UNCHANGED — same methods, same params, same error codes — so an older
+		// gateway keeps working and this is a pure latency change.
+		//
 		// 0.7.0 adds the RPCs whose absence left the customer host's VM page empty:
 		//   metrics       -> metrics.get, the REAL Win32_PerfFormattedData_HyperV_*
 		//                    counters this process can already read locally
@@ -406,11 +465,8 @@ func connectAndServe(ctx context.Context, cfg agentConfig, cert tls.Certificate,
 		// frame pixels, and expands it with the guest resolution from Msvm_VideoHead.
 		// An older agent rejects the new params with a clear error rather than pointing
 		// somewhere wrong, so a version skew is visible in the logs instead of silent.
-		"type": "hello", "version": "0.7.0",
-		"capabilities": []string{
-			"inventory.read", "vm.power", "vm.create", "vm.delete", "iso.cache",
-			"console.native", "metrics", "vm.snapshot", "network.write", "cluster.read",
-		},
+		"type": "hello", "version": "0.8.0",
+		"capabilities": capabilities,
 	}); err != nil {
 		return err
 	}
@@ -418,7 +474,7 @@ func connectAndServe(ctx context.Context, cfg agentConfig, cert tls.Certificate,
 		return err
 	}
 	requestErrors := make(chan error, 1)
-	go func() { requestErrors <- serveRequests(ctx, cfg, httpClient, conn, write, p) }()
+	go func() { requestErrors <- serveRequests(ctx, cfg, httpClient, conn, write, p, console) }()
 	heartbeat := time.NewTicker(30 * time.Second)
 	inventory := time.NewTicker(60 * time.Second)
 	defer heartbeat.Stop()
@@ -486,16 +542,30 @@ func sendInventory(ctx context.Context, write func(context.Context, any) error, 
 	return write(queryCtx, json.RawMessage(payload))
 }
 
-func serveRequests(ctx context.Context, cfg agentConfig, httpClient *http.Client, conn *websocket.Conn, write func(context.Context, any) error, p vprovider.HypervisorProvider) error {
-	for {
-		var req rpcRequest
-		if err := wsjson.Read(ctx, conn, &req); err != nil {
-			return err
-		}
-		if req.Type != "request" || req.ID == "" {
-			return errors.New("invalid gateway frame")
-		}
-		result, callErr := dispatchRequest(ctx, cfg, httpClient, p, req)
+// serveRequests reads RPC requests off the mTLS session and hands each one to a lane
+// (see dispatcher). It only READS: every answer is written by the worker that ran the
+// operation, or, for a request no lane could accept, by this loop itself.
+//
+// Nothing here waits for a hypervisor call any more. That is the whole point: this loop
+// used to run each request inline, so a 135 ms framebuffer grab sat in front of the next
+// keystroke and a checkpoint (minutes) stopped the socket from being read at all.
+func serveRequests(ctx context.Context, cfg agentConfig, httpClient *http.Client, conn *websocket.Conn, write func(context.Context, any) error, p vprovider.HypervisorProvider, console vprovider.NativeConsoleProvider) error {
+	// A failure of the ANSWER path — the socket broke while responding, or the
+	// post-mutation inventory refresh failed — used to end the session by returning from
+	// this loop, because the loop was the thing doing the writing. It still ends the
+	// session: the first such failure is recorded and the connection is closed, which
+	// makes the read below fail, and the recorded cause is returned instead of the bare
+	// EOF that closing produces.
+	var failOnce sync.Once
+	failure := make(chan error, 1)
+	fail := func(err error) {
+		failOnce.Do(func() {
+			failure <- err
+			_ = conn.CloseNow()
+		})
+	}
+
+	respond := func(req rpcRequest, result any, callErr error) {
 		response := map[string]any{"type": "response", "id": req.ID}
 		if callErr != nil {
 			response["error"] = callErr.Error()
@@ -513,14 +583,191 @@ func serveRequests(ctx context.Context, cfg agentConfig, httpClient *http.Client
 		err := write(writeCtx, response)
 		cancel()
 		if err != nil {
-			return err
-		}
-		if callErr == nil && mutatesInventory(req.Method) {
-			if err := sendInventory(ctx, write, p); err != nil {
-				return fmt.Errorf("refresh inventory after %s: %w", req.Method, err)
-			}
+			fail(err)
 		}
 	}
+
+	d := newDispatcher(func(req rpcRequest) {
+		result, callErr := dispatchRequest(ctx, cfg, httpClient, p, console, req)
+		respond(req, result, callErr)
+		if callErr == nil && mutatesInventory(req.Method) {
+			if err := sendInventory(ctx, write, p); err != nil {
+				fail(fmt.Errorf("refresh inventory after %s: %w", req.Method, err))
+			}
+		}
+	})
+	defer d.stop()
+
+	for {
+		var req rpcRequest
+		if err := wsjson.Read(ctx, conn, &req); err != nil {
+			select {
+			case reason := <-failure:
+				return reason
+			default:
+			}
+			return err
+		}
+		if req.Type != "request" || req.ID == "" {
+			return errors.New("invalid gateway frame")
+		}
+		if !d.submit(req) {
+			// The lane is full, so this request was NOT attempted, and the answer says
+			// exactly that. Blocking here instead would put the head-of-line stall back.
+			//
+			// It carries NO code on purpose. codeUnavailable is the tempting one, but the
+			// gateway maps it to ErrAgentDisconnected and the API then replaces the text
+			// with "The Hyper-V agent for this provider is disconnected" (see
+			// agentUnavailableMessage in server/internal/api/vm.go) — which would be
+			// false: the agent is connected and answering, it is saturated. Uncoded, the
+			// gateway falls back to its message table, finds no match, and the operator
+			// gets a logged failure rather than a confident wrong diagnosis.
+			respond(req, nil, fmt.Errorf("this Hyper-V agent already has the maximum number of %s operations queued; the request was not attempted", laneName(req.Method)))
+		}
+	}
+}
+
+// --- request dispatch lanes -------------------------------------------------
+//
+// WHY LANES AND NOT ONE POOL. Out-of-order answers are safe: the gateway correlates a
+// response purely by its request id — Gateway.Call registers session.pending[id] and
+// handleConnect routes each "response" frame to that id's channel
+// (server/internal/agentgateway/gateway.go) — and the agent's writer is mutex-protected,
+// so several workers may answer concurrently. What is NOT safe is running console INPUT
+// concurrently: a key press and its release are two separate RPCs, and applying the
+// release first would leave the guest with a key held down forever.
+//
+// Hence three lanes, each with a fixed and small number of workers, because "concurrent"
+// on a customer host running as SYSTEM has to stay a number one can name:
+//
+//	input   1 worker  — console.key / console.mouse / console.ctrl_alt_del, kept strictly
+//	                    in arrival order for the press/release reason above.
+//	frame   2 workers — console.frame, so the PNG encoding of one frame (which happens
+//	                    OUTSIDE the provider's COM lock) overlaps the WMI grab of the next.
+//	general 4 workers — everything else: inventory reads, power, create/delete, snapshots,
+//	                    ISO cache, cluster reads. These are the multi-second to
+//	                    multi-minute operations the console must never queue behind.
+//
+// The lanes decide who waits behind whom, not how much runs at once inside Hyper-V: the
+// COM/WMI calls still serialize on liveBackend.withCOM's single mutex
+// (server/internal/vprovider/hyperv/live_windows.go), so a keystroke can still wait for
+// an inventory read to leave WMI. What it no longer waits for is a PowerShell child
+// process, a frame's PNG encoding, or the socket read loop.
+const (
+	consoleInputWorkers = 1
+	consoleFrameWorkers = 2
+	generalWorkers      = 4
+
+	// Queue depths. They are sized so that reaching them means something pathological
+	// (a flood, or a wedged WMI call holding a lane), not ordinary load: the server
+	// keeps at most ONE console input and ONE frame request in flight per console
+	// session (server/internal/api/console.go serveNativeConsole runs one input
+	// dispatcher and one capture loop per socket), and operator-driven RPCs arrive one
+	// at a time.
+	consoleInputQueue = 64
+	consoleFrameQueue = 32
+	generalQueue      = 32
+)
+
+type dispatcher struct {
+	input    chan rpcRequest
+	frame    chan rpcRequest
+	general  chan rpcRequest
+	done     chan struct{}
+	wg       sync.WaitGroup
+	stopOnce sync.Once
+}
+
+// newDispatcher starts every lane's workers. handle runs on a worker goroutine and must
+// not return until it has answered the request it was given.
+func newDispatcher(handle func(rpcRequest)) *dispatcher {
+	d := &dispatcher{
+		input:   make(chan rpcRequest, consoleInputQueue),
+		frame:   make(chan rpcRequest, consoleFrameQueue),
+		general: make(chan rpcRequest, generalQueue),
+		done:    make(chan struct{}),
+	}
+	start := func(queue chan rpcRequest, workers int) {
+		for i := 0; i < workers; i++ {
+			d.wg.Add(1)
+			go func() {
+				defer d.wg.Done()
+				for {
+					// done is checked FIRST on every iteration, so a stopped lane does
+					// not work through its backlog: once the session is over the answer
+					// can no longer be delivered, and running the operation would only
+					// touch the host on behalf of a caller that is gone. (A request
+					// already picked up by the second select when done closes still runs
+					// to completion — it was accepted while the session was live.)
+					select {
+					case <-d.done:
+						return
+					default:
+					}
+					select {
+					case <-d.done:
+						return
+					case req := <-queue:
+						handle(req)
+					}
+				}
+			}()
+		}
+	}
+	start(d.input, consoleInputWorkers)
+	start(d.frame, consoleFrameWorkers)
+	start(d.general, generalWorkers)
+	return d
+}
+
+// laneFor routes a method to its lane. An unknown method goes to the general lane and
+// is refused there by dispatchRequest, which is where every other unsupported method is
+// refused too.
+func (d *dispatcher) laneFor(method string) chan rpcRequest {
+	switch method {
+	case "console.key", "console.mouse", "console.ctrl_alt_del":
+		return d.input
+	case "console.frame":
+		return d.frame
+	}
+	return d.general
+}
+
+// laneName names a lane for the refusal message, so a saturated agent tells the operator
+// WHICH kind of work is backed up.
+func laneName(method string) string {
+	switch method {
+	case "console.key", "console.mouse", "console.ctrl_alt_del":
+		return "console input"
+	case "console.frame":
+		return "console frame"
+	}
+	return "concurrent"
+}
+
+// submit queues req on its lane, or reports false when that lane is full. It never
+// blocks: the caller is the socket read loop.
+func (d *dispatcher) submit(req rpcRequest) bool {
+	select {
+	case d.laneFor(req.Method) <- req:
+		return true
+	default:
+		return false
+	}
+}
+
+// stop ends the lanes and waits for the operations already running, so no worker
+// outlives serveRequests and the worker counts above are the real bound.
+//
+// An operation in flight is NOT interrupted: it is bounded by its own timeout (up to 5
+// minutes for a checkpoint, seconds for a console call), and killing a half-applied host
+// mutation because the control socket dropped would be worse than letting it finish.
+// connectAndServe can still return through its heartbeat before this wait completes,
+// exactly as it could before this change, so a reconnecting agent may briefly overlap
+// one previous set of workers — bounded by the same constants.
+func (d *dispatcher) stop() {
+	d.stopOnce.Do(func() { close(d.done) })
+	d.wg.Wait()
 }
 
 // mutatesInventory reports whether a SUCCESSFUL call changed something the pushed
@@ -539,7 +786,7 @@ func mutatesInventory(method string) bool {
 	return false
 }
 
-func dispatchRequest(ctx context.Context, cfg agentConfig, httpClient *http.Client, p vprovider.HypervisorProvider, req rpcRequest) (any, error) {
+func dispatchRequest(ctx context.Context, cfg agentConfig, httpClient *http.Client, p vprovider.HypervisorProvider, console vprovider.NativeConsoleProvider, req rpcRequest) (any, error) {
 	switch req.Method {
 	case "vm.power":
 		var params struct {
@@ -590,6 +837,11 @@ func dispatchRequest(ctx context.Context, cfg agentConfig, httpClient *http.Clie
 		}
 		return cacheSharedISO(ctx, cfg, httpClient, params.StorageID, params.ISO)
 	case "console.frame":
+		// Msvm_VirtualSystemManagementService.GetVirtualSystemThumbnailImage, in THIS
+		// process. The provider strips the 4-byte big-endian length prefix Hyper-V puts
+		// ahead of the RGB565 pixels and encodes the PNG itself, so the base64 hop
+		// through a powershell.exe child (657 ms of pure process start, per the
+		// measurement in runAgent) is gone.
 		var params struct {
 			VMID          string `json:"vmId"`
 			Width, Height int
@@ -597,21 +849,30 @@ func dispatchRequest(ctx context.Context, cfg agentConfig, httpClient *http.Clie
 		if json.Unmarshal(req.Params, &params) != nil || !safeVMID.MatchString(params.VMID) || params.Width < 320 || params.Width > 1280 || params.Height < 240 || params.Height > 1024 {
 			return nil, rpcInvalidParams("invalid console.frame parameters")
 		}
-		var encoded struct {
-			MIMEType string `json:"mimeType"`
-			Width    int    `json:"width"`
-			Height   int    `json:"height"`
-			Data     string `json:"data"`
+		if console == nil {
+			return nil, errNoNativeConsole()
 		}
-		if err := runConsolePowerShell(ctx, hyperVConsoleFrameScript, params, &encoded); err != nil {
+		callCtx, cancel := context.WithTimeout(ctx, consoleCallTimeout)
+		defer cancel()
+		frame, err := console.NativeConsoleFrame(callCtx, params.VMID, params.Width, params.Height)
+		if err != nil {
 			return nil, err
 		}
-		data, err := base64.StdEncoding.DecodeString(encoded.Data)
-		if err != nil || len(data) == 0 || len(data) > 1<<20 {
-			return nil, errors.New("Hyper-V returned an invalid console frame")
+		// A frame with no pixels is not a frame. It is reported as a failure rather than
+		// forwarded, because an empty image would render as a blank screen — a picture of
+		// a guest that may well be showing something.
+		if frame == nil || len(frame.Data) == 0 {
+			return nil, errors.New("Hyper-V returned an empty console frame")
 		}
-		return &vprovider.NativeConsoleFrame{MIMEType: encoded.MIMEType, Width: encoded.Width, Height: encoded.Height, Data: data}, nil
+		if len(frame.Data) > maxConsoleFrameBytes {
+			return nil, fmt.Errorf("this console frame encodes to %d bytes, over the %d bytes one agent frame may carry; ask for a smaller console size", len(frame.Data), maxConsoleFrameBytes)
+		}
+		return frame, nil
 	case "console.key":
+		// Msvm_Keyboard.PressKey / ReleaseKey. Press and release arrive as two RPCs and
+		// are executed in arrival order by the single console-input worker (see the lane
+		// comment above): running them concurrently could apply the release first and
+		// leave the guest with the key held down.
 		var params struct {
 			VMID    string `json:"vmId"`
 			KeyCode uint32 `json:"keyCode"`
@@ -620,10 +881,20 @@ func dispatchRequest(ctx context.Context, cfg agentConfig, httpClient *http.Clie
 		if json.Unmarshal(req.Params, &params) != nil || !safeVMID.MatchString(params.VMID) || params.KeyCode == 0 || params.KeyCode > 255 {
 			return nil, rpcInvalidParams("invalid console.key parameters")
 		}
-		return map[string]bool{"ok": true}, runConsolePowerShell(ctx, hyperVConsoleKeyScript, params, nil)
+		if console == nil {
+			return nil, errNoNativeConsole()
+		}
+		callCtx, cancel := context.WithTimeout(ctx, consoleCallTimeout)
+		defer cancel()
+		if err := console.NativeConsoleKey(callCtx, params.VMID, params.KeyCode, params.Down); err != nil {
+			return nil, err
+		}
+		return map[string]bool{"ok": true}, nil
 	case "console.mouse":
 		// x/y are normalized to 0..absMax (device-independent absolute pointer space),
-		// NOT frame pixels — the script expands them with the guest's real resolution.
+		// NOT frame pixels. The provider expands them with the guest's real resolution
+		// from Msvm_VideoHead before calling Msvm_SyntheticMouse.SetAbsolutePosition,
+		// which documents its arguments as guest-screen PIXELS.
 		var params struct {
 			VMID    string `json:"vmId"`
 			X       int    `json:"x"`
@@ -640,15 +911,41 @@ func dispatchRequest(ctx context.Context, cfg agentConfig, httpClient *http.Clie
 		if params.X < 0 || params.X > params.AbsMax || params.Y < 0 || params.Y > params.AbsMax {
 			return nil, rpcInvalidParams("console.mouse position out of the normalized range")
 		}
-		return map[string]bool{"ok": true}, runConsolePowerShell(ctx, hyperVConsoleMouseScript, params, nil)
+		if console == nil {
+			return nil, errNoNativeConsole()
+		}
+		callCtx, cancel := context.WithTimeout(ctx, consoleCallTimeout)
+		defer cancel()
+		// The RPC carries the CALLER's range in absMax; the provider's contract fixes it
+		// at vprovider.NativeConsoleAbsMax. They are the same value today (the server
+		// side sends that constant, see hypervagent.Provider.NativeConsoleMouse), but
+		// they are two independent definitions, so convert instead of assuming: a
+		// silently mismatched range would move the pointer somewhere the operator did
+		// not click, which is worse than a refusal.
+		x := scaleToNativeAbsMax(params.X, params.AbsMax)
+		y := scaleToNativeAbsMax(params.Y, params.AbsMax)
+		if err := console.NativeConsoleMouse(callCtx, params.VMID, x, y, params.Buttons); err != nil {
+			return nil, err
+		}
+		return map[string]bool{"ok": true}, nil
 	case "console.ctrl_alt_del":
+		// Msvm_Keyboard.TypeCtrlAltDel — the one sequence a synthetic keyboard cannot
+		// build out of individual key events.
 		var params struct {
 			VMID string `json:"vmId"`
 		}
 		if json.Unmarshal(req.Params, &params) != nil || !safeVMID.MatchString(params.VMID) {
 			return nil, rpcInvalidParams("invalid console.ctrl_alt_del parameters")
 		}
-		return map[string]bool{"ok": true}, runConsolePowerShell(ctx, hyperVConsoleCtrlAltDelScript, params, nil)
+		if console == nil {
+			return nil, errNoNativeConsole()
+		}
+		callCtx, cancel := context.WithTimeout(ctx, consoleCallTimeout)
+		defer cancel()
+		if err := console.NativeConsoleCtrlAltDel(callCtx, params.VMID); err != nil {
+			return nil, err
+		}
+		return map[string]bool{"ok": true}, nil
 
 	case "vm.get":
 		// ON-DEMAND read of ONE VM. The local provider's GetVM issues a targeted
@@ -855,6 +1152,36 @@ func dispatchRequest(ctx context.Context, cfg agentConfig, httpClient *http.Clie
 	default:
 		return nil, rpcUnsupported(fmt.Sprintf("unsupported RPC method %q", req.Method))
 	}
+}
+
+// errNoNativeConsole is what every console RPC answers when this agent's local provider
+// does not expose the native console. It cannot happen with the provider hyperv.NewLive
+// returns on this build — live_windows_console.go asserts the interface at compile time
+// — and the hello frame does not advertise console.native in that case either. It exists
+// so a future provider change degrades into a 405 the operator can read instead of a nil
+// dereference in the middle of a customer's console session.
+func errNoNativeConsole() error {
+	return rpcUnsupported("this Hyper-V agent's local provider exposes no native console (the Msvm_* framebuffer and input path)")
+}
+
+// scaleToNativeAbsMax converts a pointer coordinate expressed in 0..absMax into the
+// 0..vprovider.NativeConsoleAbsMax range the NativeConsoleProvider contract fixes.
+// Rounds to nearest so both endpoints land exactly on 0 and NativeConsoleAbsMax; the
+// arithmetic is int64 because value*65535 overflows a 32-bit int. The caller has already
+// bounded value to 0..absMax and absMax to 1..65535; the clamp is what keeps this
+// function correct on its own rather than only in that one call site.
+func scaleToNativeAbsMax(value, absMax int) int {
+	if absMax == vprovider.NativeConsoleAbsMax {
+		return value
+	}
+	scaled := (int64(value)*int64(vprovider.NativeConsoleAbsMax) + int64(absMax)/2) / int64(absMax)
+	if scaled < 0 {
+		return 0
+	}
+	if scaled > vprovider.NativeConsoleAbsMax {
+		return vprovider.NativeConsoleAbsMax
+	}
+	return int(scaled)
 }
 
 // safeMetricEntity accepts the two identifier shapes GetMetrics can resolve: a VM
@@ -1266,118 +1593,6 @@ try {
 	$out=@{ok=$false;code=$code;message=$_.Exception.Message}
 }
 $out | ConvertTo-Json -Compress -Depth 5`
-
-func runConsolePowerShell(ctx context.Context, script string, input any, output any) error {
-	payload, err := json.Marshal(input)
-	if err != nil {
-		return err
-	}
-	callCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(callCtx, "powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script)
-	cmd.Stdin = bytes.NewReader(payload)
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &stdout, &stderr
-	if err := cmd.Run(); err != nil {
-		message := strings.TrimSpace(stderr.String())
-		if message == "" {
-			message = err.Error()
-		}
-		return fmt.Errorf("native Hyper-V console failed: %s", message)
-	}
-	if output != nil {
-		if err := json.Unmarshal(stdout.Bytes(), output); err != nil {
-			return fmt.Errorf("decode native Hyper-V console response: %w", err)
-		}
-	}
-	return nil
-}
-
-const hyperVConsoleFrameScript = `$ErrorActionPreference='Stop'
-Add-Type -AssemblyName System.Drawing
-$p=[Console]::In.ReadToEnd() | ConvertFrom-Json
-$ns='root/virtualization/v2'
-$vm=Get-CimInstance -Namespace $ns -ClassName Msvm_ComputerSystem -Filter ("Name='"+$p.vmId+"'") -ErrorAction Stop
-if($null -eq $vm){throw 'VM not found'}
-$setting=Get-CimAssociatedInstance -InputObject $vm -ResultClassName Msvm_VirtualSystemSettingData -ErrorAction Stop | Where-Object {$_.VirtualSystemType -eq 'Microsoft:Hyper-V:System:Realized'} | Select-Object -First 1
-if($null -eq $setting){throw 'realized VM settings unavailable'}
-$svc=Get-CimInstance -Namespace $ns -ClassName Msvm_VirtualSystemManagementService -ErrorAction Stop | Select-Object -First 1
-$w=[uint16]$p.width; $h=[uint16]$p.height
-$result=Invoke-CimMethod -InputObject $svc -MethodName GetVirtualSystemThumbnailImage -Arguments @{TargetSystem=$setting;WidthPixels=$w;HeightPixels=$h} -ErrorAction Stop
-if([uint32]$result.ReturnValue -ne 0){throw ('thumbnail WMI error '+$result.ReturnValue)}
-$raw=[byte[]]$result.ImageData
-# ImageData = 4-byte BIG-ENDIAN total-length prefix + width*height*2 RGB565 bytes.
-# Measured against a real Hyper-V host at every size: 1024x768 returns 1572868 bytes
-# (= w*h*2 + 4) whose first four bytes are 00 18 00 04 = 1572868, i.e. the total length
-# including the prefix; likewise 640x480 -> 614404 and 160x120 -> 38404. The WMI
-# documentation does not mention it. Comparing the length for strict equality with
-# w*h*2 therefore threw "invalid RGB565 framebuffer length" on EVERY frame and this
-# console never rendered a single image. Copy from the offset instead of reallocating
-# a multi-megabyte array per frame.
-$expected=[int]$w*[int]$h*2
-$offset=0
-if($raw.Length -eq ($expected+4)){$offset=4}
-elseif($raw.Length -ne $expected){throw ('unexpected thumbnail length '+$raw.Length+' for '+$w+'x'+$h+' (want '+$expected+', or '+($expected+4)+' with the length prefix)')}
-$bitmap=New-Object System.Drawing.Bitmap([int]$w,[int]$h,[System.Drawing.Imaging.PixelFormat]::Format16bppRgb565)
-$rect=New-Object System.Drawing.Rectangle(0,0,[int]$w,[int]$h)
-$bits=$bitmap.LockBits($rect,[System.Drawing.Imaging.ImageLockMode]::WriteOnly,[System.Drawing.Imaging.PixelFormat]::Format16bppRgb565)
-try {
-  $rowBytes=[int]$w*2
-  for($y=0;$y -lt [int]$h;$y++){
-    $dest=[IntPtr]::Add($bits.Scan0,$y*$bits.Stride)
-    [Runtime.InteropServices.Marshal]::Copy($raw,$offset+$y*$rowBytes,$dest,$rowBytes)
-  }
-} finally {$bitmap.UnlockBits($bits)}
-$stream=New-Object IO.MemoryStream
-try {
-  $bitmap.Save($stream,[System.Drawing.Imaging.ImageFormat]::Png)
-  @{mimeType='image/png';width=[int]$w;height=[int]$h;data=[Convert]::ToBase64String($stream.ToArray())} | ConvertTo-Json -Compress
-} finally {$stream.Dispose();$bitmap.Dispose()}`
-
-const hyperVConsoleKeyScript = `$ErrorActionPreference='Stop'
-$p=[Console]::In.ReadToEnd() | ConvertFrom-Json
-$ns='root/virtualization/v2'
-$vm=Get-CimInstance -Namespace $ns -ClassName Msvm_ComputerSystem -Filter ("Name='"+$p.vmId+"'") -ErrorAction Stop
-$keyboard=Get-CimAssociatedInstance -InputObject $vm -ResultClassName Msvm_Keyboard -ErrorAction Stop | Select-Object -First 1
-if($null -eq $keyboard){throw 'virtual keyboard unavailable'}
-$method=if([bool]$p.down){'PressKey'}else{'ReleaseKey'}
-$r=Invoke-CimMethod -InputObject $keyboard -MethodName $method -Arguments @{keyCode=[uint32]$p.keyCode} -ErrorAction Stop
-if([uint32]$r.ReturnValue -ne 0){throw ('keyboard WMI error '+$r.ReturnValue)}`
-
-// hyperVConsoleMouseScript expects x/y normalized to 0..$p.absMax (the gateway sends
-// them that way: the console frame is a SCALED thumbnail, so its pixels are not a
-// pointer position). Msvm_SyntheticMouse.SetAbsolutePosition documents its arguments
-// as "the new position of the mouse cursor, IN PIXELS", so the normalized position is
-// expanded here using the guest's CURRENT resolution from Msvm_VideoHead.
-const hyperVConsoleMouseScript = `$ErrorActionPreference='Stop'
-$p=[Console]::In.ReadToEnd() | ConvertFrom-Json
-$ns='root/virtualization/v2'
-$vm=Get-CimInstance -Namespace $ns -ClassName Msvm_ComputerSystem -Filter ("Name='"+$p.vmId+"'") -ErrorAction Stop
-$mouse=Get-CimAssociatedInstance -InputObject $vm -ResultClassName Msvm_SyntheticMouse -ErrorAction Stop | Select-Object -First 1
-if($null -eq $mouse){throw 'synthetic mouse unavailable'}
-$head=Get-CimAssociatedInstance -InputObject $vm -ResultClassName Msvm_VideoHead -ErrorAction SilentlyContinue | Select-Object -First 1
-if($null -eq $head){$head=Get-CimInstance -Namespace $ns -ClassName Msvm_VideoHead -Filter ("SystemName='"+$p.vmId+"'") -ErrorAction SilentlyContinue | Select-Object -First 1}
-if($null -eq $head -or [uint32]$head.CurrentHorizontalResolution -eq 0 -or [uint32]$head.CurrentVerticalResolution -eq 0){throw 'guest video resolution unavailable (the VM may be off or have no display head)'}
-$absMax=[int]$p.absMax
-if($absMax -le 0){throw 'invalid absolute pointer range'}
-$sw=[int]$head.CurrentHorizontalResolution; $sh=[int]$head.CurrentVerticalResolution
-$px=[int][Math]::Round(([int]$p.x*($sw-1))/$absMax); $py=[int][Math]::Round(([int]$p.y*($sh-1))/$absMax)
-$r=Invoke-CimMethod -InputObject $mouse -MethodName SetAbsolutePosition -Arguments @{horizontalPosition=[int]$px;verticalPosition=[int]$py} -ErrorAction Stop
-if([uint32]$r.ReturnValue -ne 0){throw ('mouse position WMI error '+$r.ReturnValue)}
-for($i=1;$i -le 3;$i++){
-  $down=(([int]$p.buttons -band (1 -shl ($i-1))) -ne 0)
-  $r=Invoke-CimMethod -InputObject $mouse -MethodName SetButtonState -Arguments @{buttonIndex=[uint32]$i;isDown=$down} -ErrorAction Stop
-  if([uint32]$r.ReturnValue -ne 0){throw ('mouse button WMI error '+$r.ReturnValue)}
-}`
-
-const hyperVConsoleCtrlAltDelScript = `$ErrorActionPreference='Stop'
-$p=[Console]::In.ReadToEnd() | ConvertFrom-Json
-$ns='root/virtualization/v2'
-$vm=Get-CimInstance -Namespace $ns -ClassName Msvm_ComputerSystem -Filter ("Name='"+$p.vmId+"'") -ErrorAction Stop
-$keyboard=Get-CimAssociatedInstance -InputObject $vm -ResultClassName Msvm_Keyboard -ErrorAction Stop | Select-Object -First 1
-if($null -eq $keyboard){throw 'virtual keyboard unavailable'}
-$r=Invoke-CimMethod -InputObject $keyboard -MethodName TypeCtrlAltDel -ErrorAction Stop
-if([uint32]$r.ReturnValue -ne 0){throw ('Ctrl+Alt+Del WMI error '+$r.ReturnValue)}`
 
 func cacheSharedISO(ctx context.Context, cfg agentConfig, httpClient *http.Client, storageID string, iso vprovider.SharedISO) (*vprovider.Volume, error) {
 	if storageID != "local-1" || !safeISOName.MatchString(iso.Name) || iso.SizeBytes <= 0 || len(iso.SHA256) != 64 {

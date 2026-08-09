@@ -227,7 +227,21 @@ func newLiveBackend(computerName, username, password string) (*liveBackend, erro
 	return be, nil
 }
 
-// withCOM serializes a COM call and pins the OS thread (COM apartment requirement).
+// withCOM serializes every COM call on this backend behind one mutex.
+//
+// It does NOT pin the OS thread — an earlier comment claimed it did, and no
+// runtime.LockOSThread exists anywhere in this package. That is safe here because the
+// backend initializes COM as COINIT_MULTITHREADED (see newLiveBackend) and the local
+// SWbemServices is a free-threaded in-process object, so a call is a direct vtable
+// invocation with no apartment check, whichever goroutine's thread makes it. It matters
+// more now that the outbound agent dispatches console work from a worker pool rather than
+// a single loop. For NewLiveRemote the pointer is a DCOM proxy, where calling from a
+// thread outside the MTA is riskier — if that path ever grows beyond inventory, this is
+// where the thread pinning would belong.
+//
+// The mutex is also NOT context-aware: a WMI call that hangs is not interruptible, so
+// every context deadline layered above this path (the agent's console timeout, the API's
+// frame timeout) bounds the caller's wait, not the call itself.
 func (l *liveBackend) withCOM(fn func()) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -613,6 +627,11 @@ func (l *liveBackend) healthy() bool {
 }
 
 func (l *liveBackend) close() error {
+	// The console cache (live_windows_console.go) owns AddRef'd Msvm_* proxies for this
+	// backend. COM requires every interface pointer to be released BEFORE CoUninitialize
+	// below, so drop them first — and it is also what keeps the cache map from growing by
+	// one permanent entry per backend that was ever consoled.
+	dropConsoleCache(l)
 	l.withCOM(func() {
 		if l.svc != nil {
 			l.svc.Release()

@@ -13,6 +13,11 @@
 // This component is mounted ONLY when the Console tab is active (see
 // VirtualMachineDetail), so no socket opens in the background. It tears the
 // client + listeners down on unmount.
+//
+// `native` selects the second implementation in this file, NativeConsolePanel: the
+// agent-less Hyper-V path, where the server pushes framebuffer thumbnails as JSON over the
+// same websocket URL and we blit them into a <canvas> ourselves. That path has no guacd
+// and no RDP; everything it shows is a PNG the hypervisor really produced.
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import Guacamole, { type Client as GuacClient, type Keyboard as GuacKeyboard, type MouseState as GuacMouseState } from "guacamole-common-js";
@@ -359,37 +364,185 @@ function GuacamoleConsolePanel({ pid, vmId }: Props) {
   );
 }
 
-type NativeFrame = { type: "frame"; frame: { mimeType: string; width: number; height: number; data: string } };
+// ---------------------------------------------------------------------------
+// Native Hyper-V console: the server (serveNativeConsole in
+// server/internal/api/console.go) ticks NativeConsoleFrame — a
+// Msvm_VirtualSystemManagementService.GetVirtualSystemThumbnailImage call — and pushes each
+// thumbnail as {type:"frame",frame:{mimeType,width,height,data}} where `data` is base64 PNG.
+// Input goes back as typed {key|mouse|ctrl_alt_del} messages.
+// ---------------------------------------------------------------------------
+
+type NativeFramePayload = { mimeType: string; width: number; height: number; data: string };
+type NativeFrame = { type: "frame"; frame: NativeFramePayload };
 // `fatal` distinguishes a transient miss (VM booting / resetting / changing video mode,
 // the server keeps retrying) from the end of the session.
 type NativeError = { type: "error"; message: string; fatal?: boolean };
 
-// Pointer motion is throttled because every event costs a real hypervisor round-trip
-// (a remote PowerShell run on the WinRM path). Button transitions bypass the throttle:
-// a click must never be dropped.
-const MOUSE_MOVE_INTERVAL_MS = 60;
+// What the *picture* is doing, as opposed to what the socket is doing: "idle" = the socket
+// is open but no frame has ever been painted, "live" = frames are landing on the canvas,
+// "stalled" = frames stopped. It is only ever moved to "live" by a frame that actually
+// reached the canvas, so the indicator can never claim a stream that is not flowing.
+type StreamState = "idle" | "live" | "stalled";
+
+// Pointer motion is throttled because every event costs a real hypervisor round-trip:
+// Msvm_SyntheticMouse SetAbsolutePosition/SetButton measures ~43 ms in-process on the
+// customer's Windows Server 2022 host. The old 60 ms window was sized for the era when the
+// agent spawned powershell.exe per operation (~540 ms/event); at 43 ms a 30 ms window is
+// still roughly one event per round-trip while halving the lag of a drag. Button
+// transitions bypass the throttle entirely: a click must never be dropped.
+const MOUSE_MOVE_INTERVAL_MS = 30;
+
+// The server ticks frames every 500 ms (serveNativeConsole) and a thumbnail costs ~135 ms of
+// WMI, so ~650 ms is the normal gap. Past this, frames really have stopped and we say so
+// instead of leaving a frozen screenshot looking live.
+const STALL_AFTER_MS = 2500;
+
+// Sliding window used to report the frame rate actually observed on this canvas.
+const FPS_WINDOW_MS = 4000;
+
+// base64ToBuffer un-base64s the PNG carried in the JSON envelope. The bytes are needed as
+// bytes so they can go into a Blob for createImageBitmap; feeding a data: URL to an Image
+// instead makes the browser re-parse a several-hundred-kilobyte URL string per frame.
+function base64ToBuffer(base64: string): ArrayBuffer {
+  const binary = atob(base64);
+  const buffer = new ArrayBuffer(binary.length);
+  const bytes = new Uint8Array(buffer);
+  for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+  return buffer;
+}
+
+type DecodedFrame = { source: CanvasImageSource; release: () => void };
+
+// decodeFrame turns one wire frame into something drawImage() can blit.
+//
+// Fast path: createImageBitmap() decodes the PNG off the main thread and hands back an
+// ImageBitmap that is already in the compositor's format, so the subsequent drawImage() is a
+// synchronous blit with no further decoding. The previous path (new Image() + data: URL +
+// onload) charged a string parse, a decode and an extra event-loop turn to every frame, and
+// queued one Image per frame when they arrived faster than they decoded.
+//
+// Fallback for browsers without createImageBitmap (older Safari): the original Image path.
+// Both reject on a corrupt frame — a frame that cannot be decoded is simply not painted.
+async function decodeFrame(frame: NativeFramePayload): Promise<DecodedFrame> {
+  if (typeof createImageBitmap === "function") {
+    const blob = new Blob([base64ToBuffer(frame.data)], { type: frame.mimeType });
+    const bitmap = await createImageBitmap(blob);
+    return { source: bitmap, release: () => bitmap.close() };
+  }
+  const image = new Image();
+  const ready = new Promise<void>((resolve, reject) => {
+    image.onload = () => resolve();
+    image.onerror = () => reject(new Error(`could not decode ${frame.mimeType || "image"} frame`));
+  });
+  image.src = `data:${frame.mimeType};base64,${frame.data}`;
+  await ready;
+  return { source: image, release: () => undefined };
+}
 
 function NativeConsolePanel({ pid, vmId }: Props) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const socketRef = useRef<WebSocket | null>(null);
   const [phase, setPhase] = useState<Phase>("connecting");
+  const [stream, setStream] = useState<StreamState>("idle");
+  const [fps, setFps] = useState(0);
+  const [stalledSeconds, setStalledSeconds] = useState(0);
   const [errorMsg, setErrorMsg] = useState("");
   const [fullscreen, setFullscreen] = useState(false);
   const [attempt, setAttempt] = useState(0);
   const lastMoveRef = useRef(0);
   const lastButtonsRef = useRef(0);
+  // True once a frame has been painted, i.e. once canvas.width/height are the frame's real
+  // geometry. A blank <canvas> defaults to 300x150, so its size cannot be used to tell
+  // "no frame yet" apart from "a 300x150 frame" — and mapping a click through the wrong
+  // geometry would send the hypervisor a position the user never pointed at.
+  const paintedRef = useRef(false);
+  // Trailing-edge motion: the newest position suppressed by the throttle, plus the timer
+  // that will actually send it. Never a fabricated position — always one the pointer had.
+  const pendingMoveRef = useRef<{ x: number; y: number; buttons: number } | null>(null);
+  const moveTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
+    // One context for the life of the socket. `alpha:false` lets the compositor skip
+    // blending (the guest screen is opaque) and `desynchronized:true` allows the browser to
+    // present the blit without waiting for the next full page composite — both matter when
+    // the whole point of this change is to cut per-frame latency.
+    const ctx = canvas.getContext("2d", { alpha: false, desynchronized: true });
+    if (!ctx) {
+      setErrorMsg("This browser cannot render the console (2D canvas unavailable).");
+      setPhase("error");
+      return;
+    }
+
     setPhase("connecting");
+    setStream("idle");
+    setFps(0);
+    setStalledSeconds(0);
     setErrorMsg("");
     lastButtonsRef.current = 0;
     lastMoveRef.current = 0;
+    paintedRef.current = false;
+
+    let disposed = false;
+    // Newest-frame-wins slot. `pending` is what still has to be painted; `decoding` says a
+    // decode is already running, so frames never queue up behind a slow decode.
+    let pending: NativeFramePayload | null = null;
+    let decoding = false;
+    // Timestamps of frames that really reached the canvas, for the observed frame rate.
+    const paintedAt: number[] = [];
+    let lastPaintAt = 0;
+
+    const paint = async () => {
+      decoding = true;
+      try {
+        while (!disposed && pending) {
+          const frame = pending;
+          // Taking the slot drops any frame that arrived while the previous one decoded:
+          // a 600 ms-old screenshot painted late is worse than one never painted, and this
+          // guarantees we never draw the same frame twice or draw them out of order.
+          pending = null;
+          let decoded: DecodedFrame;
+          try {
+            decoded = await decodeFrame(frame);
+          } catch {
+            // A frame we could not decode is a frame the user never saw: say so, keep the
+            // session, and let the next good frame clear the banner.
+            setErrorMsg(`Dropped an unreadable ${frame.mimeType || "image"} frame.`);
+            continue;
+          }
+          if (disposed) {
+            decoded.release();
+            return;
+          }
+          // Assigning width/height clears the canvas and reallocates its backing store, so
+          // only touch the attributes when the frame geometry actually changed.
+          if (canvas.width !== frame.width || canvas.height !== frame.height) {
+            canvas.width = frame.width;
+            canvas.height = frame.height;
+          }
+          ctx.drawImage(decoded.source, 0, 0);
+          decoded.release();
+          paintedRef.current = true;
+          const now = performance.now();
+          lastPaintAt = now;
+          paintedAt.push(now);
+          // Pixels are on screen — only now is the stream "live" and the banner stale.
+          setStream("live");
+          setStalledSeconds(0);
+          setErrorMsg("");
+        }
+      } finally {
+        decoding = false;
+      }
+    };
+
     const ws = new WebSocket(`${buildWsUrl(pid, vmId)}?w=1024&h=768`);
     socketRef.current = ws;
+    // The socket being open is the truth about the socket, not about the picture: the first
+    // frame is still ~650 ms away. `stream` carries the picture's truth.
     ws.onopen = () => setPhase("connected");
-    ws.onmessage = async (event) => {
+    ws.onmessage = (event) => {
       let message: NativeFrame | NativeError;
       try {
         message = JSON.parse(String(event.data));
@@ -403,24 +556,42 @@ function NativeConsolePanel({ pid, vmId }: Props) {
         if (message.fatal) setPhase("error");
         return;
       }
-      const { frame } = message;
-      const image = new Image();
-      image.onload = () => {
-        canvas.width = frame.width;
-        canvas.height = frame.height;
-        canvas.getContext("2d")?.drawImage(image, 0, 0);
-      };
-      image.src = `data:${frame.mimeType};base64,${frame.data}`;
-      // A frame arrived: whatever transient error was showing is over.
-      setErrorMsg("");
-      setPhase("connected");
+      pending = message.frame;
+      if (!decoding) void paint();
     };
     ws.onerror = () => {
       setErrorMsg("Native Hyper-V console connection failed.");
       setPhase("error");
     };
     ws.onclose = () => setPhase((current) => (current === "error" ? current : "disconnected"));
+
+    // Health tick: reports the measured rate and, when frames stop, says the picture is
+    // stale rather than leaving a frozen screenshot looking live.
+    const health = window.setInterval(() => {
+      if (disposed || lastPaintAt === 0) return; // nothing painted yet: still "idle"
+      const now = performance.now();
+      while (paintedAt.length > 0 && now - paintedAt[0] > FPS_WINDOW_MS) paintedAt.shift();
+      const silentMs = now - lastPaintAt;
+      if (silentMs > STALL_AFTER_MS) {
+        setStream("stalled");
+        setStalledSeconds(Math.round(silentMs / 1000));
+        setFps(0);
+        return;
+      }
+      const span = paintedAt.length >= 2 ? paintedAt[paintedAt.length - 1] - paintedAt[0] : 0;
+      const observed = span > 0 ? ((paintedAt.length - 1) * 1000) / span : 0;
+      // Only re-render when the displayed figure would actually change.
+      setFps((previous) => (Math.abs(previous - observed) < 0.05 ? previous : observed));
+    }, 500);
+
     return () => {
+      disposed = true;
+      window.clearInterval(health);
+      if (moveTimerRef.current !== null) {
+        window.clearTimeout(moveTimerRef.current);
+        moveTimerRef.current = null;
+      }
+      pendingMoveRef.current = null;
       socketRef.current = null;
       ws.close();
     };
@@ -446,37 +617,103 @@ function NativeConsolePanel({ pid, vmId }: Props) {
       F1: 112, F2: 113, F3: 114, F4: 115, F5: 116, F6: 117, F7: 118, F8: 119,
       F9: 120, F10: 121, F11: 122, F12: 123 } as Record<string, number>)[event.key] ?? 0;
   };
+  // Keys are sent the instant the DOM event fires — no debounce, no waiting for a frame to
+  // come back — because the wire cost of one Msvm_Keyboard PressKey/ReleaseKey is ~43 ms and
+  // any UI-side wait would now be the dominant term in how fast a character appears.
   const key = (event: React.KeyboardEvent<HTMLCanvasElement>, down: boolean) => {
     const keyCode = toVirtualKey(event);
-    if (keyCode) {
-      event.preventDefault();
-      send({ type: "key", keyCode, down });
-    }
+    if (!keyCode) return; // unmapped key: leave it to the browser rather than half-send it
+    event.preventDefault();
+    // The guest keyboard stays pressed between our PressKey and ReleaseKey, so Windows
+    // generates its own auto-repeat. Forwarding the browser's repeated keydowns would spend
+    // one hypervisor round-trip per repeat and push the eventual key-up behind all of them.
+    if (down && event.repeat) return;
+    send({ type: "key", keyCode, down });
   };
+
+  // flushPendingMove sends the most recent position the throttle suppressed, so the pointer
+  // never comes to rest on a stale pixel just because the last move of a gesture fell inside
+  // the throttle window.
+  const flushPendingMove = () => {
+    moveTimerRef.current = null;
+    const move = pendingMoveRef.current;
+    pendingMoveRef.current = null;
+    if (!move) return;
+    lastMoveRef.current = Date.now();
+    send({ type: "mouse", ...move });
+  };
+
   const mouse = (event: React.MouseEvent<HTMLCanvasElement>) => {
     const canvas = canvasRef.current;
-    // No frame yet -> no coordinate space to map into; nothing meaningful to send.
-    if (!canvas || canvas.width === 0 || canvas.height === 0) return;
+    // No frame painted yet -> no real coordinate space to map into; nothing meaningful to send.
+    if (!canvas || !paintedRef.current) return;
     // MouseEvent.buttons already encodes bit0=left, bit1=right, bit2=middle — the same
     // order as Msvm_SyntheticMouse's 1-based ButtonIndex (1=left, 2=right, 3=middle),
     // so it travels as-is. (An earlier revision re-mapped it and swapped middle/right.)
     const buttons = event.buttons & 7;
     const buttonsChanged = buttons !== lastButtonsRef.current;
-    const now = Date.now();
-    // Throttle pure motion; never throttle a press or a release.
-    if (!buttonsChanged && now - lastMoveRef.current < MOUSE_MOVE_INTERVAL_MS) return;
-    lastButtonsRef.current = buttons;
-    lastMoveRef.current = now;
     const rect = canvas.getBoundingClientRect();
     const x = Math.max(0, Math.min(canvas.width - 1, Math.round(((event.clientX - rect.left) * canvas.width) / rect.width)));
     const y = Math.max(0, Math.min(canvas.height - 1, Math.round(((event.clientY - rect.top) * canvas.height) / rect.height)));
+    const now = Date.now();
+    const sinceLast = now - lastMoveRef.current;
+    // Throttle pure motion; never throttle a press or a release.
+    if (!buttonsChanged && sinceLast < MOUSE_MOVE_INTERVAL_MS) {
+      pendingMoveRef.current = { x, y, buttons };
+      if (moveTimerRef.current === null) {
+        moveTimerRef.current = window.setTimeout(flushPendingMove, MOUSE_MOVE_INTERVAL_MS - sinceLast);
+      }
+      return;
+    }
+    // A press, a release or a move past the window supersedes anything still queued: it
+    // already carries the newest position.
+    pendingMoveRef.current = null;
+    if (moveTimerRef.current !== null) {
+      window.clearTimeout(moveTimerRef.current);
+      moveTimerRef.current = null;
+    }
+    lastButtonsRef.current = buttons;
+    lastMoveRef.current = now;
     send({ type: "mouse", x, y, buttons });
   };
+
+  // Status shown in the header. Everything below "connected" describes the socket; once the
+  // socket is up the label describes the picture, and "Live" is reached only by frames that
+  // were painted (see `paint`). No indicator here is driven by anything else.
+  const live = phase === "connected" && stream === "live";
+  const statusLabel =
+    phase === "connecting"
+      ? "Connecting…"
+      : phase === "error"
+        ? "Error"
+        : phase === "disconnected"
+          ? "Disconnected"
+          : stream === "idle"
+            ? "Waiting for first frame…"
+            : stream === "stalled"
+              ? `Stalled — no frame for ${stalledSeconds}s`
+              : `Live · ${fps.toFixed(1)} fps`;
+  const statusColor = live
+    ? "var(--success, #13A688)"
+    : phase === "error"
+      ? "var(--danger, #E5484D)"
+      : phase === "connected" && stream === "stalled"
+        ? "var(--warning, #E08A00)"
+        : "var(--text-muted, #7C93AC)";
 
   return (
     <div className="card" style={fullscreen ? { position: "fixed", inset: 0, zIndex: 1000, background: "#000" } : { overflow: "hidden" }}>
       <div className="card-header">
-        <span className="card-title">Hyper-V native console · {phase}</span>
+        <span className="card-title row" style={{ gap: "var(--sp-2)", alignItems: "center" }}>
+          Hyper-V native console
+          <span className="text-xs" style={{ display: "inline-flex", alignItems: "center", gap: 6, color: statusColor }}>
+            <span
+              aria-hidden
+              style={{ width: 8, height: 8, borderRadius: "50%", background: statusColor, display: "inline-block" }}
+            />
+            {statusLabel}
+          </span>
+        </span>
         <div className="row" style={{ gap: "var(--sp-2)" }}>
           <ActionButton size="sm" variant="ghost" onClick={() => send({ type: "ctrl_alt_del" })}>Ctrl+Alt+Del</ActionButton>
           <ActionButton size="sm" variant="ghost" onClick={() => setFullscreen((value) => !value)}>{fullscreen ? "Exit fullscreen" : "Fullscreen"}</ActionButton>
@@ -502,7 +739,61 @@ function NativeConsolePanel({ pid, vmId }: Props) {
             {phase === "error" ? null : " — retrying…"}
           </div>
         ) : null}
-        <canvas ref={canvasRef} tabIndex={0} aria-label="Hyper-V virtual machine console" onKeyDown={(event) => key(event, true)} onKeyUp={(event) => key(event, false)} onMouseMove={mouse} onMouseDown={mouse} onMouseUp={mouse} onContextMenu={(event) => event.preventDefault()} style={{ maxWidth: "100%", maxHeight: "100%", outline: "none" }} />
+        {/* The last painted frame stays on screen while the stream is stalled — dimmed, so a
+            frozen screenshot is never mistaken for a live screen. */}
+        <canvas
+          ref={canvasRef}
+          tabIndex={0}
+          aria-label="Hyper-V virtual machine console"
+          onKeyDown={(event) => key(event, true)}
+          onKeyUp={(event) => key(event, false)}
+          onMouseMove={mouse}
+          onMouseDown={mouse}
+          onMouseUp={mouse}
+          onContextMenu={(event) => event.preventDefault()}
+          style={{
+            maxWidth: "100%",
+            maxHeight: "100%",
+            outline: "none",
+            opacity: phase === "connected" && stream === "stalled" ? 0.45 : 1,
+            transition: "opacity 120ms linear",
+          }}
+        />
+
+        {phase !== "connected" || stream === "idle" ? (
+          <div
+            style={{
+              position: "absolute",
+              inset: 0,
+              display: "flex",
+              flexDirection: "column",
+              alignItems: "center",
+              justifyContent: "center",
+              gap: "var(--sp-3)",
+              color: "var(--text-primary, #E6EEF6)",
+              background: "rgba(6,19,32,0.72)",
+              textAlign: "center",
+              padding: "var(--sp-4)",
+              zIndex: 2,
+            }}
+          >
+            {phase === "connecting" ? (
+              <span className="text-sm muted">Opening native console…</span>
+            ) : phase === "connected" ? (
+              <span className="text-sm muted">Waiting for the first frame from the hypervisor…</span>
+            ) : (
+              <>
+                <span className="text-sm muted">
+                  {phase === "error" ? "Console stopped." : "Console disconnected."}
+                </span>
+                <ActionButton size="sm" variant="primary" onClick={() => setAttempt((value) => value + 1)}>
+                  <IconRefresh size={14} />
+                  Reconnect
+                </ActionButton>
+              </>
+            )}
+          </div>
+        ) : null}
       </div>
     </div>
   );

@@ -27,6 +27,9 @@ package hyperv
 import (
 	"context"
 	"fmt"
+	"strings"
+	"sync"
+	"time"
 
 	ole "github.com/go-ole/go-ole"
 	"github.com/go-ole/go-ole/oleutil"
@@ -39,9 +42,388 @@ import (
 // API's type assertion + cap gate route only live Hyper-V through this path.)
 var _ vp.NativeConsoleProvider = (*Provider)(nil)
 
+// --- console handle cache ---
+//
+// A console session is a LOOP: the handler asks for a frame several times a second and
+// issues one WMI call per keystroke (two per typed character: press + release) and per
+// pointer move. On the customer's Windows Server 2022 host the only irreducible cost in
+// that loop is GetVirtualSystemThumbnailImage itself, measured at ~135 ms for a
+// 1024x768 thumbnail. Everything AROUND it was pure re-resolution work, redone on every
+// single operation:
+//
+//	getVM                  -> Msvm_ComputerSystem + the full per-VM scan (10+ queries:
+//	                          setting data, processor/memory/storage/NIC associators,
+//	                          Msvm_KvpExchangeComponent, ...)
+//	vmSettingsData         -> Msvm_VirtualSystemSettingData          (1 query)
+//	mgmtService            -> Msvm_VirtualSystemManagementService    (1 query)
+//	assocDevice            -> Msvm_ComputerSystem + ASSOCIATORS OF   (2 queries)
+//	videoResolutionLocked  -> Msvm_VideoHead                         (1 query)
+//
+// Those resolutions are stable for the life of a console session, so they are cached
+// per (backend, VM) here. What is NOT cached is the framebuffer: every frame is a fresh
+// GetVirtualSystemThumbnailImage capture. This cache removes lookups around the capture,
+// never a pixel — a frame that could not be captured is still an error, never a replay
+// of the previous one.
+//
+// Staleness is handled two ways, because a VM can be restarted, destroyed and re-created,
+// or have its devices changed under us:
+//
+//  1. a short TTL bounds how long any cached value can be wrong, and
+//  2. a WMI call that fails AT THE COM LEVEL drops the handles it used, so the next call
+//     re-resolves from WMI instead of retrying a dead object.
+
+const (
+	// consoleHandleTTL bounds the reuse of a resolved console handle. Short enough that a
+	// VM which was re-created, or whose devices changed, is picked up within a handful of
+	// frames; long enough that a 2-10 fps loop re-resolves once every few hundred
+	// operations instead of on every one.
+	consoleHandleTTL = 15 * time.Second
+
+	// consoleVideoTTL bounds the cached guest screen size (Msvm_VideoHead). It is much
+	// shorter than consoleHandleTTL because the guest can change its display mode at any
+	// moment and this value is what SCALES the operator's click onto the guest screen: a
+	// stale value puts the pointer in the wrong place. Two seconds stops a stream of
+	// pointer moves from re-querying Msvm_VideoHead for every move, while keeping the
+	// mis-scaling window after a guest mode change down to a blink.
+	consoleVideoTTL = 2 * time.Second
+)
+
+// cachedCOM is one cached COM object and the instant it was resolved. The cache owns
+// exactly ONE reference to obj; a borrower takes its own with AddRef and Releases it when
+// done, so evicting a handle can never free an object a call is still using.
+type cachedCOM struct {
+	obj *ole.IDispatch
+	at  time.Time
+}
+
+// consoleVMHandles is everything the console path resolves for ONE VM.
+type consoleVMHandles struct {
+	// guid is the authoritative Msvm_ComputerSystem.Name that getVM resolved — and the
+	// proof the VM existed at guidAt. "" means "not resolved yet / expired".
+	guid   string
+	guidAt time.Time
+
+	// settingsPath is the __PATH of the VM's realized Msvm_VirtualSystemSettingData, the
+	// REF in-param of GetVirtualSystemThumbnailImage. A plain string: no COM reference.
+	settingsPath string
+	settingsAt   time.Time
+
+	// devices holds the VM's input devices keyed by WMI class name: "Msvm_Keyboard" and
+	// "Msvm_SyntheticMouse".
+	devices map[string]*cachedCOM
+
+	// videoW/videoH is the guest's screen size read from Msvm_VideoHead.
+	videoW, videoH int
+	videoAt        time.Time
+}
+
+// consoleCache is one liveBackend's console cache. Its mutex is a LEAF lock: everything
+// done under it touches Go memory and COM AddRef/Release only — never another lock, never
+// a WMI round trip — so it can be taken both inside and outside the backend's COM lock
+// with no ordering hazard.
+type consoleCache struct {
+	mu sync.Mutex
+
+	// svc is the host's single Msvm_VirtualSystemManagementService (per host, not per VM).
+	svc cachedCOM
+
+	vms map[string]*consoleVMHandles
+}
+
+// consoleCaches maps a live backend to its console cache, keyed by the backend pointer.
+// Two mechanisms bound it, and BOTH are needed:
+//   - sweep releases handles that aged past their TTL, but it only runs when a new console
+//     operation arrives on that same backend — it can do nothing for an idle backend;
+//   - dropConsoleCache, called from liveBackend.close(), removes the entry and releases
+//     what it still holds, which is also what satisfies COM's "release every pointer
+//     before CoUninitialize" rule.
+var (
+	consoleCachesMu sync.Mutex
+	consoleCaches   = map[*liveBackend]*consoleCache{}
+)
+
+func (l *liveBackend) consoleCache() *consoleCache {
+	consoleCachesMu.Lock()
+	defer consoleCachesMu.Unlock()
+	c := consoleCaches[l]
+	if c == nil {
+		c = &consoleCache{vms: map[string]*consoleVMHandles{}}
+		consoleCaches[l] = c
+	}
+	return c
+}
+
+// dropConsoleCache removes a backend's console cache and releases every COM reference it
+// still owns. liveBackend.close() MUST call it before CoUninitialize: COM requires all
+// interface pointers to be released first, and this cache holds AddRef'd
+// Msvm_VirtualSystemManagementService / Msvm_Keyboard / Msvm_SyntheticMouse proxies.
+//
+// It also bounds the map itself. sweep() only ever runs when a NEW console operation
+// arrives on the SAME backend, so a backend that is consoled once and then goes idle — or
+// is closed — would keep both its entry and those proxies forever. That is invisible on
+// the outbound agent (one backend for the process lifetime) but accumulates on a
+// Windows-hosted server, where a hypervisor connection can be rebuilt many times.
+func dropConsoleCache(l *liveBackend) {
+	consoleCachesMu.Lock()
+	c := consoleCaches[l]
+	delete(consoleCaches, l)
+	consoleCachesMu.Unlock()
+	if c == nil {
+		return
+	}
+	// Collect under the cache lock, release outside it: Release is a COM call and the
+	// cache mutex is documented as a leaf lock.
+	var stale []*ole.IDispatch
+	c.mu.Lock()
+	if c.svc.obj != nil {
+		stale = append(stale, c.svc.obj)
+		c.svc = cachedCOM{}
+	}
+	for _, e := range c.vms {
+		for _, d := range e.devices {
+			if d != nil && d.obj != nil {
+				stale = append(stale, d.obj)
+			}
+		}
+		e.devices = nil
+	}
+	c.vms = map[string]*consoleVMHandles{}
+	c.mu.Unlock()
+	for _, o := range stale {
+		o.Release()
+	}
+}
+
+// consoleKey normalizes a VM id into a cache key. WQL's '=' is case-INsensitive, so
+// Msvm_ComputerSystem.Name can come back in a different case than the id we queried with;
+// lower-casing keeps the pre-resolution key (the caller's id) and the post-resolution key
+// (the WMI GUID) pointing at the same entry.
+func consoleKey(vmID string) string { return strings.ToLower(strings.TrimSpace(vmID)) }
+
+// entryLocked returns the VM's handle set, creating it on demand. Caller holds c.mu.
+func (c *consoleCache) entryLocked(vmID string) *consoleVMHandles {
+	k := consoleKey(vmID)
+	e := c.vms[k]
+	if e == nil {
+		e = &consoleVMHandles{devices: map[string]*cachedCOM{}}
+		c.vms[k] = e
+	}
+	return e
+}
+
+// lookupGUID returns the cached authoritative VM GUID, or "" when absent/expired.
+func (c *consoleCache) lookupGUID(vmID string, now time.Time) string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	e := c.vms[consoleKey(vmID)]
+	if e == nil || e.guid == "" || now.Sub(e.guidAt) > consoleHandleTTL {
+		return ""
+	}
+	return e.guid
+}
+
+func (c *consoleCache) putGUID(vmID, guid string, now time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	e := c.entryLocked(vmID)
+	e.guid, e.guidAt = guid, now
+}
+
+// lookupSettingsPath returns the cached Msvm_VirtualSystemSettingData __PATH, or "".
+func (c *consoleCache) lookupSettingsPath(vmID string, now time.Time) string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	e := c.vms[consoleKey(vmID)]
+	if e == nil || e.settingsPath == "" || now.Sub(e.settingsAt) > consoleHandleTTL {
+		return ""
+	}
+	return e.settingsPath
+}
+
+func (c *consoleCache) putSettingsPath(vmID, settingsPath string, now time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	e := c.entryLocked(vmID)
+	e.settingsPath, e.settingsAt = settingsPath, now
+}
+
+func (c *consoleCache) dropSettingsPath(vmID string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if e := c.vms[consoleKey(vmID)]; e != nil {
+		e.settingsPath, e.settingsAt = "", time.Time{}
+	}
+}
+
+// borrowSvc returns the cached Msvm_VirtualSystemManagementService with a reference the
+// caller MUST Release, or nil when nothing usable is cached.
+func (c *consoleCache) borrowSvc(now time.Time) *ole.IDispatch {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.svc.obj == nil || now.Sub(c.svc.at) > consoleHandleTTL {
+		return nil
+	}
+	c.svc.obj.AddRef()
+	return c.svc.obj
+}
+
+// putSvc caches svc. The cache takes its OWN reference (AddRef), so the caller keeps and
+// releases the reference it already holds exactly as if nothing had been cached.
+func (c *consoleCache) putSvc(svc *ole.IDispatch, now time.Time) {
+	svc.AddRef()
+	c.mu.Lock()
+	old := c.svc.obj
+	c.svc = cachedCOM{obj: svc, at: now}
+	c.mu.Unlock()
+	if old != nil {
+		old.Release() // the cache's previous reference
+	}
+}
+
+// dropSvc evicts the management service and releases the cache's reference. A caller still
+// using the object keeps it alive through its own borrowed reference.
+func (c *consoleCache) dropSvc() {
+	c.mu.Lock()
+	old := c.svc.obj
+	c.svc = cachedCOM{}
+	c.mu.Unlock()
+	if old != nil {
+		old.Release()
+	}
+}
+
+// borrowDevice returns a cached device object of the given WMI class with a reference the
+// caller MUST Release, or nil when nothing usable is cached.
+func (c *consoleCache) borrowDevice(vmID, class string, now time.Time) *ole.IDispatch {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	e := c.vms[consoleKey(vmID)]
+	if e == nil {
+		return nil
+	}
+	d := e.devices[class]
+	if d == nil || d.obj == nil || now.Sub(d.at) > consoleHandleTTL {
+		return nil
+	}
+	d.obj.AddRef()
+	return d.obj
+}
+
+// putDevice caches a device object; the cache takes its own reference (see putSvc).
+func (c *consoleCache) putDevice(vmID, class string, obj *ole.IDispatch, now time.Time) {
+	obj.AddRef()
+	c.mu.Lock()
+	e := c.entryLocked(vmID)
+	old := e.devices[class]
+	e.devices[class] = &cachedCOM{obj: obj, at: now}
+	c.mu.Unlock()
+	if old != nil && old.obj != nil {
+		old.obj.Release()
+	}
+}
+
+// dropDevice evicts one device handle and releases the cache's reference to it.
+func (c *consoleCache) dropDevice(vmID, class string) {
+	c.mu.Lock()
+	var old *cachedCOM
+	if e := c.vms[consoleKey(vmID)]; e != nil {
+		old = e.devices[class]
+		delete(e.devices, class)
+	}
+	c.mu.Unlock()
+	if old != nil && old.obj != nil {
+		old.obj.Release()
+	}
+}
+
+// lookupVideo returns the cached guest screen size, or (0,0) when absent/expired.
+func (c *consoleCache) lookupVideo(vmID string, now time.Time) (int, int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	e := c.vms[consoleKey(vmID)]
+	if e == nil || e.videoW <= 0 || e.videoH <= 0 || now.Sub(e.videoAt) > consoleVideoTTL {
+		return 0, 0
+	}
+	return e.videoW, e.videoH
+}
+
+func (c *consoleCache) putVideo(vmID string, w, h int, now time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	e := c.entryLocked(vmID)
+	e.videoW, e.videoH, e.videoAt = w, h, now
+}
+
+// dropVM forgets EVERYTHING cached for one VM — identity, setting-data path, input
+// devices, screen size — and releases the cache's COM references. Used when a WMI call
+// fails at the COM level, i.e. when the cached objects themselves are the suspects.
+func (c *consoleCache) dropVM(vmID string) {
+	k := consoleKey(vmID)
+	c.mu.Lock()
+	e := c.vms[k]
+	delete(c.vms, k)
+	c.mu.Unlock()
+	if e == nil {
+		return
+	}
+	for _, d := range e.devices {
+		if d.obj != nil {
+			d.obj.Release()
+		}
+	}
+}
+
+// sweep releases every handle that has aged past its TTL and forgets VMs with nothing
+// cached left. It runs on every console entry point (consoleVMID), which is what gives the
+// COM references of a finished session back to the host instead of pinning them: a
+// keyboard, a synthetic mouse and the management service per consoled VM is small, but on
+// a host that is consoled all day it must not accumulate.
+func (c *consoleCache) sweep(now time.Time) {
+	var stale []*ole.IDispatch
+	c.mu.Lock()
+	if c.svc.obj != nil && now.Sub(c.svc.at) > consoleHandleTTL {
+		stale = append(stale, c.svc.obj)
+		c.svc = cachedCOM{}
+	}
+	for k, e := range c.vms {
+		for class, d := range e.devices {
+			if now.Sub(d.at) > consoleHandleTTL {
+				if d.obj != nil {
+					stale = append(stale, d.obj)
+				}
+				delete(e.devices, class)
+			}
+		}
+		if e.settingsPath != "" && now.Sub(e.settingsAt) > consoleHandleTTL {
+			e.settingsPath, e.settingsAt = "", time.Time{}
+		}
+		if e.guid != "" && now.Sub(e.guidAt) > consoleHandleTTL {
+			e.guid, e.guidAt = "", time.Time{}
+		}
+		if e.videoW != 0 && now.Sub(e.videoAt) > consoleVideoTTL {
+			e.videoW, e.videoH, e.videoAt = 0, 0, time.Time{}
+		}
+		if len(e.devices) == 0 && e.settingsPath == "" && e.guid == "" && e.videoW == 0 {
+			delete(c.vms, k)
+		}
+	}
+	c.mu.Unlock()
+	// Released outside the lock: Release is a COM call, and c.mu must stay a leaf.
+	for _, o := range stale {
+		o.Release()
+	}
+}
+
 // consoleVMID resolves the console target to its AUTHORITATIVE Hyper-V VM GUID and
 // checks the capability + backend gates once for every console entry point. The id is
 // additionally required to look like a GUID before it reaches a WQL filter.
+//
+// The getVM behind that resolution is the single most expensive call on the console path
+// (it runs the whole per-VM scan), so the resolved GUID is cached for consoleHandleTTL.
+// The cached GUID is ALSO the "this VM exists" answer, so a VM destroyed mid-session is
+// reported as ErrNotFound only once the entry expires; until then its first real WMI call
+// fails and the operator gets that error. Nothing is fabricated either way — no frame and
+// no input is ever reported as delivered because a cache entry was still warm.
 func (p *Provider) consoleVMID(vmID string) (*liveBackend, string, error) {
 	if !p.caps.Has(vp.CapNativeConsole) {
 		return nil, "", vp.ErrUnsupported
@@ -50,6 +432,12 @@ func (p *Provider) consoleVMID(vmID string) (*liveBackend, string, error) {
 	if !ok {
 		return nil, "", vp.ErrUnsupported
 	}
+	cache := be.consoleCache()
+	now := time.Now()
+	cache.sweep(now)
+	if guid := cache.lookupGUID(vmID, now); guid != "" {
+		return be, guid, nil
+	}
 	vm, found := be.getVM(vmID)
 	if !found {
 		return nil, "", vp.ErrNotFound
@@ -57,6 +445,7 @@ func (p *Provider) consoleVMID(vmID string) (*liveBackend, string, error) {
 	if !safeVMID.MatchString(vm.VMID) {
 		return nil, "", fmt.Errorf("hyperv console: refusing non-GUID VM id %q", vm.VMID)
 	}
+	cache.putGUID(vmID, vm.VMID, now)
 	return be, vm.VMID, nil
 }
 
@@ -65,23 +454,27 @@ func (p *Provider) consoleVMID(vmID string) (*liveBackend, string, error) {
 // returns a raw RGB565 (16-bpp little-endian) buffer of WidthPixels*HeightPixels*2
 // bytes, which we decode to RGBA and encode as PNG for the browser. Requested size is
 // clamped by the caller (320..1280 x 240..1024).
+//
+// The setting-data path and the management service come from the console cache, so a
+// steady-state frame costs ONE WMI round trip: the thumbnail itself.
 func (p *Provider) NativeConsoleFrame(ctx context.Context, vmID string, width, height int) (*vp.NativeConsoleFrame, error) {
 	be, guid, err := p.consoleVMID(vmID)
 	if err != nil {
 		return nil, err
 	}
 	vmID = guid
+	cache := be.consoleCache()
 
 	var raw []byte
 	var callErr error
 	be.withCOM(func() {
-		settings := be.vmSettingsData(vmID)
-		if settings == nil {
-			callErr = fmt.Errorf("hyperv console: no realized setting data for vm %s", vmID)
+		now := time.Now()
+		settingsPath, pathErr := be.consoleSettingsPath(cache, vmID, now)
+		if pathErr != nil {
+			callErr = pathErr
 			return
 		}
-		defer settings.Release()
-		svc := be.mgmtService()
+		svc := be.consoleMgmtService(cache, now)
 		if svc == nil {
 			callErr = fmt.Errorf("hyperv console: Msvm_VirtualSystemManagementService unavailable")
 			return
@@ -94,16 +487,18 @@ func (p *Provider) NativeConsoleFrame(ctx context.Context, vmID string, width, h
 		// Like DestroySystem's AffectedSystem, it is a REF in-param: via the late-bound
 		// SWbem IDispatch it MUST be supplied as the object's __PATH string, not as the
 		// SWbemObject itself (go-ole would marshal that as a by-value VT_DISPATCH, which
-		// WMI rejects for a reference parameter).
-		settingsPath := path(settings)
-		if settingsPath == "" {
-			callErr = fmt.Errorf("hyperv console: cannot resolve __PATH of the VM setting data for vm %s", vmID)
-			return
-		}
+		// WMI rejects for a reference parameter). That __PATH is exactly what the cache
+		// holds, which is why a cached frame needs no setting-data query at all.
 		var imageOut ole.VARIANT
 		ole.VariantInit(&imageOut)
+		defer imageOut.Clear()
 		res, err := oleutil.CallMethod(svc, "GetVirtualSystemThumbnailImage", settingsPath, width, height, &imageOut)
 		if err != nil {
+			// The call did not even reach the provider: the management service object we
+			// used is suspect (VMMS restarted, DCOM connection dropped). Drop it and the
+			// VM's handles so the next frame re-resolves everything from WMI.
+			cache.dropVM(vmID)
+			cache.dropSvc()
 			callErr = fmt.Errorf("hyperv console: GetVirtualSystemThumbnailImage: %w", err)
 			return
 		}
@@ -112,12 +507,16 @@ func (p *Provider) NativeConsoleFrame(ctx context.Context, vmID string, width, h
 		if rc != wmiCompleted {
 			// A non-zero return (commonly 32768 "Failed") means the VM has no active
 			// video surface — e.g. it is Off/Saved so there is no framebuffer to grab.
+			// It is ALSO what a setting-data path that no longer resolves looks like
+			// (VM destroyed and re-created), and the two are not distinguishable here, so
+			// the cached path is dropped: the off-VM case then pays one extra
+			// Msvm_VirtualSystemSettingData query per frame, and the re-created-VM case
+			// recovers on the very next frame instead of failing until the TTL expires.
+			cache.dropSettingsPath(vmID)
 			callErr = fmt.Errorf("hyperv console: no framebuffer available (the VM may be off or saved)")
-			imageOut.Clear()
 			return
 		}
-		raw = variantByteArray(&imageOut)
-		imageOut.Clear()
+		raw, callErr = variantByteArray(&imageOut)
 	})
 	if callErr != nil {
 		return nil, callErr
@@ -177,11 +576,80 @@ func (p *Provider) NativeConsoleCtrlAltDel(ctx context.Context, vmID string) err
 	return be.keyboardCall(guid, "TypeCtrlAltDel")
 }
 
+// --- cached resolvers (cache hit = no WMI round trip; miss = the query below) ---
+
+// consoleSettingsPath returns the __PATH of the VM's realized
+// Msvm_VirtualSystemSettingData — the REF in-param GetVirtualSystemThumbnailImage
+// expects. Cached as a STRING, so it holds no COM reference and cannot go dangling; a
+// path that stops resolving surfaces as a failed thumbnail call, which drops it. Must be
+// called under withCOM.
+func (l *liveBackend) consoleSettingsPath(c *consoleCache, vmID string, now time.Time) (string, error) {
+	if p := c.lookupSettingsPath(vmID, now); p != "" {
+		return p, nil
+	}
+	settings := l.vmSettingsData(vmID)
+	if settings == nil {
+		return "", fmt.Errorf("hyperv console: no realized setting data for vm %s", vmID)
+	}
+	defer settings.Release()
+	p := path(settings)
+	if p == "" {
+		return "", fmt.Errorf("hyperv console: cannot resolve __PATH of the VM setting data for vm %s", vmID)
+	}
+	c.putSettingsPath(vmID, p, now)
+	return p, nil
+}
+
+// consoleMgmtService returns the host's Msvm_VirtualSystemManagementService, from the
+// cache when one is warm. The caller ALWAYS Releases the returned object (on a hit it owns
+// a borrowed reference, on a miss the one mgmtService handed it). Must be called under
+// withCOM. Returns nil when the service cannot be resolved.
+func (l *liveBackend) consoleMgmtService(c *consoleCache, now time.Time) *ole.IDispatch {
+	if svc := c.borrowSvc(now); svc != nil {
+		return svc
+	}
+	svc := l.mgmtService()
+	if svc == nil {
+		return nil
+	}
+	c.putSvc(svc, now)
+	return svc
+}
+
+// consoleDevice returns the VM's device object of the given WMI class (Msvm_Keyboard,
+// Msvm_SyntheticMouse), from the cache when one is warm. Caller ALWAYS Releases. Must be
+// called under withCOM. Returns nil when the VM has no such device.
+func (l *liveBackend) consoleDevice(c *consoleCache, vmID, class string, now time.Time) *ole.IDispatch {
+	if dev := c.borrowDevice(vmID, class, now); dev != nil {
+		return dev
+	}
+	dev := l.assocDevice(vmID, class)
+	if dev == nil {
+		return nil
+	}
+	c.putDevice(vmID, class, dev, now)
+	return dev
+}
+
+// consoleVideoResolution returns the guest's current screen size, re-reading Msvm_VideoHead
+// only when the cached value is older than consoleVideoTTL. Returns (0,0) when the VM has
+// no active display head. Must be called under withCOM.
+func (l *liveBackend) consoleVideoResolution(c *consoleCache, vmID string, now time.Time) (int, int) {
+	if w, h := c.lookupVideo(vmID, now); w > 0 && h > 0 {
+		return w, h
+	}
+	w, h := l.videoResolutionLocked(vmID)
+	if w > 0 && h > 0 {
+		c.putVideo(vmID, w, h, now)
+	}
+	return w, h
+}
+
 // --- WMI helpers ---
 
 // vmSettingsData returns the VM's realized Msvm_VirtualSystemSettingData object (caller
-// releases). This is the REF argument GetVirtualSystemThumbnailImage expects. Must be
-// called under withCOM.
+// releases). This is the cache-miss path behind consoleSettingsPath. Must be called under
+// withCOM.
 func (l *liveBackend) vmSettingsData(vmID string) *ole.IDispatch {
 	objs := l.query(fmt.Sprintf(
 		"SELECT * FROM Msvm_VirtualSystemSettingData WHERE ConfigurationID='%s' AND VirtualSystemType='%s'",
@@ -197,12 +665,16 @@ func (l *liveBackend) vmSettingsData(vmID string) *ole.IDispatch {
 	return nil
 }
 
-// keyboardCall resolves the VM's associated Msvm_Keyboard and invokes a method on it
-// (PressKey/ReleaseKey with a VK code, or TypeCtrlAltDel with none).
+// keyboardCall invokes a method on the VM's associated Msvm_Keyboard (PressKey/ReleaseKey
+// with a VK code, or TypeCtrlAltDel with none). The keyboard object comes from the console
+// cache: typing a character is press+release, and re-running the two-query ASSOCIATORS OF
+// resolution for each half of every character is what made a keystroke cost far more than
+// the ~43 ms the WMI call itself takes.
 func (l *liveBackend) keyboardCall(vmID, method string, args ...interface{}) error {
+	cache := l.consoleCache()
 	var callErr error
 	l.withCOM(func() {
-		kbd := l.assocDevice(vmID, "Msvm_Keyboard")
+		kbd := l.consoleDevice(cache, vmID, "Msvm_Keyboard", time.Now())
 		if kbd == nil {
 			callErr = fmt.Errorf("hyperv console: no synthetic keyboard on vm %s (guest may lack integration services)", vmID)
 			return
@@ -210,6 +682,11 @@ func (l *liveBackend) keyboardCall(vmID, method string, args ...interface{}) err
 		defer kbd.Release()
 		res, err := oleutil.CallMethod(kbd, method, args...)
 		if err != nil {
+			// The object did not answer at all — it may be a keyboard whose VM has gone
+			// away. Evict it so the next key re-resolves instead of retrying a dead handle.
+			// A non-zero ReturnValue below is NOT an eviction: that is a live keyboard
+			// refusing the input, and dropping it would re-query WMI for every keystroke.
+			cache.dropDevice(vmID, "Msvm_Keyboard")
 			callErr = fmt.Errorf("hyperv console: Msvm_Keyboard.%s: %w", method, err)
 			return
 		}
@@ -226,20 +703,24 @@ func (l *liveBackend) keyboardCall(vmID, method string, args ...interface{}) err
 // x/y arrive normalized to 0..vp.NativeConsoleAbsMax and are expanded to the guest's
 // CURRENT screen pixels, because SetAbsolutePosition takes guest-screen pixels ("the
 // new position of the mouse cursor, in pixels" per the root\virtualization\v2 MOF)
-// while the frame the operator clicks on is a scaled thumbnail.
+// while the frame the operator clicks on is a scaled thumbnail. Both the device and the
+// screen size come from the console cache so a stream of pointer moves issues only the
+// four Msvm_SyntheticMouse method calls, not three lookup queries on top of them.
 func (l *liveBackend) mouseInput(vmID string, x, y int, buttons uint8) error {
+	cache := l.consoleCache()
 	var callErr error
 	l.withCOM(func() {
+		now := time.Now()
 		// The class is Msvm_SyntheticMouse; there is no Msvm_Mouse in
 		// root\virtualization\v2 (an earlier revision looked up that non-existent class
 		// and therefore reported "no synthetic mouse" for every guest).
-		ms := l.assocDevice(vmID, "Msvm_SyntheticMouse")
+		ms := l.consoleDevice(cache, vmID, "Msvm_SyntheticMouse", now)
 		if ms == nil {
 			callErr = fmt.Errorf("hyperv console: no synthetic mouse on vm %s (absolute pointer needs Gen2/integration services)", vmID)
 			return
 		}
 		defer ms.Release()
-		sw, sh := l.videoResolutionLocked(vmID)
+		sw, sh := l.consoleVideoResolution(cache, vmID, now)
 		if sw <= 0 || sh <= 0 {
 			callErr = fmt.Errorf("hyperv console: guest video resolution unavailable for vm %s (the VM may be off or have no display head)", vmID)
 			return
@@ -248,6 +729,7 @@ func (l *liveBackend) mouseInput(vmID string, x, y int, buttons uint8) error {
 		py := y * (sh - 1) / vp.NativeConsoleAbsMax
 		res, err := oleutil.CallMethod(ms, "SetAbsolutePosition", px, py)
 		if err != nil {
+			cache.dropDevice(vmID, "Msvm_SyntheticMouse")
 			callErr = fmt.Errorf("hyperv console: Msvm_SyntheticMouse.SetAbsolutePosition: %w", err)
 			return
 		}
@@ -259,6 +741,7 @@ func (l *liveBackend) mouseInput(vmID string, x, y int, buttons uint8) error {
 			down := buttons&(1<<(i-1)) != 0
 			resB, err := oleutil.CallMethod(ms, "SetButtonState", i, down)
 			if err != nil {
+				cache.dropDevice(vmID, "Msvm_SyntheticMouse")
 				callErr = fmt.Errorf("hyperv console: Msvm_SyntheticMouse.SetButtonState(%d): %w", i, err)
 				return
 			}
@@ -270,7 +753,8 @@ func (l *liveBackend) mouseInput(vmID string, x, y int, buttons uint8) error {
 
 // videoResolutionLocked reads the guest's current screen size from Msvm_VideoHead
 // (CurrentHorizontalResolution / CurrentVerticalResolution). Returns (0,0) when the VM
-// has no active display head — e.g. it is off or saved. Must be called under withCOM.
+// has no active display head — e.g. it is off or saved. This is the cache-miss path
+// behind consoleVideoResolution. Must be called under withCOM.
 func (l *liveBackend) videoResolutionLocked(vmID string) (int, int) {
 	var w, h int
 	for _, o := range l.query(fmt.Sprintf(
@@ -286,8 +770,9 @@ func (l *liveBackend) videoResolutionLocked(vmID string) (int, int) {
 }
 
 // assocDevice returns a device object of the given class (e.g. Msvm_Keyboard,
-// Msvm_Mouse) associated with the VM's Msvm_ComputerSystem via
-// Msvm_SystemDevice. Must be called under withCOM. Caller releases.
+// Msvm_SyntheticMouse) associated with the VM's Msvm_ComputerSystem via
+// Msvm_SystemDevice. This is the cache-miss path behind consoleDevice. Must be called
+// under withCOM. Caller releases.
 func (l *liveBackend) assocDevice(vmID, class string) *ole.IDispatch {
 	var vmPath string
 	for _, o := range l.query(fmt.Sprintf("SELECT * FROM Msvm_ComputerSystem WHERE Name='%s'", wqlEscape(vmID))) {
@@ -320,17 +805,22 @@ func (l *liveBackend) assocDevice(vmID, class string) *ole.IDispatch {
 
 // variantByteArray extracts a WMI uint8[] out-parameter (a SAFEARRAY VARIANT) into a
 // Go byte slice. GetVirtualSystemThumbnailImage returns the framebuffer this way.
-func variantByteArray(v *ole.VARIANT) []byte {
+//
+// An element go-ole decodes to none of the integer types below is an ERROR, not a zero:
+// substituting 0 would paint a black pixel byte the hypervisor never sent, and a whole
+// frame of them is a plausible-looking black screen — the single worst failure mode for a
+// console, because it is indistinguishable from a guest whose display is off.
+func variantByteArray(v *ole.VARIANT) ([]byte, error) {
 	arr := v.ToArray()
 	if arr == nil {
-		return nil
+		return nil, fmt.Errorf("hyperv console: thumbnail ImageData is not a SAFEARRAY")
 	}
 	vals := arr.ToValueArray()
 	out := make([]byte, 0, len(vals))
 	// WMI/COM marshals a uint8[] SAFEARRAY element-by-element; the concrete Go type of
 	// each element depends on go-ole's VARIANT decoding (byte==uint8, but a widened
 	// integer VARIANT can surface as int16/int32/int). Mask to the low 8 bits.
-	for _, e := range vals {
+	for i, e := range vals {
 		switch n := e.(type) {
 		case byte: // == uint8
 			out = append(out, n)
@@ -347,10 +837,10 @@ func variantByteArray(v *ole.VARIANT) []byte {
 		case int:
 			out = append(out, byte(n))
 		default:
-			out = append(out, 0)
+			return nil, fmt.Errorf("hyperv console: thumbnail element %d has unexpected type %T — refusing to substitute a pixel byte the host did not send", i, e)
 		}
 	}
-	return out
+	return out, nil
 }
 
 // rgb565ToPNG lives in console_pixels.go (build-tag-free), shared with the WinRM path.
