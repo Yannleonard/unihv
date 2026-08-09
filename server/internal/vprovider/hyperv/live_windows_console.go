@@ -483,6 +483,29 @@ func (p *Provider) NativeConsoleFrame(ctx context.Context, vmID string, width, h
 		}
 		defer svc.Release()
 
+		// Clamp the request to what the guest's video head can actually serve.
+		//
+		// GetVirtualSystemThumbnailImage refuses to magnify: measured against a real host,
+		// a guest at 640x400 answers 800x400, 1024x400 and 640x1080, but rejects 641x401,
+		// 800x600 and 1024x768 with ReturnValue 32775. The rule is that the request may
+		// exceed the guest resolution on AT MOST ONE axis. A Linux guest sitting at 640x400
+		// therefore failed every single frame while the UI asked for a fixed 1024x768, and
+		// the operator was told "the VM may be off or saved" about a VM that had been
+		// running for an hour.
+		//
+		// Clamping to the guest's own resolution satisfies the rule on both axes and is
+		// also the cheapest capture — asking for more pixels than the guest has costs time
+		// and invents nothing. The frame carries the size actually captured, and the
+		// browser sizes its canvas from that.
+		if gw, gh := be.consoleVideoResolution(cache, vmID, now); gw > 0 && gh > 0 {
+			if width > gw {
+				width = gw
+			}
+			if height > gh {
+				height = gh
+			}
+		}
+
 		// GetVirtualSystemThumbnailImage(TargetSystem REF, WidthPixels, HeightPixels,
 		//                                out ImageData uint8[])
 		// TargetSystem is the VM's Msvm_VirtualSystemSettingData (NOT its ComputerSystem).
@@ -515,7 +538,15 @@ func (p *Provider) NativeConsoleFrame(ctx context.Context, vmID string, width, h
 			// Msvm_VirtualSystemSettingData query per frame, and the re-created-VM case
 			// recovers on the very next frame instead of failing until the TTL expires.
 			cache.dropSettingsPath(vmID)
-			callErr = fmt.Errorf("hyperv console: no framebuffer available (the VM may be off or saved)")
+			// Report what Hyper-V actually said. The old text asserted "the VM may be off
+			// or saved" for every non-zero return, which sent an operator hunting a
+			// powered-off VM when the real cause was a request larger than the guest's
+			// video head on both axes (ReturnValue 32775) — on a VM that had been running
+			// for an hour. The requested size is included because it is the input most
+			// likely to be at fault.
+			gw, gh := be.consoleVideoResolution(cache, vmID, now)
+			callErr = fmt.Errorf("hyperv console: GetVirtualSystemThumbnailImage(%dx%d) returned %d (%s); guest video head reports %dx%d — the VM may be off or saved, or have no active display",
+				width, height, rc, wmiReturnText(rc), gw, gh)
 			return
 		}
 		raw, callErr = variantByteArray(&imageOut)

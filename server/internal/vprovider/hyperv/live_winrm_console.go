@@ -77,6 +77,8 @@ func (p *Provider) NativeConsoleFrame(ctx context.Context, vmID string, width, h
 		return nil, err
 	}
 	script := psConsolePreamble(guid) +
+		// $headFilter lets the frame body clamp the request to the guest's video head.
+		fmt.Sprintf("$headFilter=%s\n", psQuote("SystemName='"+wqlEscape(guid)+"'")) +
 		fmt.Sprintf("$w=[uint16]%d; $h=[uint16]%d\n", width, height) +
 		winrmConsoleFrameBody
 	out, err := be.runPS(ctx, script)
@@ -178,8 +180,18 @@ const winrmConsoleFrameBody = `Add-Type -AssemblyName System.Drawing
 $setting=Get-CimAssociatedInstance -InputObject $vm -ResultClassName Msvm_VirtualSystemSettingData -ErrorAction Stop | Where-Object {$_.VirtualSystemType -eq 'Microsoft:Hyper-V:System:Realized'} | Select-Object -First 1
 if($null -eq $setting){throw 'realized VM settings unavailable'}
 $svc=Get-CimInstance -Namespace $ns -ClassName Msvm_VirtualSystemManagementService -ErrorAction Stop | Select-Object -First 1
+# Clamp to the guest's video head: GetVirtualSystemThumbnailImage refuses to magnify.
+# Measured on a real host, a guest at 640x400 serves 800x400, 1024x400 and 640x1080 but
+# rejects 641x401, 800x600 and 1024x768 with ReturnValue 32775 — the request may exceed
+# the guest resolution on at most ONE axis. A Linux guest at 640x400 therefore failed
+# every frame while the UI asked for a fixed 1024x768.
+$head=Get-CimInstance -Namespace $ns -ClassName Msvm_VideoHead -Filter $headFilter -ErrorAction SilentlyContinue | Where-Object {$_.CurrentHorizontalResolution -gt 0} | Select-Object -First 1
+if($null -ne $head){
+  if([int]$w -gt [int]$head.CurrentHorizontalResolution){$w=[uint16]$head.CurrentHorizontalResolution}
+  if([int]$h -gt [int]$head.CurrentVerticalResolution){$h=[uint16]$head.CurrentVerticalResolution}
+}
 $result=Invoke-CimMethod -InputObject $svc -MethodName GetVirtualSystemThumbnailImage -Arguments @{TargetSystem=$setting;WidthPixels=$w;HeightPixels=$h} -ErrorAction Stop
-if([uint32]$result.ReturnValue -ne 0){throw 'no framebuffer available (the VM may be off or saved)'}
+if([uint32]$result.ReturnValue -ne 0){throw ('GetVirtualSystemThumbnailImage('+$w+'x'+$h+') returned '+$result.ReturnValue+' - the VM may be off or saved, or have no active display')}
 $raw=[byte[]]$result.ImageData
 # ImageData = 4-byte BIG-ENDIAN total-length prefix + width*height*2 RGB565 bytes.
 # Measured on a real host at every size (1024x768 -> 1572868 = w*h*2+4, header
