@@ -1226,7 +1226,7 @@ export type VMCapability =
   | "disk_qos" // Lot 5A: per-disk IOPS/bandwidth throttle (<iotune>)
   | "storage_migrate" // Lot 5A: live storage migration (DomainBlockCopy + pivot)
   | "readonly"
-  | (string & {});
+  | (string & NonNullable<unknown>);
 
 // One virtual disk attached to a VM (matches vprovider.Disk).
 export interface VMDisk {
@@ -2027,7 +2027,7 @@ export type V2VPhase =
   | "finalize"
   | "done"
   | "failed"
-  | (string & {});
+  | (string & NonNullable<unknown>);
 
 // Progress of a V2V job (GET /v2v/jobs and /v2v/jobs/{id}).
 export interface V2VProgress {
@@ -2059,6 +2059,8 @@ export interface ReplicationCycle {
   ok: boolean;
   error?: string;
   firstCycle: boolean;
+  // A cycle that succeeded but could not do everything it claims (replication.go:101).
+  warning?: string;
 }
 
 // The engine's live, observable DR state for a policy.
@@ -2068,10 +2070,22 @@ export interface ReplicationState {
   lastDurationMs: number;
   bytesTransferred: number; // cumulative
   replicaVmId?: string;
+  // What the LAST successful cycle OF THE CURRENT SERVER PROCESS wrote into the
+  // replica (replication.go:138). Failover is decided on this and never on
+  // replicaVmId, which proves only that a VM exists on the target. Read 0 as
+  // UNKNOWN, not as "empty": it is also 0 after a server restart or upgrade.
+  // Show failoverBlockedReason, not this number.
+  replicaDataBytes: number;
   lastError?: string;
   measuredRpoSeconds: number; // achieved RPO (now - lastSyncAt)
   rpoTargetSeconds: number; // policy interval
   cycleCount: number;
+  // Why a failover would be refused right now, empty exactly when one would be
+  // attempted (replication.go:152). Derived server-side on every read and returned
+  // verbatim by the 409, so the greyed button and the API say the same sentence.
+  failoverBlockedReason?: string;
+  // Policy-level truths that are not cycle failures (replication.go:155).
+  warnings?: string[];
   history: ReplicationCycle[];
 }
 
@@ -2083,7 +2097,11 @@ export interface ReplicationPolicyInput {
   targetProviderId: string;
   targetHostId?: string;
   intervalSeconds: number; // RPO target
-  retain: number;
+  // `retain` is GONE from this contract on purpose: nothing in UniHV prunes a
+  // replica, so collecting a retention count promised a guarantee no code keeps
+  // (plan wave V1, item 3). The server still tolerates the key when absent or 0,
+  // for browsers holding a cached older bundle, and refuses any non-zero value by
+  // name (api/replication.go:40).
   enabled: boolean;
 }
 
@@ -2096,7 +2114,6 @@ export interface ReplicationPolicyView {
   targetProviderId: string;
   targetHostId?: string;
   intervalSeconds: number;
-  retain: number;
   enabled: boolean;
   status: string;
   lastSyncAt?: number; // unix seconds
@@ -2132,7 +2149,7 @@ export interface VMBackup {
   disks?: VMBackupDisk[];
   guestOs?: string;
   firmware?: string;
-  status: "pending" | "completed" | "error" | (string & {});
+  status: "pending" | "completed" | "error" | (string & NonNullable<unknown>);
   error?: string;
   createdAt: number;
 }

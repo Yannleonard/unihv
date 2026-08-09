@@ -25,11 +25,12 @@
 // verified data. Accordingly:
 //
 //   - a cycle is reported as complete only when the returned Cycle says ok=true;
-//   - Failover is gated on state.replicaDataBytes > 0 — the same condition the server
-//     enforces — so the operator meets the refusal before the click, not after;
+//   - Failover is gated on state.failoverBlockedReason — the server's own decision,
+//     shown in the server's own words — so the operator meets the refusal before the
+//     click, not after, and reads the same sentence the 409 would have returned;
 //   - state.warnings / cycle.warning are rendered verbatim. They carry the truths the
-//     status badge cannot: a Retain value the engine never applies, a consistency
-//     snapshot that was skipped or could not be cleaned up;
+//     status badge cannot: a replica whose contents this process never proved, a
+//     consistency snapshot that was skipped or could not be cleaned up;
 //   - the "Retain (cycles)" input is gone. Nothing prunes replicas, so asking the
 //     operator to size a retention was collecting a preference no code reads.
 
@@ -64,23 +65,10 @@ import type {
 
 const WRITE_PERMS = ["replication.write", "*"];
 
-// The V1 replication engine added three fields that ui/src/lib/types.ts does not
-// declare yet (that file belongs to another owner):
-//   State.ReplicaDataBytes -> replicaDataBytes  (replication.go:117-120)
-//   State.Warnings         -> warnings          (replication.go:128-130)
-//   Cycle.Warning          -> warning           (replication.go:101-104)
-// They are narrowed locally rather than reached through `any`, so the day types.ts
-// carries them these two aliases collapse to their base types and can be deleted.
-type ReplState = ReplicationState & {
-  replicaDataBytes?: number;
-  warnings?: string[];
-};
-type ReplCycle = ReplicationCycle & { warning?: string };
-
-// replState is the single accessor for the extended state. Returning undefined for a
+// replState is the single accessor for the engine state. Returning undefined for a
 // policy the engine does not know keeps every caller on the same nullable shape.
-function replState(p: ReplicationPolicyView | undefined): ReplState | undefined {
-  return p?.state as ReplState | undefined;
+function replState(p: ReplicationPolicyView | undefined): ReplicationState | undefined {
+  return p?.state;
 }
 
 // replicaHasData reports whether the LAST successful cycle is known to have written
@@ -167,7 +155,7 @@ export function Replication() {
       // 200 carrying a cycle with ok=false is a FAILED cycle and is reported as one:
       // the toast must never outrank the record the History drawer will show. Same
       // guard as the backup path in useVMActions.tsx.
-      const cyc = (await api.replicationRun(p.id)) as ReplCycle;
+      const cyc = (await api.replicationRun(p.id)) as ReplicationCycle;
       if (cyc && cyc.ok === false) {
         toast.error("Replication cycle failed", cyc.error || p.name);
       } else if (cyc?.warning) {
@@ -190,7 +178,7 @@ export function Replication() {
       // only powers the replica on when the target advertises CapPowerStart
       // (replication.go:538-545); with the policy marked failed-over either way,
       // "the replica is now live" was a claim this view could not make.
-      const st = (await api.replicationFailover(failoverTarget.id)) as ReplState;
+      const st = (await api.replicationFailover(failoverTarget.id)) as ReplicationState;
       toast.warning(
         "Failover executed",
         st?.replicaVmId
@@ -264,8 +252,9 @@ export function Replication() {
       header: "Status",
       sortValue: (p) => p.status,
       // The badge alone cannot say WHY a policy is in error, and "idle" cannot say
-      // that its retention is not applied or its consistency snapshot was skipped.
-      // Both the engine's lastError and its warnings are rendered here verbatim.
+      // that its replica holds nothing this process ever verified, or that its
+      // consistency snapshot was skipped. Both the engine's lastError and its
+      // warnings are rendered here verbatim.
       cell: (p) => {
         const state = replState(p);
         const st = state?.status ?? (p.status as ReplicationStatus);
@@ -323,17 +312,25 @@ export function Replication() {
         const state = replState(p);
         const failedOver = (state?.status ?? p.status) === "failed_over";
         const hasReplica = !!(p.replicaVmId ?? state?.replicaVmId);
-        // The server refuses a failover onto a replica with 0 accounted bytes. Mirror
-        // that condition here so the button greys out with the reason instead of
-        // inviting a click that can only end in an error toast.
-        const canFailover = hasReplica && replicaHasData(p);
+        // The server decides this in exactly one place (replication.go:301
+        // failoverRefusal) and publishes the sentence as state.failoverBlockedReason,
+        // which the 409 also returns verbatim. So the greyed button SHOWS THAT
+        // SENTENCE rather than re-deriving its own: a second wording here is how an
+        // operator ends up reading one explanation on the button and a different one
+        // in the error toast — and the server's is the one that knows about cases the
+        // UI cannot see, such as a replica whose byte count was lost to a restart or
+        // an upgrade. The local fallbacks below only cover a policy the engine has no
+        // state for at all.
+        const blocked = state?.failoverBlockedReason;
+        const canFailover = !blocked && hasReplica && replicaHasData(p);
         const failoverReason = failedOver
           ? "Already failed over"
-          : !hasReplica
-            ? "No replica has been created on the target yet"
-            : !canFailover
-              ? "The replica holds no verified data (0 bytes accounted for) — failing over would present an empty VM as the recovered workload"
-              : "Power on the replica on the target";
+          : (blocked ??
+            (!hasReplica
+              ? "No replica has been created on the target yet"
+              : !canFailover
+                ? "The replica holds no verified data (0 bytes accounted for) — failing over would present an empty VM as the recovered workload"
+                : "Power on the replica on the target"));
         return (
           <div className="row" style={{ gap: "var(--sp-2)", justifyContent: "flex-end" }}>
             <ActionButton
@@ -515,17 +512,10 @@ function CreatePolicyModal({ onClose, onCreated }: { onClose: () => void; onCrea
         targetProviderId,
         targetHostId: targetHostId || undefined,
         intervalSeconds: Number(intervalSeconds),
-        // retain is DEAD SURFACE: the engine never prunes a replica, and grepping
-        // server/internal/replication for "Retain" finds only the field declaration
-        // and the warning it raises about itself (replication.go:74-85, :243-251).
-        // The "Retain (cycles)" input that used to sit next to the interval is gone,
-        // so no operator preference is being discarded here; 0 is sent because
-        // ReplicationPolicyInput.retain is a required property in ui/src/lib/types.ts
-        // (a file this change does not own). The store still coerces it to its own
-        // default of 5 (store/replication.go:92), which is why every policy carries
-        // the engine's "retain is NOT applied" warning until the field is deleted
-        // from api/replication.go:24,41,67, store/replication.go:24,92 and types.ts.
-        retain: 0,
+        // `retain` is not sent at all any more: nothing in UniHV prunes a replica, so
+        // the field is gone from ReplicationPolicyInput. The server keeps accepting an
+        // absent-or-0 key for browsers on a cached older bundle and refuses any
+        // non-zero value by name (api/replication.go:40,60).
         enabled,
       });
       toast.success("Policy created", name.trim());
@@ -625,7 +615,8 @@ function CreatePolicyModal({ onClose, onCreated }: { onClose: () => void; onCrea
           </div>
           {/* "Retain (cycles)" used to sit here. Removed 2026-08-09: nothing prunes a
               replica, so the input collected a retention guarantee no code enforces
-              (audit finding §9). See the comment on `retain: 0` in submit(). */}
+              (audit finding §9). The field is now gone from the request body too —
+              see the comment where submit() builds it. */}
           <label className="checkbox-row" style={{ paddingBottom: 8 }}>
             <input type="checkbox" checked={enabled} onChange={(e) => setEnabled(e.target.checked)} />
             <span>Enabled (schedule immediately)</span>
@@ -657,7 +648,7 @@ function HistoryModal({ policy, onClose }: { policy: ReplicationPolicyView; onCl
     initialData: policy,
   });
   const state = replState(q.data);
-  const history = ([...(state?.history ?? [])] as ReplCycle[]).reverse();
+  const history = [...(state?.history ?? [])].reverse();
   const warnings = state?.warnings ?? [];
 
   return (
@@ -673,9 +664,10 @@ function HistoryModal({ policy, onClose }: { policy: ReplicationPolicyView; onCl
           <span className="chip text-xs">in replica: {fmtBytes(state?.replicaDataBytes ?? 0)}</span>
         </div>
 
-        {/* Policy-level truths that are not cycle failures — today: a Retain value
-            the engine accepts and never applies. Server-authored text, rendered
-            verbatim so it stays correct when the engine's list changes. */}
+        {/* Policy-level truths that are not cycle failures — today: a replica this
+            server process never proved the contents of, which is also why Failover is
+            refused. Server-authored text, rendered verbatim so it stays correct when
+            the engine's list changes. */}
         {warnings.length ? (
           <div className="banner warning">
             <span style={{ color: "var(--warning)" }}>

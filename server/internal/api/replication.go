@@ -21,8 +21,24 @@ type replPolicyInput struct {
 	TargetProviderID string `json:"targetProviderId"`
 	TargetHostID     string `json:"targetHostId"`
 	IntervalSeconds  int    `json:"intervalSeconds"`
-	Retain           int    `json:"retain"`
-	Enabled          bool   `json:"enabled"`
+	// Retain is REMOVED from the contract: it is never stored, never reaches
+	// replication.Policy, and never appears in a response. Nothing in
+	// server/internal/replication prunes a replica, so collecting a retention count
+	// implied a guarantee the product cannot keep (plan wave V1, item 3).
+	//
+	// The JSON key is still DECLARED, as a pointer, for one reason: decodeJSON calls
+	// DisallowUnknownFields (server.go:149), and the shipped UI still sends
+	// "retain": 0 (ui/src/views/Replication.tsx:528) because ReplicationPolicyInput in
+	// ui/src/lib/types.ts declares the property as required. Deleting the field here
+	// would turn every "Create policy" click from that build into a 422 about an unknown
+	// field — a worse regression than the one being fixed. The pointer distinguishes
+	// absent from 0, and validate() REFUSES any non-zero value by name instead of
+	// swallowing it, so no caller can believe a retention was accepted.
+	//
+	// Delete this field (and the check in validate) once ui/src/lib/types.ts stops
+	// declaring `retain`.
+	Retain  *int `json:"retain,omitempty"`
+	Enabled bool `json:"enabled"`
 }
 
 func (in replPolicyInput) validate() error {
@@ -38,8 +54,14 @@ func (in replPolicyInput) validate() error {
 	if in.SourceProviderID == in.TargetProviderID {
 		return authz.Errorf(authz.ErrValidation, "source and target providers must differ (cross-hypervisor DR)")
 	}
-	if in.IntervalSeconds < 0 || in.Retain < 0 {
-		return authz.Errorf(authz.ErrValidation, "intervalSeconds and retain must be non-negative")
+	if in.IntervalSeconds < 0 {
+		return authz.Errorf(authz.ErrValidation, "intervalSeconds must be non-negative")
+	}
+	if in.Retain != nil && *in.Retain != 0 {
+		return authz.Errorf(authz.ErrValidation,
+			"retain is no longer accepted: nothing in UniHV prunes a replica, so a retention count would be a "+
+				"guarantee no code enforces. Omit the field (or send 0) and prune replicas on the target hypervisor "+
+				"by hand until replica pruning ships.")
 	}
 	return nil
 }
@@ -64,7 +86,7 @@ func toEnginePolicy(p *store.ReplicationPolicy) replication.Policy {
 		ID: p.ID, Name: p.Name,
 		SourceProviderID: p.SourceProviderID, SourceVMID: p.SourceVMID,
 		TargetProviderID: p.TargetProviderID, TargetHostID: p.TargetHostID,
-		IntervalSeconds: p.IntervalSeconds, Retain: p.Retain, Enabled: p.Enabled,
+		IntervalSeconds: p.IntervalSeconds, Enabled: p.Enabled,
 	}
 }
 
@@ -108,7 +130,7 @@ func (s *Server) CreateReplicationPolicy(w http.ResponseWriter, r *http.Request)
 		ID: store.NewUUID(), Name: in.Name,
 		SourceProviderID: in.SourceProviderID, SourceVMID: in.SourceVMID,
 		TargetProviderID: in.TargetProviderID, TargetHostID: in.TargetHostID,
-		IntervalSeconds: in.IntervalSeconds, Retain: in.Retain, Enabled: in.Enabled,
+		IntervalSeconds: in.IntervalSeconds, Enabled: in.Enabled,
 		Status: string(replication.StatusIdle),
 	}
 	if err := s.store.CreateReplicationPolicy(r.Context(), rec); err != nil {
@@ -138,9 +160,11 @@ func (s *Server) RunReplicationPolicy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if _, ok := s.replEng.State(id); !ok {
-		// Engine lost the policy (e.g. after a restart with persistence) — re-register.
+		// Engine lost the policy (e.g. after a restart with persistence) — re-register,
+		// with the same durable-replica handling as the boot path below.
 		if p, err := s.store.GetReplicationPolicy(r.Context(), id); err == nil {
 			s.replEng.Upsert(toEnginePolicy(p))
+			s.replEng.AdoptPersistedReplica(p.ID, p.ReplicaVMID)
 		}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
@@ -159,12 +183,14 @@ func (s *Server) RunReplicationPolicy(w http.ResponseWriter, r *http.Request) {
 
 // FailoverReplicationPolicy powers on the replica + marks the policy failed-over.
 //
-// It refuses BEFORE calling the engine when the policy's live DR state shows no
-// replica, or a replica no cycle has ever written data into. The engine refuses on
-// exactly the same condition (that is the point of the replication wave: powering
-// on an empty VM during an outage is presented as a recovered workload), but it
-// does so with a plain error that would surface as a 500. A 409 naming the state is
-// the truthful answer: the request is fine, the DR state cannot support it.
+// It refuses BEFORE calling the engine whenever the engine's live DR state says a
+// failover cannot be honoured, and it refuses with the ENGINE'S OWN SENTENCE:
+// replication.State.FailoverBlockedReason is computed by replication.failoverRefusal,
+// which is also what Engine.Failover returns. There is therefore exactly one wording of
+// the refusal across the greyed button, this 409 and the server log — an operator in an
+// outage never has to reconcile two explanations. Pre-empting the engine buys the right
+// status: the engine returns a plain error, which writeEngineError can only answer 500,
+// while the truth is a 409 — the request is fine, the DR state cannot support it.
 func (s *Server) FailoverReplicationPolicy(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
 	if _, err := s.store.GetReplicationPolicy(r.Context(), id); err != nil {
@@ -172,23 +198,20 @@ func (s *Server) FailoverReplicationPolicy(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	// Deliberately NOT re-registering an unknown policy the way RunReplicationPolicy
-	// does: Upsert schedules an enabled policy, and the reason the engine does not
-	// know this one is usually that it is already failed over (LoadReplicationPolicies
-	// skips those rows). Restarting replication as a side effect of a failover click
-	// is not something this handler gets to decide.
+	// does: Upsert schedules an enabled policy, and LoadReplicationPolicies registers
+	// every persisted row EXCEPT the ones already marked failed_over, so that is what an
+	// unknown policy means here. Restarting replication as a side effect of a failover
+	// click is not something this handler gets to decide.
 	st, known := s.replEng.State(id)
 	if !known {
 		authz.WriteError(w, r, authz.Errorf(authz.ErrConflict,
-			"Failover refused: this policy is not registered in the replication engine — it is already "+
-				"failed over, or the server restarted since its last cycle. The replica id and the byte "+
-				"accounting a failover needs are held in memory and are gone."))
+			"Failover refused: this policy is not registered in the replication engine. Every persisted policy "+
+				"is registered at startup except one already marked failed_over, so this policy has already been "+
+				"failed over and its replica is the live VM."))
 		return
 	}
-	if st.ReplicaDataBytes <= 0 {
-		authz.WriteError(w, r, authz.Errorf(authz.ErrConflict,
-			"Failover refused: no cycle of this policy has written data into a replica on the target "+
-				"(replicaDataBytes = 0), so there is nothing to power on. Powering on an empty VM would "+
-				"present it as the recovered workload."))
+	if why := st.FailoverBlockedReason; why != "" {
+		authz.WriteError(w, r, authz.Errorf(authz.ErrConflict, why))
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Minute)
@@ -204,6 +227,20 @@ func (s *Server) FailoverReplicationPolicy(w http.ResponseWriter, r *http.Reques
 // LoadReplicationPolicies registers + starts all enabled persisted policies. Called
 // once at startup AFTER hypervisor connections are loaded (so the source/target
 // providers are registered). Best-effort, mirroring LoadHypervisorConnections.
+//
+// What crosses the restart boundary is a deliberate choice, and it is the difference
+// between a truthful DR surface and a dangerous one:
+//
+//   - the policy DEFINITION is restored (toEnginePolicy);
+//   - the REPLICA REFERENCE is restored (AdoptPersistedReplica) — an existence fact,
+//     which lets the engine name the VM in its refusals and in the replica column;
+//   - the RPO stamp (last_sync_at) and the replica's byte accounting are NOT restored.
+//     Both are claims about what the replica CONTAINS, and this server only makes such a
+//     claim about a cycle it ran itself. Every build before this one recorded a replica's
+//     provisioned disk size as "bytes transferred" while the V2V pass threw the converted
+//     disk away, so a figure carried across an upgrade would authorise a failover onto an
+//     empty VM. replication.replicaUnvouchedRefusal holds the full reasoning and is the
+//     sentence the operator gets when they click Failover after an upgrade.
 func (s *Server) LoadReplicationPolicies(ctx context.Context) {
 	s.replEng.Start()
 	rows, err := s.store.ListReplicationPolicies(ctx)
@@ -216,6 +253,7 @@ func (s *Server) LoadReplicationPolicies(ctx context.Context) {
 			continue
 		}
 		s.replEng.Upsert(toEnginePolicy(p))
+		s.replEng.AdoptPersistedReplica(p.ID, p.ReplicaVMID)
 	}
 }
 

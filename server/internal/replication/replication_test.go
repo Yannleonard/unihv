@@ -121,7 +121,7 @@ func newEngine(t *testing.T) (*replication.Engine, reg, *snapProvider, replicati
 		SourceProviderID: "kvm-1", SourceVMID: "vm-1",
 		TargetProviderID: "esxi-1", TargetHostID: "host-1",
 		IntervalSeconds: 0, // 0 => no auto-ticking; we drive cycles manually
-		Retain:          3, Enabled: true,
+		Enabled:         true,
 	}
 	eng.Upsert(pol)
 	return eng, r, kvm, pol
@@ -371,7 +371,7 @@ func TestReplication_RPOAndPersistence(t *testing.T) {
 	eng.Start()
 	pol := replication.Policy{
 		ID: "pol-x", Name: "rpo", SourceProviderID: "kvm-1", SourceVMID: "vm-1",
-		TargetProviderID: "esxi-1", IntervalSeconds: 60, Retain: 2, Enabled: true,
+		TargetProviderID: "esxi-1", IntervalSeconds: 60, Enabled: true,
 	}
 	eng.Upsert(pol)
 
@@ -399,36 +399,99 @@ func TestReplication_RPOAndPersistence(t *testing.T) {
 	}
 }
 
-// TestReplication_RetainIsReportedAsUnapplied pins that the engine does not silently
-// accept a retention knob it never applies: no code in this package prunes a replica,
-// so the policy state says so out loud until pruning exists or the field is dropped
-// from the API/UI.
-func TestReplication_RetainIsReportedAsUnapplied(t *testing.T) {
+// TestReplication_FailoverAfterUpgradeExplainsItself covers the silent DR regression an
+// UPGRADE produces, which is the worst way to discover a DR gap: the durable row names a
+// replica and says the policy synced minutes ago, so the list looks healthy, and the
+// operator finds out during the outage.
+//
+// api.LoadReplicationPolicies restores the policy and the replica REFERENCE
+// (AdoptPersistedReplica) but no byte accounting, so Failover refuses. This test pins
+// that the refusal is not a bare "0 bytes": it must name the replica, name the upgrade or
+// restart as the cause, and say what to run — and the very same sentence must be
+// published in State so the UI can show it before the click.
+func TestReplication_FailoverAfterUpgradeExplainsItself(t *testing.T) {
 	kvm := sim.New("kvm-1", sim.WithKind(vp.KindKVM))
 	esxi := sim.New("esxi-1", sim.WithKind(vp.KindVMware))
 	eng := replication.New(newReg(kvm, esxi), migrate.PassthroughConverter{}, nil)
-	st := eng.Upsert(replication.Policy{
-		ID: "pol-retain", SourceProviderID: "kvm-1", SourceVMID: "vm-1",
-		TargetProviderID: "esxi-1", Retain: 7,
-	})
-	found := false
-	for _, w := range st.Warnings {
-		if strings.Contains(w, "retain=7 is NOT applied") {
-			found = true
+	eng.Start()
+	pol := replication.Policy{
+		ID: "pol-upgraded", Name: "restored after upgrade",
+		SourceProviderID: "kvm-1", SourceVMID: "vm-1", TargetProviderID: "esxi-1",
+	}
+	eng.Upsert(pol)
+	// Exactly what the boot path does for a row whose replica_vm_id is set.
+	eng.AdoptPersistedReplica(pol.ID, "vm-1-replica")
+
+	st, ok := eng.State(pol.ID)
+	if !ok {
+		t.Fatal("state missing")
+	}
+	if st.ReplicaVMID != "vm-1-replica" {
+		t.Errorf("replica reference not restored: %q — the refusal cannot name the VM", st.ReplicaVMID)
+	}
+	if st.ReplicaDataBytes != 0 {
+		t.Errorf("ReplicaDataBytes=%d: a byte count was restored across the restart, which is exactly the "+
+			"fabricated measurement this refusal exists to prevent", st.ReplicaDataBytes)
+	}
+	for _, want := range []string{"vm-1-replica", "restarted or upgraded", "Run now"} {
+		if !strings.Contains(st.FailoverBlockedReason, want) {
+			t.Errorf("FailoverBlockedReason does not mention %q: %q", want, st.FailoverBlockedReason)
 		}
 	}
-	if !found {
-		t.Errorf("policy state does not warn that retain is unapplied: %v", st.Warnings)
+	// The same sentence must reach the operator BEFORE the click, via the warning banner.
+	if len(st.Warnings) != 1 || st.Warnings[0] != st.FailoverBlockedReason {
+		t.Errorf("warnings=%v, want exactly the failover refusal — a greyed button with no reason is the bug", st.Warnings)
 	}
 
-	// A policy without a retention setting has nothing to warn about.
+	// And the engine must refuse with that same text, not a different one.
+	_, err := eng.Failover(context.Background(), pol.ID)
+	if err == nil {
+		t.Fatal("failover succeeded on a replica restored from the database with no proof of its contents")
+	}
+	if !strings.Contains(err.Error(), st.FailoverBlockedReason) {
+		t.Errorf("engine refusal %q differs from the published reason %q; the operator gets two explanations",
+			err.Error(), st.FailoverBlockedReason)
+	}
+
+	// A policy that has simply never run must NOT carry the banner: a permanent warning
+	// on every policy is how operators learn to ignore warnings.
 	st2 := eng.Upsert(replication.Policy{
-		ID: "pol-noretain", SourceProviderID: "kvm-1", SourceVMID: "vm-1",
-		TargetProviderID: "esxi-1",
+		ID: "pol-fresh", SourceProviderID: "kvm-1", SourceVMID: "vm-1", TargetProviderID: "esxi-1",
 	})
 	if len(st2.Warnings) != 0 {
-		t.Errorf("unexpected warnings on a policy without retain: %v", st2.Warnings)
+		t.Errorf("unexpected warnings on a policy that has never run: %v", st2.Warnings)
 	}
+	if st2.FailoverBlockedReason == "" {
+		t.Error("a policy with no replica must still publish why failover is unavailable")
+	}
+}
+
+// TestReplication_AdoptPersistedReplicaIsBounded covers what the restore path is allowed
+// to do. The third rule it enforces — a policy that has already PROVEN a replica in this
+// process ignores the durable row, so RunReplicationPolicy's re-registration path cannot
+// push a stale id over a measured one — cannot be exercised yet: no cycle can succeed
+// while transferredBytes returns 0 (plan wave V4). Add that case with V4; the guard is
+// `j.policy.ReplicaDataBytes <= 0` in AdoptPersistedReplica.
+func TestReplication_AdoptPersistedReplicaIsBounded(t *testing.T) {
+	eng, _, _, pol := newEngine(t)
+	// No proven cycle yet: the durable reference is taken.
+	eng.AdoptPersistedReplica(pol.ID, "stale-replica")
+	st, _ := eng.State(pol.ID)
+	if st.ReplicaVMID != "stale-replica" {
+		t.Fatalf("ReplicaVMID=%q, want the restored reference", st.ReplicaVMID)
+	}
+	// An empty id is never adopted: it would erase a known replica for nothing.
+	eng.AdoptPersistedReplica(pol.ID, "")
+	if st2, _ := eng.State(pol.ID); st2.ReplicaVMID != "stale-replica" {
+		t.Errorf("an empty persisted id cleared the replica reference: %q", st2.ReplicaVMID)
+	}
+	// Restoring a reference must not restore, or invent, a byte count.
+	if st3, _ := eng.State(pol.ID); st3.ReplicaDataBytes != 0 {
+		t.Errorf("ReplicaDataBytes=%d after adopting a reference; the restore path must carry no measurement",
+			st3.ReplicaDataBytes)
+	}
+	// An unknown policy is a no-op, not a panic.
+	eng.AdoptPersistedReplica("nope", "whatever")
 }
 
 // TestReplication_UnknownPolicy guards the lookups.

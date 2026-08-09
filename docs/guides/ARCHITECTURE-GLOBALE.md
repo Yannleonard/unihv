@@ -369,8 +369,8 @@ cycle refuse — et le moteur le dit au lieu de marquer la police « idle » ave
 | `BytesTransferred` retourne 0 et explique pourquoi. *Avant : c'était la **capacité provisionnée** du réplica — 500 Go annoncés pour une VM qui n'avait rien reçu, avec le commentaire « so RPO dashboards have a figure »* | `replication.go:446-463` |
 | **Le snapshot de cohérence source est supprimé sur tous les chemins** (succès, échec, panique), résolu **par nom** via `ListSnapshots` sous `context.WithoutCancel`. *Avant : `unihv-repl-<unix>` était créé à chaque cycle et `DeleteSnapshot` n'était appelé nulle part — 288 snapshots/jour à RPO 5 min* | `replication.go:356-392,475-509` |
 | Quand la source **ne sait pas** supprimer un snapshot (pas de `SnapshotManager` — ESXi et Xen live), le snapshot **n'est pas pris du tout** et le cycle enregistre « crash-consistent uniquement » | `replication.go:356-366` |
-| `Failover` refuse un réplica sans données : rien n'est allumé, la police n'est pas marquée `failed_over` | `replication.go:517,527-534` |
-| `Retain` **n'est appliqué par rien** et le moteur le dit désormais dans `State.Warnings` | `replication.go:240-251` |
+| `Failover` refuse un réplica sans données : rien n'est allumé, la police n'est pas marquée `failed_over`. La décision est prise **à un seul endroit**, `failoverRefusal`, et sa phrase est ce que retournent `Engine.Failover`, `State.FailoverBlockedReason`, le 409 de l'API et le bouton grisé de l'UI | `replication.go:301,684,152` |
+| `Retain` est **retiré du contrat** : rien n'élague un réplica, donc le réglage n'est plus collectable. La clé JSON reste déclarée une release en compatibilité et toute valeur non nulle est refusée en la nommant | `api/replication.go:40,60` |
 
 ---
 

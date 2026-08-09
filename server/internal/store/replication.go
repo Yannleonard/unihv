@@ -21,7 +21,6 @@ type ReplicationPolicy struct {
 	TargetProviderID string `json:"targetProviderId"`
 	TargetHostID     string `json:"targetHostId,omitempty"`
 	IntervalSeconds  int    `json:"intervalSeconds"`
-	Retain           int    `json:"retain"`
 	Enabled          bool   `json:"enabled"`
 	Status           string `json:"status"`
 	LastSyncAt       int64  `json:"lastSyncAt,omitempty"`
@@ -31,8 +30,22 @@ type ReplicationPolicy struct {
 	UpdatedAt        int64  `json:"updatedAt"`
 }
 
+// replPolicyCols deliberately omits `retain`.
+//
+// The COLUMN still exists in 0006_replication.sql (`retain INTEGER NOT NULL DEFAULT 5`)
+// and is intentionally left in place: it is NOT NULL WITH a default, so an INSERT that
+// never names it succeeds, and nothing reads it. Dropping it would need a new migration
+// that rebuilds the table (SQLite ALTER TABLE ... DROP COLUMN is a recent addition and
+// this schema is also targeted at Postgres), which is real risk for a column that costs
+// four bytes a row. Treat it as a DOCUMENTED NO-OP: the value it holds is meaningless,
+// no Go code reads or writes it, and it can be dropped for free the next time this table
+// is rebuilt for another reason.
+//
+// The knob itself was removed because nothing in server/internal/replication ever pruned
+// a replica, so persisting a retention count implied a guarantee the product could not
+// keep (plan wave V1, item 3).
 const replPolicyCols = `id, name, source_provider_id, source_vm_id, target_provider_id, target_host_id, ` +
-	`interval_seconds, retain, enabled, status, last_sync_at, replica_vm_id, last_error, created_at, updated_at`
+	`interval_seconds, enabled, status, last_sync_at, replica_vm_id, last_error, created_at, updated_at`
 
 func scanReplPolicy(row interface{ Scan(...any) error }) (*ReplicationPolicy, error) {
 	var p ReplicationPolicy
@@ -40,7 +53,7 @@ func scanReplPolicy(row interface{ Scan(...any) error }) (*ReplicationPolicy, er
 	var targetHost, replicaVM, lastErr sql.NullString
 	var lastSync sql.NullInt64
 	if err := row.Scan(&p.ID, &p.Name, &p.SourceProviderID, &p.SourceVMID, &p.TargetProviderID,
-		&targetHost, &p.IntervalSeconds, &p.Retain, &enabled, &p.Status,
+		&targetHost, &p.IntervalSeconds, &enabled, &p.Status,
 		&lastSync, &replicaVM, &lastErr, &p.CreatedAt, &p.UpdatedAt); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrNotFound
@@ -89,16 +102,15 @@ func (s *Store) CreateReplicationPolicy(ctx context.Context, p *ReplicationPolic
 	if p.IntervalSeconds <= 0 {
 		p.IntervalSeconds = 300
 	}
-	if p.Retain <= 0 {
-		p.Retain = 5
-	}
+	// `retain` is not named here on purpose — see replPolicyCols. The column's NOT NULL
+	// DEFAULT 5 fills it with a value nothing will ever read.
 	_, err := s.db.ExecContext(ctx,
 		`INSERT INTO replication_policies
 			(id, name, source_provider_id, source_vm_id, target_provider_id, target_host_id,
-			 interval_seconds, retain, enabled, status, last_sync_at, replica_vm_id, last_error, created_at, updated_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?, ?)`,
+			 interval_seconds, enabled, status, last_sync_at, replica_vm_id, last_error, created_at, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?, ?)`,
 		p.ID, p.Name, p.SourceProviderID, p.SourceVMID, p.TargetProviderID, nullStr(p.TargetHostID),
-		p.IntervalSeconds, p.Retain, boolInt(p.Enabled), p.Status, p.CreatedAt, p.UpdatedAt)
+		p.IntervalSeconds, boolInt(p.Enabled), p.Status, p.CreatedAt, p.UpdatedAt)
 	return err
 }
 

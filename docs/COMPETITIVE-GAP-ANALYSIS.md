@@ -194,7 +194,7 @@ priment sur les dix items ci-dessus :
 | Matériel inventé | `useVMActions.tsx:1792-1793,1796` | « TPM », « Boot order », sous *« Reported by hypervisor »* | des labels qu'aucun provider ne pose |
 | Clone lié | `useVMActions.tsx:633-636` | « Linked clone (share base disks) » | le seul clone réel copie **chaque** volume ; il n'y a aucun chemin linked |
 | Migration terminée | `Migration.tsx:349` | « Migration complete » | branche désormais inatteignable ; le bouton n'est pas gaté sur le verdict de pré-vol |
-| Rétention de réplication | `Replication.tsx:357,393,492` | champ « Retain (cycles) » | appliqué par rien ; `State.Warnings` le dit désormais côté serveur |
+| ~~Rétention de réplication~~ **CORRIGÉ 2026-08-10** | ~~`Replication.tsx:357,393,492`~~ | ~~champ « Retain (cycles) »~~ | le champ est retiré du formulaire, du corps de requête, du store et du moteur. `api/replication.go:40` ne garde la clé JSON qu'en compatibilité (pointeur, une release) et `validate()` refuse toute valeur non nulle **en la nommant** |
 
 ---
 

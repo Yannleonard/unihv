@@ -17,8 +17,8 @@ import (
 
 	"github.com/gtek-it/castor/server/internal/migrate"
 	"github.com/gtek-it/castor/server/internal/storage"
-	"github.com/gtek-it/castor/server/internal/vprovider/sim"
 	vp "github.com/gtek-it/castor/server/internal/vprovider"
+	"github.com/gtek-it/castor/server/internal/vprovider/sim"
 )
 
 // memStore is an in-memory ObjectStore for tests (verifies Put/Get/List/Delete).
@@ -78,10 +78,10 @@ func (f fixedBackends) ObjectStore(context.Context, string) (storage.ObjectStore
 
 // memRecorder is an in-memory Recorder.
 type memRecorder struct {
-	mu      sync.Mutex
-	rows    map[string]*Record
-	pstate  map[string]string // policyID -> status
-	order   []string
+	mu     sync.Mutex
+	rows   map[string]*Record
+	pstate map[string]string // policyID -> status
+	order  []string
 }
 
 func newMemRecorder() *memRecorder {
@@ -516,6 +516,165 @@ func TestRestoreRefusesInsteadOfCreatingAnEmptyVM(t *testing.T) {
 	}
 }
 
+// failingPut is an ObjectStore that accepts reads but refuses every write, the way
+// an S3 bucket with revoked credentials or an unmounted NFS export does.
+type failingPut struct {
+	*memStore
+	err error
+}
+
+func (f failingPut) PutObject(context.Context, string, io.Reader, int64) (int64, error) {
+	return 0, f.err
+}
+
+// TestRefusalsCarryTheirKind pins the sentinel on every refusal this engine can
+// produce. Before this change they were bare fmt.Errorf strings: api.engineError
+// could not recognise them, so writeEngineError fell through to
+// 500 "An internal error occurred." for a VM the engine had deliberately declined to
+// back up. A capability refusal delivered as a server fault is worse than no message
+// at all — it teaches an operator that UniHV's 500s are noise, and it sends the bug
+// report to the wrong team.
+//
+// The assertion is errors.Is, not a substring of the message: the message is for the
+// operator and is expected to change, the kind is the contract api/errors.go maps.
+func TestRefusalsCarryTheirKind(t *testing.T) {
+	ctx := context.Background()
+
+	// engineWith builds an engine (key installed) over a sim with the given caps.
+	engineWith := func(t *testing.T, caps vp.CapabilityMatrix) (*Engine, *sim.Provider, *memRecorder) {
+		t.Helper()
+		p := sim.New("sim-1", sim.WithCaps(caps))
+		mr := newMemRecorder()
+		e := New(&singleReg{id: "sim-1", p: p}, fixedBackends{store: newMemStore()}, mr,
+			migrate.PassthroughConverter{}, func() string { return "bkp-fixed" })
+		if err := e.SetEncryptionKey(testEncKey()); err != nil {
+			t.Fatalf("SetEncryptionKey: %v", err)
+		}
+		return e, p, mr
+	}
+
+	t.Run("source cannot export", func(t *testing.T) {
+		e, p, _ := engineWith(t, sim.FullCaps&^vp.CapExport)
+		_, err := e.BackupNow(ctx, BackupRequest{ProviderID: "sim-1", VMID: firstVMID(t, p), BackendID: "be-1"})
+		if !errors.Is(err, ErrCapabilityMissing) {
+			t.Fatalf("a hypervisor without CapExport must refuse with ErrCapabilityMissing, got %v", err)
+		}
+	})
+
+	t.Run("source cannot describe the VM", func(t *testing.T) {
+		// Without CapGetVM the disk count is unknowable, so a single-stream export
+		// cannot be proven to cover the VM. This used to leave diskCount at its
+		// literal 1 and back the VM up anyway.
+		e, p, _ := engineWith(t, sim.FullCaps&^vp.CapGetVM)
+		vms, lerr := p.ListVMs(ctx, vp.ListOptions{})
+		if lerr != nil || len(vms) == 0 {
+			t.Fatalf("sim has no VMs: %v", lerr)
+		}
+		_, err := e.BackupNow(ctx, BackupRequest{ProviderID: "sim-1", VMID: vms[0].ID, BackendID: "be-1"})
+		if !errors.Is(err, ErrCapabilityMissing) {
+			t.Fatalf("a hypervisor without CapGetVM must refuse with ErrCapabilityMissing, got %v", err)
+		}
+	})
+
+	t.Run("multi-disk VM", func(t *testing.T) {
+		e, p, mr := engineWith(t, sim.FullCaps)
+		task, cerr := p.CreateVM(ctx, vp.VMSpec{
+			Name: "two-disk", VCPUs: 2, MemoryMB: 2048,
+			Disks: []vp.DiskSpec{{CapacityGB: 10}, {CapacityGB: 20}},
+		})
+		if cerr != nil {
+			t.Fatalf("seed a 2-disk VM: %v", cerr)
+		}
+		_, err := e.BackupNow(ctx, BackupRequest{ProviderID: "sim-1", VMID: task.EntityID, BackendID: "be-1"})
+		if !errors.Is(err, ErrDiskLayoutUnsupported) {
+			t.Fatalf("a 2-disk VM must refuse with ErrDiskLayoutUnsupported, got %v", err)
+		}
+		if errors.Is(err, ErrCapabilityMissing) {
+			t.Fatal("the multi-disk refusal must not claim the hypervisor is at fault: it backs up 1-disk VMs correctly")
+		}
+		// The refusal precedes every side effect: no row, therefore nothing that a
+		// later "list backups" can present as a backup of that VM.
+		mr.mu.Lock()
+		rows := len(mr.rows)
+		mr.mu.Unlock()
+		if rows != 0 {
+			t.Fatalf("%d row(s) recorded for a VM the engine refused to back up", rows)
+		}
+	})
+
+	t.Run("unknown hypervisor", func(t *testing.T) {
+		e, _, _ := engineWith(t, sim.FullCaps)
+		if _, err := e.BackupNow(ctx, BackupRequest{ProviderID: "ghost", VMID: "vm-1", BackendID: "be-1"}); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("an unknown hypervisor id must refuse with ErrNotFound, got %v", err)
+		}
+		if err := e.RunPolicyNow(ctx, "no-such-policy"); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("an unknown policy id must refuse with ErrNotFound, got %v", err)
+		}
+	})
+
+	t.Run("backend refuses the write", func(t *testing.T) {
+		p := sim.New("sim-1")
+		be := failingPut{memStore: newMemStore(), err: errors.New("dial tcp 10.0.0.9:9000: connect: no route to host")}
+		e := New(&singleReg{id: "sim-1", p: p}, injectedBackend{be}, newMemRecorder(),
+			migrate.PassthroughConverter{}, func() string { return "bkp-fixed" })
+		if err := e.SetEncryptionKey(testEncKey()); err != nil {
+			t.Fatalf("SetEncryptionKey: %v", err)
+		}
+		rec, err := e.BackupNow(ctx, BackupRequest{ProviderID: "sim-1", VMID: firstVMID(t, p), BackendID: "be-1"})
+		if !errors.Is(err, ErrBackendUnavailable) {
+			t.Fatalf("a backend that refuses the upload must refuse with ErrBackendUnavailable, got %v", err)
+		}
+		// The row must be finalized "error": a backup whose artifact never landed is
+		// the exact thing that must not be discoverable as "completed".
+		if rec == nil || rec.Status != "error" {
+			t.Fatalf("row was not finalized as an error: %+v", rec)
+		}
+	})
+
+	t.Run("restore of a backup that is not completed", func(t *testing.T) {
+		e, p, mr := engineWith(t, sim.FullCaps)
+		mr.mu.Lock()
+		mr.rows["half-done"] = &Record{ID: "half-done", VMID: firstVMID(t, p), BackendID: "be-1", Status: "pending"}
+		mr.mu.Unlock()
+		_, err := e.Restore(ctx, RestoreRequest{BackupID: "half-done", TargetProviderID: "sim-1"})
+		if !errors.Is(err, ErrBackupUnusable) {
+			t.Fatalf("restoring a pending backup must refuse with ErrBackupUnusable, got %v", err)
+		}
+	})
+
+	t.Run("restore target cannot create VMs", func(t *testing.T) {
+		e, p, mr := engineWith(t, sim.FullCaps&^vp.CapCreateVM)
+		mr.mu.Lock()
+		mr.rows["done"] = &Record{ID: "done", VMID: firstVMID(t, p), BackendID: "be-1", Status: "completed"}
+		mr.mu.Unlock()
+		_, err := e.Restore(ctx, RestoreRequest{BackupID: "done", TargetProviderID: "sim-1"})
+		if !errors.Is(err, ErrCapabilityMissing) {
+			t.Fatalf("a target without CapCreateVM must refuse with ErrCapabilityMissing, got %v", err)
+		}
+	})
+
+	t.Run("unusable encryption key is not a missing one", func(t *testing.T) {
+		e, p, _ := engineWith(t, sim.FullCaps)
+		_, err := e.BackupNow(ctx, BackupRequest{
+			ProviderID: "sim-1", VMID: firstVMID(t, p), BackendID: "be-1", EncryptKey: []byte("16-bytes-exactly"),
+		})
+		if !errors.Is(err, ErrEncryptionKeyInvalid) {
+			t.Fatalf("a wrong-length key must refuse with ErrEncryptionKeyInvalid, got %v", err)
+		}
+		if errors.Is(err, ErrEncryptionKeyMissing) {
+			t.Fatal("a key that is present but wrong must not be reported as missing: the operator would go looking for an empty setting")
+		}
+	})
+}
+
+// injectedBackend is a BackendResolver returning a caller-supplied ObjectStore (used
+// to inject a backend that fails writes).
+type injectedBackend struct{ o storage.ObjectStore }
+
+func (f injectedBackend) ObjectStore(context.Context, string) (storage.ObjectStore, error) {
+	return f.o, nil
+}
+
 func TestPolicySchedulingTick(t *testing.T) {
 	e, p, _, mr := newEngine(t)
 	vmID := firstVMID(t, p)
@@ -545,7 +704,7 @@ func TestPolicySchedulingTick(t *testing.T) {
 // ciphertext is framed (magic header) and is not the raw plaintext, a wrong key
 // fails GCM authentication, and a tampered byte fails authentication.
 func TestBackupEncryptionStreamRoundTrip(t *testing.T) {
-	key := bytes.Repeat([]byte{0x42}, 32) // 32-byte AES-256 key
+	key := bytes.Repeat([]byte{0x42}, 32)                                                              // 32-byte AES-256 key
 	plaintext := []byte("the quick brown fox jumps over the lazy dog. " + strings.Repeat("X", 200000)) // >1 chunk
 
 	var enc bytes.Buffer

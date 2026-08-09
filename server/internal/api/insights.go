@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"time"
@@ -34,6 +35,41 @@ func (s *Server) Insights(w http.ResponseWriter, r *http.Request) {
 
 	now := time.Now().UTC()
 	u := s.agg.All(ctx, now)
-	feed := insights.Analyze(u, th, now)
+	feed := insights.AnalyzeWith(u, th, now, s.insightsEvidence(ctx))
 	ok(w, feed)
+}
+
+// insightsEvidence builds the facts the insights engine cannot read for itself,
+// from the two durable policy tables vm.no_backup names in its detail text.
+//
+// The nil-on-failure contract is the whole point (see insights.Evidence.Protection):
+// a failed or partial read means "we do not know whether this VM is protected", and
+// answering "not protected" to that question sends an operator to buy backup for a
+// VM that already has it. So EITHER read failing yields a nil index, which keeps
+// vm.no_backup silent and makes the feed carry insights.protection_unevaluated
+// instead. Both reads succeeding — even with zero rows — is a real verdict and does
+// flag every running VM.
+//
+// ClusterMembershipComplete is deliberately left empty. Attesting that a provider's
+// ListClusters enumerates every node is a fact only the transport knows, and no
+// provider exposes it yet; keying it off a hardcoded provider-kind list here would
+// be this layer asserting something it cannot observe. Until that seam exists
+// (plan V3/V7), cluster.single_host stays silent and clusters report
+// cluster.membership_unverified.
+func (s *Server) insightsEvidence(ctx context.Context) insights.Evidence {
+	backups, bErr := s.store.ListVMBackupPolicies(ctx)
+	repls, rErr := s.store.ListReplicationPolicies(ctx)
+	if bErr != nil || rErr != nil {
+		return insights.Evidence{}
+	}
+
+	idx := insights.NewProtectionIndex()
+	for _, p := range backups {
+		idx.AddBackupPolicy(p.ProviderID, p.VMID, p.Name, p.Enabled)
+	}
+	for _, p := range repls {
+		// Keyed on the SOURCE side: the replica is what protects the source VM.
+		idx.AddReplicationPolicy(p.SourceProviderID, p.SourceVMID, p.Name, p.Enabled)
+	}
+	return insights.Evidence{Protection: idx}
 }

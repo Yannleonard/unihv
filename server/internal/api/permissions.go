@@ -14,8 +14,9 @@ import "github.com/gtek-it/castor/server/internal/authz"
 // back. Removed for exactly that reason (2026-08-09, wave V1 item 9):
 // docker.container.pause / .unpause (no route, and provider.Provider exposes no
 // pause verb at all — only the StatePaused it can report), tenant.read /
-// tenant.write (there is no tenant package: `grep -rn "internal/tenant" server/`
-// returns a single comment), and vm.export (a disk export is reachable only
+// tenant.write (there are no tenant ROUTES: store/tenant.go carries the CRUD and
+// server/internal/tenant/ exists, but nothing mounts them and nothing imports the
+// package, so the permissions gate nothing), and vm.export (a disk export is reachable only
 // through the V2V engine, which is gated by v2v.migrate). Add each back in the
 // same commit as the route that enforces it.
 var permissionCatalog = []string{

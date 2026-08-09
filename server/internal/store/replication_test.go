@@ -13,7 +13,7 @@ func TestReplicationPolicyCRUD(t *testing.T) {
 		ID: NewUUID(), Name: "kvm->esxi DR",
 		SourceProviderID: "kvm-1", SourceVMID: "vm-1",
 		TargetProviderID: "esxi-1", TargetHostID: "host-1",
-		IntervalSeconds: 300, Retain: 5, Enabled: true,
+		IntervalSeconds: 300, Enabled: true,
 	}
 	if err := st.CreateReplicationPolicy(ctx, p); err != nil {
 		t.Fatalf("CreateReplicationPolicy: %v", err)
@@ -29,21 +29,24 @@ func TestReplicationPolicyCRUD(t *testing.T) {
 	if got.Name != p.Name || got.SourceProviderID != "kvm-1" || got.TargetProviderID != "esxi-1" {
 		t.Errorf("round-trip mismatch: %+v", got)
 	}
-	if got.IntervalSeconds != 300 || got.Retain != 5 || !got.Enabled {
+	if got.IntervalSeconds != 300 || !got.Enabled {
 		t.Errorf("scalar fields mismatch: %+v", got)
 	}
 	if got.TargetHostID != "host-1" {
 		t.Errorf("targetHostId=%q, want host-1", got.TargetHostID)
 	}
 
-	// Defaults applied when zero.
+	// Defaults applied when zero. `retain` is deliberately absent from both the struct
+	// and the INSERT: nothing prunes a replica, so the column is a documented no-op left
+	// in the schema (see replPolicyCols). This insert proves the omission is safe — the
+	// column is NOT NULL, so a broken column list would fail here.
 	p2 := &ReplicationPolicy{ID: NewUUID(), Name: "defaults", SourceProviderID: "a", SourceVMID: "v", TargetProviderID: "b"}
 	if err := st.CreateReplicationPolicy(ctx, p2); err != nil {
 		t.Fatalf("CreateReplicationPolicy defaults: %v", err)
 	}
 	g2, _ := st.GetReplicationPolicy(ctx, p2.ID)
-	if g2.IntervalSeconds != 300 || g2.Retain != 5 {
-		t.Errorf("defaults not applied: interval=%d retain=%d", g2.IntervalSeconds, g2.Retain)
+	if g2.IntervalSeconds != 300 {
+		t.Errorf("defaults not applied: interval=%d", g2.IntervalSeconds)
 	}
 
 	// State update (cycle outcome).

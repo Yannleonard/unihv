@@ -31,6 +31,16 @@
 //     step 0 already returned, so steps 2 and 3 are unreachable in practice; they stay
 //     because they are the guard that must hold once the import seam lands.
 //
+// # FAILOVER AFTER A RESTART OR AN UPGRADE
+//
+// Failover also refuses for a policy whose durable row looks perfectly healthy, when the
+// server has been restarted or upgraded since that row was written. The replica ID is
+// restored (Engine.AdoptPersistedReplica, called by api.LoadReplicationPolicies) but the
+// byte accounting the decision is made on is per-process and is deliberately NOT
+// restored — see failoverRefusal and replicaUnvouchedRefusal for the full reasoning.
+// The refusal names the upgrade as the cause and says what to run, because an operator
+// meeting it for the first time is, by definition, already in an outage.
+//
 // The engine is concurrency-safe; the scheduler runs one goroutine per enabled
 // policy. Policies are durable (store.ReplicationPolicy); per-cycle history is
 // in-memory and survives as long as the engine runs.
@@ -68,6 +78,12 @@ const (
 
 // Policy is the replication configuration the engine schedules. It mirrors
 // store.ReplicationPolicy's behavioural fields (the store row is the durable form).
+//
+// It used to carry a Retain count. That field is GONE from here, from the API and from
+// the store: it was validated, persisted with a default of 5 and displayed by the UI,
+// while nothing in this package ever pruned a replica — a retention guarantee the
+// product implied and could not keep. Replica pruning is plan wave V4; the knob comes
+// back with the code that honours it, not before.
 type Policy struct {
 	ID               string `json:"id"`
 	Name             string `json:"name"`
@@ -77,20 +93,8 @@ type Policy struct {
 	TargetHostID     string `json:"targetHostId,omitempty"`
 	// IntervalSeconds is the RPO TARGET: the engine runs a cycle every interval and
 	// flags the policy degraded when the measured RPO exceeds it.
-	IntervalSeconds int `json:"intervalSeconds"`
-	// Retain is DEAD SURFACE and is NOT applied by this engine: no code here prunes
-	// anything, and grepping this package for "Retain" finds only this declaration.
-	// It is validated by the API (api/replication.go:41), persisted with a default of
-	// 5 (store/replication.go:92) and displayed by the UI, which together imply a
-	// retention guarantee nothing enforces.
-	//
-	// The field is kept ONLY so api/replication.go:67 keeps compiling; the engine
-	// reports it to the operator as an unapplied setting (see State.Warnings and
-	// policyWarnings). Deleting it here is the correct fix and requires the API/UI
-	// owner to drop it from api/replication.go:24,41,67, store/replication.go:24,92
-	// and the Replication view first.
-	Retain  int  `json:"retain"`
-	Enabled bool `json:"enabled"`
+	IntervalSeconds int  `json:"intervalSeconds"`
+	Enabled         bool `json:"enabled"`
 }
 
 // Cycle is one replication pass's outcome (ring-buffer history entry).
@@ -121,9 +125,16 @@ type State struct {
 	LastDurationMs   int64     `json:"lastDurationMs"`
 	BytesTransferred int64     `json:"bytesTransferred"` // cumulative across cycles
 	ReplicaVMID      string    `json:"replicaVmId,omitempty"`
-	// ReplicaDataBytes is what the LAST successful cycle actually wrote into the
-	// current replica. Zero means the replica is not known to hold the source's data,
-	// and Failover refuses on that basis rather than powering on an empty VM.
+	// ReplicaDataBytes is what the LAST successful cycle of THIS PROCESS actually wrote
+	// into the current replica. Failover is decided on this figure and never on
+	// ReplicaVMID, which proves only that a VM exists on the target.
+	//
+	// Zero does NOT mean "a cycle measured zero": it means no cycle of this process has
+	// ever proven this replica's contents, which also covers the case where the server
+	// was restarted or upgraded since the last cycle. Nothing but recordCycle writes it,
+	// and recordCycle only writes a value it measured, so a consumer must read 0 as
+	// UNKNOWN. FailoverBlockedReason below says which of those situations applies in
+	// words, and is what an operator should be shown instead of this number.
 	ReplicaDataBytes int64  `json:"replicaDataBytes"`
 	LastError        string `json:"lastError,omitempty"`
 	// MeasuredRPOSeconds is the age (now - lastSyncAt) of the replica: the real
@@ -132,8 +143,15 @@ type State struct {
 	// RPOTargetSeconds echoes the policy interval for easy UI comparison.
 	RPOTargetSeconds int64 `json:"rpoTargetSeconds"`
 	CycleCount       int64 `json:"cycleCount"`
-	// Warnings are configuration-level truths about this policy that are not cycle
-	// failures — today: a Retain value the engine does not apply.
+	// FailoverBlockedReason is the sentence explaining why a failover of this policy
+	// would be refused right now, and is empty exactly when one would be attempted. It
+	// is DERIVED on every read (snapshotState), never stored, and it is the single
+	// definition of that decision: Engine.Failover returns this text, the API answers
+	// 409 with it and the UI can attach it to the greyed button. A greyed button with
+	// no reason is how an operator discovers a DR gap during the outage.
+	FailoverBlockedReason string `json:"failoverBlockedReason,omitempty"`
+	// Warnings are policy-level truths that are not cycle failures, for the UI's warning
+	// banner. See policyWarnings for what qualifies.
 	Warnings []string `json:"warnings,omitempty"`
 	History  []Cycle  `json:"history"`
 }
@@ -227,7 +245,6 @@ func (e *Engine) Upsert(p Policy) State {
 	// Preserve runtime fields, refresh the policy definition.
 	j.policy.Policy = p
 	j.policy.RPOTargetSeconds = int64(p.IntervalSeconds)
-	j.policy.Warnings = policyWarnings(p)
 	if j.policy.Status == "" {
 		j.policy.Status = StatusIdle
 	}
@@ -239,22 +256,126 @@ func (e *Engine) Upsert(p Policy) State {
 	if e.running && p.Enabled && j.policy.Status != StatusFailedOver {
 		e.scheduleLocked(p.ID, j)
 	}
-	st := j.policy
 	e.mu.Unlock()
-	return st
+	// Return the derived view, not the raw job state: Warnings and
+	// FailoverBlockedReason are computed by snapshotState, and a caller that rendered
+	// the raw struct would show a policy with no warnings and no failover reason.
+	if st := e.snapshotState(p.ID); st != nil {
+		return *st
+	}
+	return State{Policy: p, Status: StatusIdle}
 }
 
-// policyWarnings reports the settings this engine accepts but does not honour, so the
-// API/UI can say so instead of implying a guarantee. Keeping the knob silent was the
-// bug: Retain is validated, persisted and displayed, and nothing prunes a replica.
-func policyWarnings(p Policy) []string {
-	var w []string
-	if p.Retain > 0 {
-		w = append(w, fmt.Sprintf(
-			"retain=%d is NOT applied: this engine never prunes replicas. The value is accepted for API/UI compatibility only.",
-			p.Retain))
+// AdoptPersistedReplica re-attaches the durable replica reference
+// (replication_policies.replica_vm_id) to a policy the engine has just been handed at
+// startup, so a restarted server can NAME the replica it refuses to fail over to, and
+// so the next cycle is not recorded as a first cycle.
+//
+// It restores an EXISTENCE fact and nothing else. Neither the RPO stamp (last_sync_at)
+// nor any byte accounting is restored: both are claims about the replica's CONTENTS,
+// and this engine accepts such a claim only from a cycle it ran itself. See
+// replicaUnvouchedRefusal for why that asymmetry is deliberate rather than an omission.
+//
+// No-op for an unknown policy, an empty id, or a policy that has already proven a
+// replica in this process — a live measurement always outranks a stored row.
+func (e *Engine) AdoptPersistedReplica(id, replicaVMID string) {
+	if replicaVMID == "" {
+		return
 	}
-	return w
+	e.mu.Lock()
+	if j, ok := e.jobs[id]; ok && j.policy.ReplicaDataBytes <= 0 {
+		j.policy.ReplicaVMID = replicaVMID
+	}
+	e.mu.Unlock()
+}
+
+// failoverRefusal reports why failing this policy over would be refused, or "" when it
+// may be attempted. It is the ONLY place that decision is made: Engine.Failover returns
+// this sentence and snapshotState publishes it as State.FailoverBlockedReason, which is
+// what api.FailoverReplicationPolicy answers 409 with. Two copies of the rule is how an
+// operator ends up with a greyed button and a different explanation from the API.
+//
+// The decision is made on ReplicaDataBytes — what the last proven cycle wrote into the
+// current replica — and never on ReplicaVMID: a replica id proves a VM exists on the
+// target, not that it contains anything.
+func failoverRefusal(st *State) string {
+	if st.ReplicaDataBytes > 0 {
+		return ""
+	}
+	switch {
+	case st.ReplicaVMID != "":
+		return replicaUnvouchedRefusal(st)
+	case st.CycleCount == 0:
+		return "Failover refused: no replication cycle has run for this policy since this server started, " +
+			"so no replica exists on the target and there is nothing to power on. Run one cycle first."
+	default:
+		msg := fmt.Sprintf("Failover refused: %d cycle(s) have run for this policy and none produced a replica "+
+			"holding the source VM's data, so there is nothing to power on.", st.CycleCount)
+		if st.LastError != "" {
+			msg += " Last cycle error: " + st.LastError
+		}
+		return msg
+	}
+}
+
+// replicaUnvouchedRefusal is the 3 a.m. sentence: the durable row names a replica VM on
+// the target, and this process has no evidence that VM holds anything.
+//
+// It is reached in exactly one situation — the server was restarted or UPGRADED since
+// the last cycle. AdoptPersistedReplica restores the replica id, so the policy looks
+// healthy in the list, while ReplicaDataBytes starts at 0 because it is per-process.
+//
+// The obvious alternative — add a replica_data_bytes column, write it on every proven
+// cycle and restore it here — was CONSIDERED AND REJECTED, twice over:
+//
+//   - A figure written by any earlier build is a fabrication. Those builds summed the
+//     replica's PROVISIONED disk capacity and published it as bytes transferred ("so RPO
+//     dashboards have a figure"), while the V2V pass they delegate to dropped the
+//     converted disk stream into io.Discard. A replica they produced is an empty VM of
+//     roughly the right size. Restoring that number would authorise a failover onto it —
+//     the single most expensive lie this product can tell, told during the outage the
+//     replica was bought for, which is precisely the scenario a greyed button prevents.
+//   - Restoring only figures written by THIS build would be sound, but this build cannot
+//     write a non-zero one either: transferredBytes returns 0 until a disk-import seam
+//     exists (plan wave V4). The column would therefore persist nothing on its own and
+//     would exist solely to resurrect the pre-upgrade value.
+//
+// So the refusal is kept and made explicit instead. When V4 lands and transferredBytes
+// reports a real copier count, persisting it becomes both possible and honest, and this
+// function is where that change belongs.
+func replicaUnvouchedRefusal(st *State) string {
+	msg := fmt.Sprintf(
+		"Failover refused: this server has no evidence that replica %q on target %q holds the source VM's data. "+
+			"UniHV was restarted or upgraded since this policy's last cycle, and the byte accounting a failover is "+
+			"decided on is per-process: it is deliberately NOT restored from the database, because a replica written "+
+			"by any earlier build of UniHV is an EMPTY VM of roughly the right size (the V2V pass discarded the "+
+			"converted disk), and restoring its recorded figure would authorise powering that empty VM on as the "+
+			"recovered workload. What to do: run one cycle (\"Run now\") and let it prove the transfer, then fail over. "+
+			"Be aware that a cycle will itself refuse today — no hypervisor provider has a disk-import path yet — so "+
+			"until that ships, treat this replica as empty and recover from a backup instead.",
+		st.ReplicaVMID, st.Policy.TargetProviderID)
+	if st.LastError != "" {
+		msg += " Last cycle error: " + st.LastError
+	}
+	return msg
+}
+
+// policyWarnings reports policy-level truths that are not cycle failures, for the UI's
+// warning banner. It carries exactly one today: the failover refusal a restart or an
+// upgrade produces, which is the only one an operator would otherwise meet for the first
+// time during an outage. A policy that has simply never run a cycle is NOT warned about
+// — its status badge and its empty replica column already say so, and a permanent banner
+// on every policy trains operators to ignore the banner.
+//
+// It used to carry "retain=N is NOT applied". That knob has been deleted from the API
+// (api/replication.go) and the store (store/replication.go) instead of being warned
+// about: a setting the product cannot honour should not be collectable in the first
+// place.
+func policyWarnings(st *State) []string {
+	if st.ReplicaVMID != "" && st.ReplicaDataBytes <= 0 {
+		return []string{st.FailoverBlockedReason}
+	}
+	return nil
 }
 
 // Remove stops and forgets a policy (durable deletion is the caller's job).
@@ -555,27 +676,21 @@ func (e *Engine) dropSnapshot(ctx context.Context, src vp.HypervisorProvider, vm
 // Failover powers on the replica on the target and marks the policy failed-over,
 // pausing further replication (the replica becomes the live VM).
 //
-// It REFUSES when the replica is unknown or holds no verified data: powering on an
-// empty VM during an outage destroys the operator's last chance to notice that DR
-// never worked, and it does it while presenting the failover as successful.
+// It REFUSES whenever no cycle of this process has proven the replica holds the source's
+// data: powering on an empty VM during an outage destroys the operator's last chance to
+// notice that DR never worked, and it does it while presenting the failover as
+// successful. The refusal text comes from failoverRefusal via State.FailoverBlockedReason
+// so this error and the API's 409 are the same sentence, word for word.
 func (e *Engine) Failover(ctx context.Context, id string) (*State, error) {
-	e.mu.RLock()
-	j, ok := e.jobs[id]
-	e.mu.RUnlock()
-	if !ok {
+	st := e.snapshotState(id)
+	if st == nil {
 		return nil, fmt.Errorf("replication: unknown policy %q", id)
 	}
-	e.mu.RLock()
-	pol := j.policy.Policy
-	replica := j.policy.ReplicaVMID
-	dataBytes := j.policy.ReplicaDataBytes
-	e.mu.RUnlock()
-	if replica == "" {
-		return nil, fmt.Errorf("replication: policy %q has no replica (no cycle has ever transferred data to the target)", id)
+	if why := st.FailoverBlockedReason; why != "" {
+		return nil, fmt.Errorf("replication: %s", why)
 	}
-	if dataBytes <= 0 {
-		return nil, fmt.Errorf("replication: refusing to fail over policy %q — replica %q holds no verified data (0 bytes accounted for); powering it on would present an empty VM as the recovered workload", id, replica)
-	}
+	pol := st.Policy
+	replica := st.ReplicaVMID
 	tgt, found := e.reg.Get(pol.TargetProviderID)
 	if !found {
 		return nil, fmt.Errorf("replication: target provider %q not found", pol.TargetProviderID)
@@ -583,8 +698,7 @@ func (e *Engine) Failover(ctx context.Context, id string) (*State, error) {
 	if tgt.Capabilities().Has(vp.CapPowerStart) {
 		if _, err := tgt.PowerOp(ctx, replica, vp.PowerStart); err != nil {
 			e.setStatus(id, StatusError, "failover power-on failed: "+err.Error())
-			st := e.snapshotState(id)
-			return st, fmt.Errorf("replication: failover power-on failed: %w", err)
+			return e.snapshotState(id), fmt.Errorf("replication: failover power-on failed: %w", err)
 		}
 	}
 	// Stop the scheduler for this policy: it is now failed-over.
@@ -682,8 +796,12 @@ func (e *Engine) recordCycle(id string, c Cycle, status Status, lastErr, replica
 	e.persist(context.Background(), pid, status, lastErr, replicaVMID, syncUnix)
 }
 
-// snapshotState returns a deep-ish copy of a policy's State with the measured RPO
-// recomputed against now.
+// snapshotState returns a deep-ish copy of a policy's State with the derived fields —
+// measured RPO, failover refusal, warnings — recomputed against now.
+//
+// They are recomputed rather than cached in the job on purpose: each is an answer about
+// the policy AS IT STANDS, and a stale copy of FailoverBlockedReason would keep saying a
+// failover is possible after the state that allowed it changed.
 func (e *Engine) snapshotState(id string) *State {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
@@ -698,9 +816,8 @@ func (e *Engine) snapshotState(id string) *State {
 	hist := make([]Cycle, len(st.History))
 	copy(hist, st.History)
 	st.History = hist
-	warn := make([]string, len(st.Warnings))
-	copy(warn, st.Warnings)
-	st.Warnings = warn
+	st.FailoverBlockedReason = failoverRefusal(&st)
+	st.Warnings = policyWarnings(&st)
 	return &st
 }
 

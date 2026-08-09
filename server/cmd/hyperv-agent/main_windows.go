@@ -969,10 +969,19 @@ func dispatchRequest(ctx context.Context, cfg agentConfig, httpClient *http.Clie
 
 	case "metrics.get":
 		// REAL Hyper-V performance counters. The provider this agent constructs is
-		// hyperv.NewLive, i.e. the COM/WMI build, whose metrics backend reads
-		// root\cimv2 Win32_PerfFormattedData_HyperV_Hypervisor_Virtual_Processor
-		// (PercentGuestRunTime), _HyperV_VM_Memory (PhysicalMemory),
-		// _HyperV_Virtual_Network_Adapter and _HyperV_Virtual_Storage_Device.
+		// hyperv.NewLive, i.e. the COM/WMI build, whose metrics backend reads these
+		// four root\cimv2 classes (names quoted EXACTLY as the code queries them,
+		// live_windows_metrics.go:120,139,150,164 — note the doubled HyperV_HyperV_,
+		// which is what the WMI provider actually registers):
+		//
+		//	Win32_PerfFormattedData_HyperV_HyperV_Hypervisor_Virtual_Processor (PercentGuestRunTime)
+		//	Win32_PerfFormattedData_HyperV_HyperV_VM_Memory                    (PhysicalMemory)
+		//	Win32_PerfFormattedData_HyperV_HyperV_Virtual_Network_Adapter
+		//	Win32_PerfFormattedData_HyperV_HyperV_Virtual_Storage_Device
+		//
+		// These four names are still UNVERIFIED against a real host — the reading is
+		// plan wave V2, item 10. Getting one wrong is not silent: perfQuery returning
+		// nothing yields zero samples, never a fabricated idle load.
 		//
 		// Two outcomes are deliberately NOT samples: a VM that is not running yields
 		// ZERO samples (never a fabricated idle load), and an unreachable root\cimv2

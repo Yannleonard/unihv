@@ -14,6 +14,12 @@
 //	healthy --breach--> pending(breachSince=t0) --t-t0>=duration--> ACTIVE (raise + notify)
 //	ACTIVE  --heal-->    CLEARED (clear + notify)   ACTIVE --breach--> stays ACTIVE
 //
+// A fourth edge exists for the case where the metric is not measured at all on a
+// tick: ACTIVE --unmeasured--> stays ACTIVE, flagged Measured=false and frozen on
+// its last measurement. It is NOT a heal — nothing was observed — and treating it
+// as one would report a recovery nobody saw, exactly as raising on an unmeasured
+// zero would report a breach nobody saw.
+//
 // On raise/clear it fires the definition's notification channels: a real HTTP POST
 // for webhooks, a log line for the email stub. The pure evaluation core is a
 // function of (inventory, metrics, defs, now, prior-state) so the state machine is
@@ -227,6 +233,18 @@ type Instance struct {
 	ClearedAt      time.Time     `json:"clearedAt,omitempty"`
 	LastNotifiedAt time.Time     `json:"lastNotifiedAt,omitempty"`
 
+	// Measured says whether the metric was actually MEASURED on the most recent
+	// tick. When false, Value/StateRaw are the LAST real measurement (taken at
+	// LastMeasuredAt) and NOT a current reading: Evaluate holds an ACTIVE instance
+	// through a measurement gap instead of clearing it, because "unknown" is not
+	// "healthy". It is never inferred from Value being zero — zero is a legitimate
+	// measurement; it comes from metricValue's second return value.
+	Measured bool `json:"measured"`
+	// LastMeasuredAt is the tick that produced Value/StateRaw. Zero means nothing
+	// has been measured for this instance yet (e.g. straight after Resume, which
+	// reloads instances from the store without a measurement).
+	LastMeasuredAt time.Time `json:"lastMeasuredAt,omitempty"`
+
 	// breachSince is the first tick this object was found breaching; used to apply
 	// the duration before promoting pending -> active. Zero when not breaching.
 	breachSince time.Time
@@ -234,8 +252,14 @@ type Instance struct {
 
 // MetricsSource resolves a metric series for a VM/host entity (satisfied by the
 // vprovider registry via a thin adapter in the api layer). The evaluator pulls the
-// LAST sample of the series for the breach test. Returning (nil, err) is treated as
-// "no data" — a missing sample never raises a metric alarm.
+// LAST sample of the series for the breach test. Returning false is treated as
+// "no data": a missing sample never raises a metric alarm, and never clears one
+// either — an active instance is held on its last measurement instead.
+//
+// A backend that cannot measure a metric must make LatestSample return false (its
+// GetMetrics must fail or return no samples) rather than hand back a sample with
+// the field left at zero: MetricSample carries no "unmeasured" marker, so
+// metricValue can only reject the cases that are decidable from the struct.
 type MetricsSource interface {
 	LatestSample(ctx context.Context, providerID, entityID string) (*vprovider.MetricSample, bool)
 }
@@ -282,12 +306,19 @@ type reading struct {
 	objectID   string
 	objectName string
 	objectType TargetType
-	value      float64 // numeric metrics
-	stateRaw   string  // state metric
-	hasData    bool    // false => skip (no metric sample); never raises
+	value      float64 // numeric metrics — meaningful ONLY when hasData is true
+	stateRaw   string  // state metric — meaningful ONLY when hasData is true
+	// hasData reports that the metric was actually MEASURED on this tick. False
+	// means UNKNOWN, not zero: vprovider.MetricSample carries no per-field
+	// "unmeasured" marker, so metricValue reports the measurement separately (its
+	// second return value) and an unmeasured reading is never compared against a
+	// threshold — and never clears a firing alarm either (see Evaluate).
+	hasData bool
 }
 
-// breaches reports whether a reading violates the definition's comparator/threshold.
+// breaches reports whether a MEASURED reading violates the definition's
+// comparator/threshold. Evaluate never calls it for an unmeasured reading; the
+// guard stays so no future caller can compare an unknown value to a threshold.
 func (d Definition) breaches(r reading) bool {
 	if !r.hasData {
 		return false
@@ -312,6 +343,14 @@ func (d Definition) breaches(r reading) bool {
 // the transitions (raised/cleared) to notify. Deterministic and unit-testable.
 //
 // readings maps definitionID -> []reading (already filtered to matching objects).
+//
+// A reading with hasData=false was NOT measured (see metricValue) and is handled
+// before any comparison: it can neither raise nor clear. Clearing on it would be
+// the same fabrication as raising on it — an alarm reported "resolved" because
+// nobody looked. An already-ACTIVE instance is therefore HELD with Measured=false;
+// anything not yet active is dropped, including a pending breach window, because
+// "breaching continuously for DurationSec" cannot be claimed across a hole in the
+// data.
 func Evaluate(defs []Definition, readings map[string][]reading, prior map[string]Instance, now time.Time) (next map[string]Instance, raised, cleared []Instance) {
 	next = make(map[string]Instance)
 	enabled := make(map[string]Definition, len(defs))
@@ -328,6 +367,25 @@ func Evaluate(defs []Definition, readings map[string][]reading, prior map[string
 		for _, r := range readings[d.ID] {
 			key := d.ID + ":" + r.objectID
 			cur, had := prior[key]
+
+			if !r.hasData {
+				// UNMEASURED on this tick. Hold an active instance on its last real
+				// measurement (Value/StateRaw/RaisedAt untouched, Measured=false) and emit
+				// no transition, so the operator keeps seeing the alarm and can see that
+				// its value is frozen. The definition's own metadata is still refreshed —
+				// name and severity are configuration, not measurements — as is the object
+				// name, which comes from the inventory and is present even when the metric
+				// series is not.
+				if had && cur.State == StateActive {
+					held := cur
+					held.DefinitionName = d.Name
+					held.ObjectName = r.objectName
+					held.Severity = d.Severity
+					held.Measured = false
+					next[key] = held
+				}
+				continue
+			}
 			breaching := d.breaches(r)
 
 			inst := Instance{
@@ -341,6 +399,8 @@ func Evaluate(defs []Definition, readings map[string][]reading, prior map[string
 				Metric:         d.Metric,
 				Value:          r.value,
 				StateRaw:       r.stateRaw,
+				Measured:       true,
+				LastMeasuredAt: now,
 			}
 			if had {
 				inst.RaisedAt = cur.RaisedAt
@@ -498,10 +558,30 @@ func (e *Engine) Tick(ctx context.Context, now time.Time) {
 	for _, in := range next {
 		snapshot = append(snapshot, in)
 	}
+	// Active instances whose metric stopped being measured on THIS tick. Evaluate
+	// holds them instead of clearing them, and a held instance still shows its last
+	// measured value, so nothing else would tell an operator that the value is now
+	// frozen. Say it once, here, at the transition (a per-tick line would repeat
+	// every interval for as long as the gap lasts).
+	var wentUnmeasured []Instance
+	for k, in := range next {
+		if in.State == StateActive && !in.Measured {
+			if p, ok := prior[k]; !ok || p.Measured {
+				wentUnmeasured = append(wentUnmeasured, in)
+			}
+		}
+	}
 	e.mu.Unlock()
 
 	// Persist the live set (best-effort).
 	_ = e.store.SaveInstances(ctx, activeOnly(snapshot))
+
+	for _, in := range wentUnmeasured {
+		log.Printf("alarms: %q on %s %s stays ACTIVE on its last measurement (%s=%.2f at %s): "+
+			"the metric was not measured this tick, so it cannot be declared healed",
+			in.DefinitionName, in.ObjectType, in.ObjectName, in.Metric, in.Value,
+			in.LastMeasuredAt.Format(time.RFC3339))
+	}
 
 	// Fire notifications for transitions.
 	for _, in := range raised {
@@ -550,6 +630,11 @@ func (e *Engine) collect(ctx context.Context, defs []Definition, u inventory.Uni
 func (e *Engine) vmReading(ctx context.Context, d Definition, vm vprovider.VM) reading {
 	r := reading{objectID: vm.ID, objectName: vm.Name, objectType: TargetVM}
 	if d.Metric == MetricState {
+		// An empty State is the ABSENCE of a reading, not a state: comparing "" to
+		// the definition's StateValue would compare against something nobody read.
+		if strings.TrimSpace(string(vm.State)) == "" {
+			return r
+		}
 		r.stateRaw = string(vm.State)
 		r.hasData = true
 		return r
@@ -561,19 +646,29 @@ func (e *Engine) vmReading(ctx context.Context, d Definition, vm vprovider.VM) r
 	if !ok || s == nil {
 		return r
 	}
-	r.value, r.hasData = metricValue(d.Metric, s), true
+	// metricValue's bool is propagated verbatim: a metric this sample does not carry
+	// must reach Evaluate as "no data", never as a zero value.
+	r.value, r.hasData = metricValue(d.Metric, s)
 	return r
 }
 
 func (e *Engine) hostReading(ctx context.Context, d Definition, h vprovider.Host) reading {
 	r := reading{objectID: h.ID, objectName: h.Name, objectType: TargetHost}
 	if d.Metric == MetricState {
+		if strings.TrimSpace(string(h.State)) == "" {
+			return r
+		}
 		r.stateRaw = string(h.State)
 		r.hasData = true
 		return r
 	}
-	// Host memory % can be derived directly from the inventory row.
-	if d.Metric == MetricMemory && h.MemoryMB > 0 {
+	// Host memory % can be derived directly from the inventory row — but ONLY when
+	// BOTH figures are present. Host.MemUsedMB is `omitempty`
+	// (vprovider/types.go:127) and stays at 0 on every transport that does not
+	// report host memory usage, so using it unguarded published a fabricated 0%:
+	// "host memory > 90%" could never fire and "host memory < 5%" fired forever.
+	// When usage is absent we fall through to the metric series, which may carry it.
+	if d.Metric == MetricMemory && h.MemoryMB > 0 && h.MemUsedMB > 0 {
 		r.value = float64(h.MemUsedMB) / float64(h.MemoryMB) * 100
 		r.hasData = true
 		return r
@@ -585,10 +680,14 @@ func (e *Engine) hostReading(ctx context.Context, d Definition, h vprovider.Host
 	if !ok || s == nil {
 		return r
 	}
-	r.value, r.hasData = metricValue(d.Metric, s), true
+	r.value, r.hasData = metricValue(d.Metric, s)
 	return r
 }
 
+// dsReading derives datastore used-percent from the inventory row. A pool whose
+// CapacityGB is 0 (unreported by the transport) yields NO reading rather than 0%,
+// and any other metric on a datastore target yields none either — same rule as
+// metricValue: an unfilled field is not a measurement.
 func dsReading(d Definition, sp vprovider.StoragePool) reading {
 	r := reading{objectID: sp.ID, objectName: sp.Name, objectType: TargetDatastore}
 	if d.Metric == MetricStoragePct && sp.CapacityGB > 0 {
@@ -603,20 +702,69 @@ func dsReading(d Definition, sp vprovider.StoragePool) reading {
 }
 
 // metricValue projects a metric sample onto the requested metric (percent for
-// cpu/memory; bytes/s proxy for disk).
-func metricValue(m Metric, s *vprovider.MetricSample) float64 {
+// cpu/memory; bytes/s proxy for disk) and reports whether that metric was actually
+// MEASURED. The bool is the whole point of this function: vprovider.MetricSample
+// (vprovider/types.go:359) has no per-field "unmeasured" marker, so a field a
+// backend never filled reads as 0 and is indistinguishable from a measured 0.
+// Returning a bare float64 made vmReading/hostReading feed that 0 straight into
+// Definition.breaches, which is why "CPU > 90%" could never fire and "CPU < 5%"
+// fired permanently on invented data. false keeps the reading out of the
+// comparison entirely (and out of any clear — see Evaluate).
+//
+// What a sample alone allows this package to decide, and what it does not:
+//   - An all-zero sample measured NOTHING. MemLimitBytes is configuration (the
+//     configured RAM of the VM/host), and every backend that takes a real sample
+//     fills it before reading any counter — kvm/live_metrics.go:83,
+//     xen/live_xapi_metrics.go:79, hyperv/live_windows_metrics.go:94-96,
+//     esxi/live_vsphere_metrics.go:144 — so an all-zero struct is an unfilled
+//     sample, not an idle object.
+//   - memory% needs BOTH MemLimitBytes and MemUsageBytes. A zero limit used to
+//     yield a literal 0% (the old `return 0`); a zero usage is an unfilled field
+//     just the same, because a live VM or host never occupies exactly zero bytes.
+//     ESXi reaches exactly that state when neither mem.consumed.average nor
+//     mem.usage.average comes back (esxi/live_vsphere_metrics.go:161,170) while
+//     MemLimitBytes is still filled from the inventory.
+//   - cpu and disk zeros ARE real measurements — an idle vCPU reports 0%, an idle
+//     disk 0 bytes/s — so they are reported as measured. The obligation not to
+//     publish an unread field belongs to the backend, which must fail instead, as
+//     hyperv/live_windows_metrics.go:196 and :279 do. One offender remains outside
+//     this package: xen hostMetrics leaves host CPUPercent at 0 while stating it
+//     does not fabricate it (xen/live_xapi_metrics.go:124-127). No inspection of
+//     the sample here can tell that 0 from an idle host's 0; fixing it belongs to
+//     that backend (return an error, like Hyper-V) or to a measured flag on
+//     MetricSample itself.
+//   - Any other metric is not carried by a MetricSample at all. metric=storage_pct
+//     with target=vm|host is accepted by the API (api/alarms.go validates target
+//     and metric independently) and used to fall through to the old `return 0`,
+//     giving every VM a fabricated 0% datastore usage.
+func metricValue(m Metric, s *vprovider.MetricSample) (float64, bool) {
+	if s == nil || blankSample(s) {
+		return 0, false
+	}
 	switch m {
 	case MetricCPU:
-		return s.CPUPercent
+		return s.CPUPercent, true
 	case MetricMemory:
-		if s.MemLimitBytes > 0 {
-			return float64(s.MemUsageBytes) / float64(s.MemLimitBytes) * 100
+		if s.MemLimitBytes == 0 || s.MemUsageBytes == 0 {
+			return 0, false
 		}
-		return 0
+		return float64(s.MemUsageBytes) / float64(s.MemLimitBytes) * 100, true
 	case MetricDisk:
-		return float64(s.DiskReadBytes + s.DiskWriteBytes)
+		return float64(s.DiskReadBytes + s.DiskWriteBytes), true
 	}
-	return 0
+	return 0, false
+}
+
+// blankSample reports a MetricSample on which nothing at all was measured: every
+// numeric field at its Go zero value. Such a struct is what a backend produces
+// when its counter queries all return nothing (the Hyper-V VM path used to be
+// exactly this before it grew its `measured` flags), and no field of it may be
+// served as a reading. The timestamp is deliberately not part of the test: a
+// stamped-but-empty sample measured nothing either.
+func blankSample(s *vprovider.MetricSample) bool {
+	return s.CPUPercent == 0 && s.MemUsageBytes == 0 && s.MemLimitBytes == 0 &&
+		s.NetRxBytes == 0 && s.NetTxBytes == 0 &&
+		s.DiskReadBytes == 0 && s.DiskWriteBytes == 0
 }
 
 // fire dispatches a transition to every configured channel.

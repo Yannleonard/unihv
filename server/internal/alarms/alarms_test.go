@@ -130,6 +130,135 @@ func TestStateMachine_NoDataNeverRaises(t *testing.T) {
 	}
 }
 
+// TestStateMachine_UnmeasuredHoldsActiveAlarm: losing the measurement must NOT
+// clear a firing alarm. "Unknown" is not "healthy" — a clear here would report a
+// recovery nobody observed, the mirror image of raising on an unmeasured zero. The
+// instance stays ACTIVE, frozen on its last measured value, flagged Measured=false.
+func TestStateMachine_UnmeasuredHoldsActiveAlarm(t *testing.T) {
+	def := Definition{ID: "d", Name: "CPU>90", Target: TargetVM, Metric: MetricCPU,
+		Comparator: CmpGT, Threshold: 90, DurationSec: 0, Severity: SeverityCritical, Enabled: true}
+	t0 := time.Date(2026, 8, 10, 9, 0, 0, 0, time.UTC)
+
+	next, raised, _ := Evaluate([]Definition{def}, rmap("d", numReading("vm1", "web", 97)), nil, t0)
+	if len(raised) != 1 || !next["d:vm1"].Measured || next["d:vm1"].LastMeasuredAt != t0 {
+		t.Fatalf("setup: expected a measured raise at %v, got raised=%d inst=%+v", t0, len(raised), next["d:vm1"])
+	}
+
+	// Metric no longer measured: hold, do not clear, do not notify.
+	t1 := t0.Add(time.Minute)
+	gap := reading{objectID: "vm1", objectName: "web", objectType: TargetVM, hasData: false}
+	next2, raised2, cleared2 := Evaluate([]Definition{def}, rmap("d", gap), next, t1)
+	if len(cleared2) != 0 {
+		t.Fatalf("an unmeasured metric must never clear a firing alarm, got %+v", cleared2)
+	}
+	if len(raised2) != 0 {
+		t.Fatalf("an unmeasured metric must never raise, got %+v", raised2)
+	}
+	held, ok := next2["d:vm1"]
+	if !ok || held.State != StateActive {
+		t.Fatalf("expected the alarm to stay ACTIVE across the measurement gap, got %+v", held)
+	}
+	if held.Measured {
+		t.Fatalf("held instance must be flagged Measured=false, got %+v", held)
+	}
+	if held.Value != 97 || held.LastMeasuredAt != t0 || held.RaisedAt != t0 {
+		t.Fatalf("held instance must keep its LAST measurement (97 at %v), got %+v", t0, held)
+	}
+
+	// Measurement returns and says healed: only now does it clear.
+	t2 := t1.Add(time.Minute)
+	_, _, cleared3 := Evaluate([]Definition{def}, rmap("d", numReading("vm1", "web", 3)), next2, t2)
+	if len(cleared3) != 1 {
+		t.Fatalf("expected the clear once a real measurement showed the heal, got %d", len(cleared3))
+	}
+}
+
+// TestStateMachine_UnmeasuredDropsPendingWindow: a breach window that is not yet
+// active cannot survive a hole in the data — "breaching continuously for
+// DurationSec" is unclaimable across a tick nobody measured, so the window
+// restarts and the raise happens a full duration after measurement resumes.
+func TestStateMachine_UnmeasuredDropsPendingWindow(t *testing.T) {
+	def := Definition{ID: "d", Name: "CPU>90", Target: TargetVM, Metric: MetricCPU,
+		Comparator: CmpGT, Threshold: 90, DurationSec: 300, Severity: SeverityWarning, Enabled: true}
+	t0 := time.Date(2026, 8, 10, 9, 0, 0, 0, time.UTC)
+	next, _, _ := Evaluate([]Definition{def}, rmap("d", numReading("vm1", "web", 95)), nil, t0)
+	if next["d:vm1"].breachSince != t0 {
+		t.Fatalf("setup: expected a pending window opened at %v, got %+v", t0, next["d:vm1"])
+	}
+	gap := reading{objectID: "vm1", objectName: "web", objectType: TargetVM, hasData: false}
+	next, _, _ = Evaluate([]Definition{def}, rmap("d", gap), next, t0.Add(time.Minute))
+	if _, still := next["d:vm1"]; still {
+		t.Fatalf("a pending (not yet active) instance must not survive a measurement gap, got %+v", next["d:vm1"])
+	}
+	// Measurement resumes at t0+2m, still breaching: the window restarts there, so
+	// t0+5m (past the ORIGINAL window) must not raise yet.
+	next, raised, _ := Evaluate([]Definition{def}, rmap("d", numReading("vm1", "web", 95)), next, t0.Add(2*time.Minute))
+	if len(raised) != 0 {
+		t.Fatalf("unexpected raise on the first tick after the gap")
+	}
+	_, raised, _ = Evaluate([]Definition{def}, rmap("d", numReading("vm1", "web", 95)), next, t0.Add(5*time.Minute))
+	if len(raised) != 0 {
+		t.Fatalf("expected the duration to be counted from AFTER the gap, got a raise at t0+5m")
+	}
+	_, raised, _ = Evaluate([]Definition{def}, rmap("d", numReading("vm1", "web", 95)), next, t0.Add(7*time.Minute))
+	if len(raised) != 1 {
+		t.Fatalf("expected a raise once the full duration elapsed after the gap, got %d", len(raised))
+	}
+}
+
+// TestMetricValue_ReportsWhetherMeasured pins the (value, measured) contract:
+// a MetricSample has no per-field "unmeasured" marker, so metricValue must reject
+// every projection it cannot honestly make instead of returning a zero.
+func TestMetricValue_ReportsWhetherMeasured(t *testing.T) {
+	full := &vprovider.MetricSample{
+		Timestamp: time.Now().UTC(), CPUPercent: 42,
+		MemUsageBytes: 2 << 30, MemLimitBytes: 8 << 30,
+		DiskReadBytes: 1000, DiskWriteBytes: 2000,
+	}
+	cases := []struct {
+		name     string
+		metric   Metric
+		sample   *vprovider.MetricSample
+		want     float64
+		measured bool
+	}{
+		{"cpu-measured", MetricCPU, full, 42, true},
+		{"memory-measured", MetricMemory, full, 25, true},
+		{"disk-measured", MetricDisk, full, 3000, true},
+		// An idle vCPU genuinely reports 0%: that zero IS a measurement, and refusing
+		// it would make "cpu < 5%" unfireable on an idle VM.
+		{"cpu-zero-is-a-measurement", MetricCPU, &vprovider.MetricSample{
+			Timestamp: time.Now().UTC(), MemLimitBytes: 8 << 30, MemUsageBytes: 1 << 30}, 0, true},
+		// No memory limit: the old code returned a literal 0%, which made
+		// "memory < 5%" fire permanently on every such VM.
+		{"memory-without-limit", MetricMemory, &vprovider.MetricSample{
+			Timestamp: time.Now().UTC(), CPUPercent: 40, MemUsageBytes: 1 << 30}, 0, false},
+		// Limit known but usage never filled (the ESXi case where neither
+		// mem.consumed.average nor mem.usage.average comes back).
+		{"memory-without-usage", MetricMemory, &vprovider.MetricSample{
+			Timestamp: time.Now().UTC(), CPUPercent: 40, MemLimitBytes: 8 << 30}, 0, false},
+		// A sample on which nothing at all was filled.
+		{"blank-sample-cpu", MetricCPU, &vprovider.MetricSample{Timestamp: time.Now().UTC()}, 0, false},
+		{"blank-sample-disk", MetricDisk, &vprovider.MetricSample{}, 0, false},
+		{"nil-sample", MetricCPU, nil, 0, false},
+		// storage_pct/state are not carried by a MetricSample at all; the API accepts
+		// target=vm with metric=storage_pct, and this used to read as 0% for every VM.
+		{"storage-pct-not-in-a-sample", MetricStoragePct, full, 0, false},
+		{"state-not-in-a-sample", MetricState, full, 0, false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got, measured := metricValue(c.metric, c.sample)
+			if measured != c.measured {
+				t.Fatalf("measured = %v, want %v (value %v)", measured, c.measured, got)
+			}
+			if measured && got != c.want {
+				t.Fatalf("value = %v, want %v", got, c.want)
+			}
+		})
+	}
+}
+
 // TestStateMachine_DisabledDefinitionIgnored.
 func TestStateMachine_DisabledDefinitionIgnored(t *testing.T) {
 	def := Definition{ID: "d", Name: "cpu", Target: TargetVM, Metric: MetricCPU,
@@ -407,10 +536,12 @@ func (f *fakeStore) SaveInstances(_ context.Context, insts []Instance) error {
 }
 func (f *fakeStore) LoadInstances(context.Context) ([]Instance, error) { return nil, nil }
 
-// fakeInv is a mutable InventorySource returning VMs with a chosen state.
+// fakeInv is a mutable InventorySource returning VMs (and optionally hosts) with a
+// chosen state.
 type fakeInv struct {
-	mu  sync.Mutex
-	vms []vprovider.VM
+	mu    sync.Mutex
+	vms   []vprovider.VM
+	hosts []vprovider.Host
 }
 
 func (f *fakeInv) set(vms []vprovider.VM) {
@@ -424,7 +555,191 @@ func (f *fakeInv) All(context.Context, time.Time) inventory.Unified {
 	defer f.mu.Unlock()
 	cp := make([]vprovider.VM, len(f.vms))
 	copy(cp, f.vms)
-	return inventory.Unified{VMs: cp}
+	hp := make([]vprovider.Host, len(f.hosts))
+	copy(hp, f.hosts)
+	return inventory.Unified{VMs: cp, Hosts: hp}
+}
+
+// fakeMetrics is a mutable MetricsSource serving one canned sample for every
+// entity, so a test can take the measurement away mid-run.
+type fakeMetrics struct {
+	mu     sync.Mutex
+	sample *vprovider.MetricSample
+	ok     bool
+}
+
+func (f *fakeMetrics) set(s *vprovider.MetricSample, ok bool) {
+	f.mu.Lock()
+	f.sample, f.ok = s, ok
+	f.mu.Unlock()
+}
+
+func (f *fakeMetrics) LatestSample(context.Context, string, string) (*vprovider.MetricSample, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if !f.ok || f.sample == nil {
+		return nil, false
+	}
+	cp := *f.sample
+	return &cp, true
+}
+
+// recordingNotifier captures dispatched events so a test can assert that NO
+// transition was notified.
+type recordingNotifier struct {
+	mu     sync.Mutex
+	events []NotifyEvent
+}
+
+func (n *recordingNotifier) Notify(_ context.Context, _ Channel, ev NotifyEvent) {
+	n.mu.Lock()
+	n.events = append(n.events, ev)
+	n.mu.Unlock()
+}
+
+func (n *recordingNotifier) snapshot() []NotifyEvent {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	out := make([]NotifyEvent, len(n.events))
+	copy(out, n.events)
+	return out
+}
+
+// metricDefStore builds a store with a single metric definition wired to one
+// (recorded) channel.
+func metricDefStore(d Definition) *fakeStore {
+	d.NotifyChannelIDs = []string{"c1"}
+	return &fakeStore{
+		chans: map[string]Channel{"c1": {ID: "c1", Name: "rec", Type: ChannelWebhook, Config: "http://unused.invalid"}},
+		defs:  []Definition{d},
+	}
+}
+
+// TestEngineTick_UnmeasuredMemoryNeverRaises is the audit's exact consequence, at
+// engine level: a sample carrying no memory limit used to read as 0%, so a
+// "memory < 5%" definition fired permanently on invented data. The reading must be
+// absent instead — and must appear as soon as a real measurement arrives.
+func TestEngineTick_UnmeasuredMemoryNeverRaises(t *testing.T) {
+	fs := metricDefStore(Definition{
+		ID: "d1", Name: "mem<5", Target: TargetVM, Metric: MetricMemory,
+		Comparator: CmpLT, Threshold: 5, DurationSec: 0, Severity: SeverityWarning, Enabled: true,
+	})
+	inv := &fakeInv{vms: []vprovider.VM{{ID: "vm1", Name: "web", ProviderID: "p1", State: vprovider.StateRunning}}}
+	// CPU measured, memory not: MemLimitBytes/MemUsageBytes were never filled.
+	mets := &fakeMetrics{sample: &vprovider.MetricSample{Timestamp: time.Now().UTC(), CPUPercent: 40}, ok: true}
+	notif := &recordingNotifier{}
+	e := New(inv, mets, fs, notif, time.Hour)
+
+	e.Tick(context.Background(), time.Now().UTC())
+	if got := e.Active(); len(got) != 0 {
+		t.Fatalf("unmeasured memory must not raise anything, got %+v", got)
+	}
+	if evs := notif.snapshot(); len(evs) != 0 {
+		t.Fatalf("no notification may be sent for an unmeasured metric, got %+v", evs)
+	}
+
+	// A real measurement (1 GiB of 8 GiB = 12.5%) still does not breach "< 5%".
+	mets.set(&vprovider.MetricSample{Timestamp: time.Now().UTC(), CPUPercent: 40,
+		MemUsageBytes: 1 << 30, MemLimitBytes: 8 << 30}, true)
+	e.Tick(context.Background(), time.Now().UTC())
+	if got := e.Active(); len(got) != 0 {
+		t.Fatalf("12.5%% memory must not breach < 5%%, got %+v", got)
+	}
+
+	// A real measurement below the threshold does raise, with the measured value.
+	mets.set(&vprovider.MetricSample{Timestamp: time.Now().UTC(), CPUPercent: 40,
+		MemUsageBytes: 1 << 28, MemLimitBytes: 8 << 30}, true) // 3.125%
+	e.Tick(context.Background(), time.Now().UTC())
+	got := e.Active()
+	if len(got) != 1 {
+		t.Fatalf("expected 1 active alarm on a MEASURED breach, got %+v", got)
+	}
+	if !got[0].Measured || got[0].Value < 3.1 || got[0].Value > 3.2 {
+		t.Fatalf("expected a measured ~3.125%% reading, got %+v", got[0])
+	}
+}
+
+// TestEngineTick_LostMeasurementHoldsAlarm proves the other direction end to end:
+// when the provider stops returning samples, the firing alarm is HELD (no
+// "cleared" notification, value frozen) instead of silently resolving.
+func TestEngineTick_LostMeasurementHoldsAlarm(t *testing.T) {
+	fs := metricDefStore(Definition{
+		ID: "d1", Name: "cpu>90", Target: TargetVM, Metric: MetricCPU,
+		Comparator: CmpGT, Threshold: 90, DurationSec: 0, Severity: SeverityCritical, Enabled: true,
+	})
+	inv := &fakeInv{vms: []vprovider.VM{{ID: "vm1", Name: "web", ProviderID: "p1", State: vprovider.StateRunning}}}
+	mets := &fakeMetrics{sample: &vprovider.MetricSample{
+		Timestamp: time.Now().UTC(), CPUPercent: 97, MemUsageBytes: 1 << 30, MemLimitBytes: 8 << 30}, ok: true}
+	notif := &recordingNotifier{}
+	e := New(inv, mets, fs, notif, time.Hour)
+
+	e.Tick(context.Background(), time.Now().UTC())
+	if got := e.Active(); len(got) != 1 || !got[0].Measured {
+		t.Fatalf("setup: expected 1 measured active alarm, got %+v", got)
+	}
+
+	// The provider can no longer measure (GetMetrics failing => LatestSample false).
+	mets.set(nil, false)
+	e.Tick(context.Background(), time.Now().UTC())
+	got := e.Active()
+	if len(got) != 1 {
+		t.Fatalf("losing the measurement must NOT resolve the alarm, got %+v", got)
+	}
+	if got[0].Measured {
+		t.Fatalf("held alarm must be flagged Measured=false, got %+v", got[0])
+	}
+	if got[0].Value != 97 {
+		t.Fatalf("held alarm must keep its last measured value 97, got %v", got[0].Value)
+	}
+	for _, ev := range notif.snapshot() {
+		if ev.Event == "cleared" {
+			t.Fatalf("a cleared notification was sent for a metric nobody measured: %+v", ev)
+		}
+	}
+
+	// Measurement returns and shows the heal: only then does it clear + notify.
+	mets.set(&vprovider.MetricSample{Timestamp: time.Now().UTC(), CPUPercent: 4,
+		MemUsageBytes: 1 << 30, MemLimitBytes: 8 << 30}, true)
+	e.Tick(context.Background(), time.Now().UTC())
+	if got := e.Active(); len(got) != 0 {
+		t.Fatalf("expected the alarm to clear on a measured heal, got %+v", got)
+	}
+	var sawCleared bool
+	for _, ev := range notif.snapshot() {
+		if ev.Event == "cleared" {
+			sawCleared = true
+		}
+	}
+	if !sawCleared {
+		t.Fatal("expected a cleared notification once a real measurement showed the heal")
+	}
+}
+
+// TestHostReading_MemoryWithoutUsageIsNotAReading: Host.MemUsedMB is omitempty and
+// stays 0 on transports that do not report host memory usage, so deriving a percent
+// from it unguarded made "host memory < 5%" fire forever on those hosts.
+func TestHostReading_MemoryWithoutUsageIsNotAReading(t *testing.T) {
+	def := Definition{ID: "d1", Name: "hostmem<5", Target: TargetHost, Metric: MetricMemory,
+		Comparator: CmpLT, Threshold: 5, DurationSec: 0, Severity: SeverityWarning, Enabled: true}
+	fs := metricDefStore(def)
+	inv := &fakeInv{hosts: []vprovider.Host{{ID: "h1", Name: "esx01", ProviderID: "p1",
+		State: vprovider.NodeUp, MemoryMB: 65536}}} // MemUsedMB deliberately unset
+	notif := &recordingNotifier{}
+	e := New(inv, nil, fs, notif, time.Hour)
+
+	e.Tick(context.Background(), time.Now().UTC())
+	if got := e.Active(); len(got) != 0 {
+		t.Fatalf("an unreported host memory usage must not raise, got %+v", got)
+	}
+
+	// With a real usage figure the same definition evaluates normally.
+	inv.mu.Lock()
+	inv.hosts[0].MemUsedMB = 1024 // 1.5625% of 64 GiB
+	inv.mu.Unlock()
+	e.Tick(context.Background(), time.Now().UTC())
+	if got := e.Active(); len(got) != 1 || !got[0].Measured {
+		t.Fatalf("expected 1 measured host alarm once usage is reported, got %+v", got)
+	}
 }
 
 // TestEngineTick_FiresWebhookOnRaise drives a full engine Tick through fakes and

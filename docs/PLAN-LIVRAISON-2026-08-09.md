@@ -25,6 +25,10 @@ agents, avant d'etre retenus.
 **Base** : arbre de travail courant (131 fichiers modifiés vs HEAD `53ea58d`)
 **Périmètre mesuré** : 71 026 lignes Go de production, 10 524 lignes de test Go (14,8 %), 41 673 lignes TS/TSX, 249 lignes de test UI (0,6 %).
 
+> **État d'avancement → [§ 4bis, Journal d'avancement](#4bis-journal-davancement).** Le constat et le plan ci-dessous sont figés au 2026-08-09 ; l'état, lui, vit dans le journal, qui se met à jour dans le même commit que le code. Dernière mise à jour : **2026-08-10 — V0 et V1 closes, V2 non démarrée (≈ 8 % de la charge).**
+>
+> Règle du journal : **une case n'est cochée que contre une preuve nommée.** Une case cochée sans preuve est exactement le constat n° 35 de cet audit, reproduit sur le document qui le dénonce.
+
 ---
 
 ## 1. Où en est le produit
@@ -210,6 +214,104 @@ Voir mensonges 4 et 5. Un client soumis à HDS, PCI DSS ou NIS2 ne peut pas dép
 | **Jalon « livrable à un client pilote »** | fin V6, ~7 à 9 mois mono-dev |
 
 Ce n'est pas une estimation pessimiste. Les vagues V4 et V7 représentent à elles seules la moitié de la charge, et V4 est du développement neuf : le seam d'import de disque n'existe pour aucun provider sauf KVM partiellement (`kvm/live_libvirt.go:1952-1954`).
+
+---
+
+## 4bis. Journal d'avancement
+
+**Ce journal est la seule source d'état du plan. Il se met à jour dans le même commit que le code qu'il décrit.**
+
+Le constat n° 35 de cet audit reproche à trois documents d'afficher « ✅ livré » sur des lignes qui sont en réalité des bloquants. Ce journal existe pour ne pas reproduire ce défaut, et il n'a le droit d'exister qu'à une condition : **une case n'est cochée que contre une preuve nommée**. D'où trois états, jamais deux :
+
+| Marque | Signification |
+|---|---|
+| **✅ prouvé** | un test ou un gate CI échoue si la propriété disparaît — la preuve est nommée |
+| **◑ fait, non prouvé** | le code est écrit et compile, mais seule une relecture l'atteste. À convertir en ✅ ou à démentir |
+| **✖ non fait** | y compris « partiellement fait » : un livrable à moitié câblé compte comme non fait |
+
+### État par vague
+
+| Vague | Charge | État | Preuve / reste |
+|---|---|---|---|
+| **V0** Filet de vérification | M | **✅ 6/6** | 1 critère d'acceptation non prouvé (couverture par fichier) |
+| **V1** Arrêt de l'hémorragie | M | **✅ 11/11** | 3 critères non prouvés — exigent l'hôte réel |
+| V2 Échéances dures et sécurité | L | ✖ | contient les **deux échéances à date fixe** (B2) |
+| V3 Élargissement des seams | L | ✖ | |
+| V4 Pipeline de données réel | XL | ✖ | |
+| V5 Modèle de tâches asynchrone | L | ✖ | |
+| V6 Cycle de vie des connexions | M/L | ✖ | |
+| V7 Complétude par provider | XL | ✖ | |
+| V8 Surfaces manquantes | L | ✖ | |
+| V9 Clusters, HA, DRS | L | ✖ | |
+| V10 UI | L | ✖ | |
+| V11 Structurel et opérabilité | L | ✖ | |
+
+**~5 semaines-développeur sur 52 à 70 (≈ 8 %).** Jalon « démontrable sans mentir » = fin V2. Jalon « livrable à un client pilote » = fin V6.
+
+### V0, item par item — commit `c897a8c`, complété le 2026-08-10
+
+| # | État | Preuve |
+|---|---|---|
+| 1 | ✅ | `.github/workflows/ci.yml:310` job `go-windows-cross` : `GOOS=windows` build + vet, `_test.go` inclus. Une erreur de type dans `main_windows.go` rougit CI. `:354` `go-windows-native` est gaté par label, la solution de repli que le plan prévoyait |
+| 2 | ✅ | quatre `*live_conformance_test.go`, plus le run ESXi sous matrice live : `TestESXiLiveConformance_VCSim_LiveCaps` (`esxi/live_conformance_test.go:69`) construit le provider via `startVCSimWithCaps(t, …, LiveCaps)` (`:71`), ce qui exécute enfin la surface d'extension vSphere |
+| 3 | ✅ | `CreateVMMaterializesDisksAndNICs` (`conformance.go:330`) relit la VM et compte disques, NIC, vCPU et mémoire ; `DeleteDisksIsHonoured` (`:393`) vérifie **les deux sens**, ce qui attrape l'inversion ESXi où `Destroy_Task` supprime les disques case décochée ; `Clone` (`:509`) exige un backing indépendant et un id de disque distinct |
+| 4 | ✅ | `RunNoFabricatedSuccess` (`conformance.go:791`), câblé sur les quatre providers |
+| 5 | ✅ | `RunCapabilityReachability` (`conformance.go:1013`) |
+| 6 | ✅ | `RequireLiveEnv` / `RequireKnownGaps` + `.github/workflows/integration.yml` |
+
+**Reste ouvert en V0** — ✖ le critère « `go test -cover` publie une couverture non nulle pour `live_vsphere_{storage,network,failover,placement}.go` ». La couverture Go est **par paquet**, pas par fichier ; rien ne l'atteste aujourd'hui. Soit on écrit le gate qui la calcule par fichier, soit on retire le critère.
+
+### V1, item par item — commit `c897a8c` + ce commit
+
+| # | État | Preuve, ou ce qui manque |
+|---|---|---|
+| 1 | ✅ | `migrate.Run` refuse avant toute création ; `io.Discard` a disparu du paquet |
+| 2 | ✅ | `backup.Restore` refuse avant `CreateVM` — `backup_test.go:493` |
+| 3 | ✅ | moteur + store + formulaire + avertissement ; le snapshot de cohérence est supprimé par un `defer` posé dès sa création (`replication.go:541-543`, fonction `dropSnapshot` `:645`), donc sur succès, échec **et** panique ; `Retain` **retiré du contrat** (UI, store, moteur), la clé JSON restant déclarée une release en compatibilité et toute valeur non nulle refusée en la nommant (`api/replication.go:40,60`) |
+| 4 | ✅ | `resolveEncryptionKey` en tête de `BackupNow` (`backup.go:476`) |
+| 5 | ✅ | `CapClone` retiré des matrices **live** : Hyper-V `provider.go:300` (`caps &^= vp.CapClone`), ESXi `live_vsphere.go:91` et Xen `live_xapi.go:76` (`LiveCaps = FullCaps &^ vp.CapClone \| …`). Il reste dans `FullCaps`, la matrice du simulateur, qui lui le sait cloner. `CapEvents` retiré du WinRM (`live_winrm.go:121`) |
+| 6 | ◑ | drapeaux `measured` sur le chemin VM (`live_windows_metrics.go:106` déclaration, `:196` la garde qui transforme une classe muette en erreur). Les quatre noms de classe restent **non relevés sur hôte réel** → V2 item 10. Le commentaire de l'agent nomme désormais la forme exacte que le code interroge — `_HyperV_HyperV_`, doublé (`main_windows.go:970-983`) — au lieu d'une forme simple qui n'existe nulle part dans le code |
+| 7 | ✅ | `metricValue → (float64, bool)` ; une mesure perdue **ne peut ni lever ni résoudre** une alarme — `TestEngineTick_LostMeasurementHoldsAlarm` |
+| 8 | ✅ | `api/insights.go:insightsEvidence` construit le `ProtectionIndex` depuis `ListVMBackupPolicies` **et** `ListReplicationPolicies` ; **l'un des deux en échec ⇒ index nil**, donc règle muette et `insights.protection_unevaluated`, jamais « non protégée » |
+| 9 | ✅ | catalogue + seed + `TestEveryCatalogPermissionIsEnforced` : un test échoue si une permission n'a aucune route |
+| 10 | ✅ | `useVMActions.tsx:14,184,1834-1838` — Linked clone, Boot order, TPM retirés |
+| 11 | ✅ | les trois documents re-dérivés depuis le code, plus `ARCHITECTURE-GLOBALE.md` et `plan/02-vsphere-parity-matrix.md` corrigés dans ce commit |
+
+**Restes ouverts de V1, tous routés :**
+
+| Reste | Pourquoi non clos | Routé vers |
+|---|---|---|
+| `cluster.single_host` est muet pour **tous** les providers | l'attestation « mon `ListClusters` énumère tous les nœuds » est un fait que seul le transport connaît, et aucun provider ne l'expose. Coder une liste de providers en dur dans l'API serait cette couche affirmant ce qu'elle ne peut pas observer | V3 / V7 |
+| `state.warnings` n'atteint la vue liste que par un `title=` sur une icône de 13 px | le bandeau lisible est dans le tiroir Historique | V10 |
+| `retain` encore déclaré dans `api/replication.go:40` | compatibilité des navigateurs sur un bundle en cache ; supprimable après une release | V11 |
+
+### Ce qui a réellement été exécuté (2026-08-10)
+
+Aucun toolchain Go n'est installé sur le poste : tout passe par `golang:1.25.11-alpine` en conteneur, comme `build.ps1` le prévoit. Une revue faite « à la lecture » n'est pas une vérification, et le distinguo est la raison d'être de la colonne ◑.
+
+| Gate | Résultat |
+|---|---|
+| `go build ./...` | ✅ |
+| `GOOS=windows go build ./server/cmd/hyperv-agent` | ✅ |
+| `go vet ./server/...` | ✅ |
+| `GOOS=windows go vet ./server/...` | ✅ |
+| `go test ./server/...` | ✅ **24 paquets, 0 échec** |
+| `gofmt -l` sur les paquets touchés | ✅ vide |
+| `tsc -b` | ✅ |
+| `eslint . --ext .ts,.tsx` | ✅ 0 erreur (32 avertissements préexistants) |
+| `vitest run` | ✅ 27/27 |
+
+Non exécuté, et donc non coché : tout ce qui exige un hôte hyperviseur réel (tableau ci-dessous), et les jobs `integration.yml`, qui demandent `qemu-img` et libvirtd.
+
+### Critères d'acceptation qui exigent l'hôte réel
+
+Ils ne sont **pas** cochables depuis un poste de développement, et ne le seront pas tant que l'hôte `hv` (10.102.0.12) n'aura pas été instrumenté :
+
+| Critère | Vague |
+|---|---|
+| V2V vers un provider sans seam d'import ⇒ 422 **et aucune VM créée** (`Get-VM` / `govc ls` / `virsh list`) | V1.1 |
+| 10 cycles de réplication ⇒ `Get-VMSnapshot` ne montre aucun `unihv-repl-*` | V1.3 |
+| relevé de `Get-CimClass -Namespace root\cimv2 -ClassName Win32_PerfFormattedData_*HyperV*` | V1.6 / V2.10 |
 
 ---
 

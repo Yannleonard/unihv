@@ -17,8 +17,11 @@ import (
 //
 //	migrate/backup/replication      -> delegated to engineError (below):
 //	                                   422 for a refused V2V/restore/DR cycle,
-//	                                   409 not_configured for a missing setting,
-//	                                   409 conflict for a corrupted artifact
+//	                                   405 for a capability the hypervisor lacks,
+//	                                   409 not_configured for a missing/unusable
+//	                                   setting, 409 conflict for a corrupted or
+//	                                   unreadable artifact, 404 for an unknown id,
+//	                                   503 for a storage backend that refused a write
 //	provider.ErrUnsupported         -> 405 method_not_allowed
 //	provider.ErrNotFound            -> 404 not_found
 //	provider.ErrContainerRunning    -> 409 conflict (with MsgContainerRunning)
@@ -106,21 +109,62 @@ func mapError(err error) error {
 //     the target named in the payload has no disk-import path. See the report note
 //     — 501 would describe the missing capability more precisely, but the contract
 //     here has no 501 and a 5xx invites "retry later", which is false.
-//   - a missing encryption key -> 409 not_configured. Not a payload problem: no
-//     body change fixes it, only a setting does.
-//   - a corrupted/unverifiable artifact -> 409 conflict. The request is fine; the
-//     stored object is not what the manifest says it is.
+//   - a VM whose disk layout the backup pipeline cannot capture -> 422, same
+//     reading, and deliberately NOT the 405 below: ExportVM yields one image
+//     stream, so a 4-disk VM is refused on a hypervisor that backs up its 1-disk
+//     neighbour correctly. Answering "not supported by the target orchestrator"
+//     would send the operator to change hypervisor, which fixes nothing.
+//   - a capability the hypervisor does not have (no CapExport on a backup source,
+//     no CapGetVM to count its disks, no CapCreateVM on a restore target) -> 405,
+//     the same answer provider.ErrUnsupported and vprovider.ErrUnsupported already
+//     get. This is the routed finding: these came out as 500 "An internal error
+//     occurred.", which reads as "UniHV is broken" for what is really "this
+//     hypervisor cannot do that", and teaches an operator to ignore 500s.
+//   - a missing OR unusable encryption key -> 409 not_configured. Not a payload
+//     problem: no body change fixes it, only a setting does. Both share the status
+//     because the operator's next action is identical — open Settings and fix
+//     backup.encryption_key — while the preserved sentence says which it was.
+//   - a corrupted/unverifiable artifact, or a stored backup that cannot be read
+//     back (missing manifest, unparseable manifest, artifact the backend will not
+//     serve) -> 409 conflict. The request is fine; the stored object is not what
+//     the record says it is. Notably NOT 503: the backup engine cannot tell a
+//     deleted object from an unreachable bucket through storage.ObjectStore's
+//     untyped errors, and 503 would promise that waiting brings back an object
+//     that may have been deleted. 409 promises nothing and the message carries the
+//     backend's own words.
+//   - a storage backend that refused a WRITE -> 503. Here the ambiguity above does
+//     not exist: nothing was stored, so "the backend did not accept it, retry when
+//     it is back" is unconditionally true. An unknown backend id travels wrapped in
+//     the same sentinel, so that branch looks underneath and answers 404 instead —
+//     a backend that was never configured is not a backend that is down.
+//   - an id that names nothing (policy, source hypervisor, restore target) -> 404.
 func engineError(err error) *authz.APIError {
 	detail := authz.SanitizeMessage(err.Error())
 	switch {
 	case errors.Is(err, migrate.ErrNoImportSeam),
 		errors.Is(err, bk.ErrRestoreUnsupported),
+		errors.Is(err, bk.ErrDiskLayoutUnsupported),
 		errors.Is(err, replication.ErrNoDataTransferred):
 		return authz.Errorf(authz.ErrValidation, detail)
-	case errors.Is(err, bk.ErrEncryptionKeyMissing):
+	case errors.Is(err, bk.ErrCapabilityMissing):
+		return authz.Errorf(authz.ErrMethodNotAllowed, detail)
+	case errors.Is(err, bk.ErrEncryptionKeyMissing),
+		errors.Is(err, bk.ErrEncryptionKeyInvalid):
 		return authz.Errorf(authz.ErrNotConfigured, detail)
-	case errors.Is(err, bk.ErrIntegrityMismatch):
+	case errors.Is(err, bk.ErrIntegrityMismatch),
+		errors.Is(err, bk.ErrBackupUnusable):
 		return authz.Errorf(authz.ErrConflict, detail)
+	case errors.Is(err, bk.ErrNotFound):
+		return authz.Errorf(authz.ErrNotFound, detail)
+	case errors.Is(err, bk.ErrBackendUnavailable):
+		// The engine wraps the resolver's error with %w, so "backend b-7 does not
+		// exist" arrives here carrying store.ErrNotFound underneath. That is a 404,
+		// not a 503; without this check the generic store.ErrNotFound branch in
+		// mapError would never be reached, because engineError runs before it.
+		if errors.Is(err, store.ErrNotFound) {
+			return authz.Errorf(authz.ErrNotFound, detail)
+		}
+		return authz.Errorf(authz.ErrUnavailable, detail)
 	}
 	return nil
 }

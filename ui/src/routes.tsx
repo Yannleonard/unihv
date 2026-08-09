@@ -3,54 +3,68 @@
 // else is wrapped in RequireAuth + AppShell, and admin sections additionally in
 // RequirePerm. Route → view → required perm mirrors the locked view list.
 
+import { lazy } from "react";
 import { createBrowserRouter, Navigate } from "react-router-dom";
 import { AppShell } from "./components/AppShell";
 import { RequireAuth, RequirePerm } from "./components/RouteGuards";
 
+// First-load critical views stay static: the auth flow (Login / TotpChallenge /
+// Bootstrap) and the post-auth landing page (Dashboard) must render with no
+// Suspense round-trip. Everything else is code-split via React.lazy so the
+// admin / Helm / K8s / VM views no longer ship in the main bundle — Vite/Rollup
+// emit one chunk per dynamic import. A top-level <Suspense> in App.tsx catches
+// the suspended route elements.
 import { Login } from "./views/Login";
 import { TotpChallenge } from "./views/TotpChallenge";
 import { Bootstrap } from "./views/Bootstrap";
 import { Dashboard } from "./views/Dashboard";
-import { FinOps } from "./views/FinOps";
-import { Insights } from "./views/Insights";
-import { Alarms } from "./views/Alarms";
-import { Hosts } from "./views/Hosts";
-import { Workloads } from "./views/Workloads";
-import { WorkloadDetail } from "./views/WorkloadDetail";
-import { VirtualMachines } from "./views/VirtualMachines";
-import { VirtualMachineDetail } from "./views/VirtualMachineDetail";
-import { VMCreateWizard } from "./views/VMCreateWizard";
-import { VMNetworks } from "./views/VMNetworks";
-import { VMStorage } from "./views/VMStorage";
-import { VMClusters } from "./views/VMClusters";
-import { ResourcePools } from "./views/ResourcePools";
-import { HypervisorConnections } from "./views/HypervisorConnections";
-import { StorageBackends } from "./views/StorageBackends";
-import { Migration } from "./views/Migration";
-import { Replication } from "./views/Replication";
-import { VMBackups } from "./views/VMBackups";
-import { Stacks } from "./views/Stacks";
-import { StackEditor } from "./views/StackEditor";
-import { Marketplace } from "./views/Marketplace";
-import { Images } from "./views/Images";
-import { Networks } from "./views/Networks";
-import { Volumes } from "./views/Volumes";
-import { Backups } from "./views/Backups";
-import { SwarmServices } from "./views/SwarmServices";
-import { K8sWorkloads } from "./views/K8sWorkloads";
-import { K8sStorage } from "./views/K8sStorage";
-import { K8sCluster } from "./views/K8sCluster";
-import { Helm } from "./views/Helm";
-import { Audit } from "./views/Audit";
-import { Users } from "./views/Users";
-import { Roles } from "./views/Roles";
-import { Registries } from "./views/Registries";
-import { Catalogs } from "./views/Catalogs";
-import { Authentication } from "./views/Authentication";
-import { Settings } from "./views/Settings";
-import { ApiTokens } from "./views/ApiTokens";
-import { Profile } from "./views/Profile";
-import { NotFound } from "./views/NotFound";
+
+const FinOps = lazy(() => import("./views/FinOps").then((m) => ({ default: m.FinOps })));
+const Insights = lazy(() => import("./views/Insights").then((m) => ({ default: m.Insights })));
+const Alarms = lazy(() => import("./views/Alarms").then((m) => ({ default: m.Alarms })));
+const Hosts = lazy(() => import("./views/Hosts").then((m) => ({ default: m.Hosts })));
+const Workloads = lazy(() => import("./views/Workloads").then((m) => ({ default: m.Workloads })));
+const WorkloadDetail = lazy(() => import("./views/WorkloadDetail").then((m) => ({ default: m.WorkloadDetail })));
+const VirtualMachines = lazy(() => import("./views/VirtualMachines").then((m) => ({ default: m.VirtualMachines })));
+const VirtualMachineDetail = lazy(() => import("./views/VirtualMachineDetail").then((m) => ({ default: m.VirtualMachineDetail })));
+const VMCreateWizard = lazy(() => import("./views/VMCreateWizard").then((m) => ({ default: m.VMCreateWizard })));
+const VMNetworks = lazy(() => import("./views/VMNetworks").then((m) => ({ default: m.VMNetworks })));
+const VMStorage = lazy(() => import("./views/VMStorage").then((m) => ({ default: m.VMStorage })));
+const VMClusters = lazy(() => import("./views/VMClusters").then((m) => ({ default: m.VMClusters })));
+const ResourcePools = lazy(() => import("./views/ResourcePools").then((m) => ({ default: m.ResourcePools })));
+const HypervisorConnections = lazy(() => import("./views/HypervisorConnections").then((m) => ({ default: m.HypervisorConnections })));
+const StorageBackends = lazy(() => import("./views/StorageBackends").then((m) => ({ default: m.StorageBackends })));
+const ContainerEndpoints = lazy(() => import("./views/ContainerEndpoints").then((m) => ({ default: m.ContainerEndpoints })));
+const StorageEnterprise = lazy(() => import("./views/StorageEnterprise").then((m) => ({ default: m.StorageEnterprise })));
+const NetworkDevices = lazy(() => import("./views/NetworkDevices").then((m) => ({ default: m.NetworkDevices })));
+// No lazy import for ./views/Tenants — see the "NO tenants ROUTE" comment in the
+// children list below. The module must stay unreferenced so Rollup keeps it out
+// of every chunk.
+const Migration = lazy(() => import("./views/Migration").then((m) => ({ default: m.Migration })));
+const Replication = lazy(() => import("./views/Replication").then((m) => ({ default: m.Replication })));
+const VMBackups = lazy(() => import("./views/VMBackups").then((m) => ({ default: m.VMBackups })));
+const Stacks = lazy(() => import("./views/Stacks").then((m) => ({ default: m.Stacks })));
+const StackEditor = lazy(() => import("./views/StackEditor").then((m) => ({ default: m.StackEditor })));
+const Marketplace = lazy(() => import("./views/Marketplace").then((m) => ({ default: m.Marketplace })));
+const Images = lazy(() => import("./views/Images").then((m) => ({ default: m.Images })));
+const Networks = lazy(() => import("./views/Networks").then((m) => ({ default: m.Networks })));
+const Volumes = lazy(() => import("./views/Volumes").then((m) => ({ default: m.Volumes })));
+const Backups = lazy(() => import("./views/Backups").then((m) => ({ default: m.Backups })));
+const SwarmServices = lazy(() => import("./views/SwarmServices").then((m) => ({ default: m.SwarmServices })));
+const K8sWorkloads = lazy(() => import("./views/K8sWorkloads").then((m) => ({ default: m.K8sWorkloads })));
+const K8sStorage = lazy(() => import("./views/K8sStorage").then((m) => ({ default: m.K8sStorage })));
+const K8sCluster = lazy(() => import("./views/K8sCluster").then((m) => ({ default: m.K8sCluster })));
+const Helm = lazy(() => import("./views/Helm").then((m) => ({ default: m.Helm })));
+const Audit = lazy(() => import("./views/Audit").then((m) => ({ default: m.Audit })));
+const Users = lazy(() => import("./views/Users").then((m) => ({ default: m.Users })));
+const Roles = lazy(() => import("./views/Roles").then((m) => ({ default: m.Roles })));
+const Registries = lazy(() => import("./views/Registries").then((m) => ({ default: m.Registries })));
+const Catalogs = lazy(() => import("./views/Catalogs").then((m) => ({ default: m.Catalogs })));
+const Authentication = lazy(() => import("./views/Authentication").then((m) => ({ default: m.Authentication })));
+const Settings = lazy(() => import("./views/Settings").then((m) => ({ default: m.Settings })));
+const ApiTokens = lazy(() => import("./views/ApiTokens").then((m) => ({ default: m.ApiTokens })));
+const Profile = lazy(() => import("./views/Profile").then((m) => ({ default: m.Profile })));
+const NotFound = lazy(() => import("./views/NotFound").then((m) => ({ default: m.NotFound })));
 
 export const router = createBrowserRouter([
   { path: "/login", element: <Login /> },
@@ -148,6 +162,59 @@ export const router = createBrowserRouter([
           </RequirePerm>
         ),
       },
+      {
+        path: "container-endpoints",
+        element: (
+          <RequirePerm anyOf={["container.endpoint.read", "*"]}>
+            <ContainerEndpoints />
+          </RequirePerm>
+        ),
+      },
+      {
+        path: "storage-enterprise",
+        element: (
+          <RequirePerm anyOf={["storage.enterprise.read", "*"]}>
+            <StorageEnterprise />
+          </RequirePerm>
+        ),
+      },
+      {
+        path: "network-devices",
+        element: (
+          <RequirePerm anyOf={["network.device.read", "*"]}>
+            <NetworkDevices />
+          </RequirePerm>
+        ),
+      },
+      // NO `tenants` ROUTE — deliberately. The view (./views/Tenants) was gated
+      // on `tenant.read` here and on `tenant.write` inside the page, but wave V1
+      // item 9 removed both strings from api.permissionCatalog and from the
+      // admin seed because no call site enforced them, and the HTTP surface they
+      // were supposed to guard still does not exist: server/internal/store/
+      // tenant.go has ListTenants / CreateTenant / DeleteTenant / SetTenantQuota,
+      // yet nothing in server/internal/api mounts them, so none of the four calls
+      // the page makes (GET/POST /tenants, PUT /tenants/{id}/quotas, DELETE
+      // /tenants/{id}) matches a route: they fall through to the router's
+      // not-found path — today `r.NotFound(web.Handler().ServeHTTP)`
+      // (api/router.go:126), the SPA fallback, which replies 200 text/html with
+      // index.html, so the page would not even fail on a clean 404 but on
+      // parsing HTML as JSON. Routing it would put the operator on a screen where
+      // every action is broken — the precise failure the capability model exists
+      // to prevent — so /tenants now falls through to the catch-all Navigate to
+      // /404.
+      //
+      // To bring it back, in ONE commit, per PLAN-LIVRAISON-2026-08-09 §V11.1
+      // ("soit … les routes /tenants existent … soit … la page UI est retirée"):
+      //   1. api handlers over those store functions, mounted on the /api/v1
+      //      sub-router behind authz.RequirePermission;
+      //   2. "tenant.read" / "tenant.write" restored in permissionCatalog and in
+      //      store/seed.go — TestEveryCatalogPermissionIsEnforced fails until (1)
+      //      exists, which is exactly the guarantee we want;
+      //   3. this route entry, its lazy import above, and a nav entry in
+      //      AppShell — there is no nav link to /tenants today, so the page was
+      //      reachable only by typing the URL.
+      // Re-derive the page's DTOs against the real handlers before re-mounting:
+      // the ones it carries today match no server type (see its header).
       {
         path: "vm-clusters",
         element: (

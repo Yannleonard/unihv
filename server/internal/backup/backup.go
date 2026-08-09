@@ -34,6 +34,27 @@
 //	  naming the artifact key + digest so an operator can restore by hand. The seam
 //	  (vprovider.ImportProvider) is wave V4 of docs/PLAN-LIVRAISON-2026-08-09.md.
 //
+// Every refusal this engine can produce carries a typed sentinel (the var block
+// below), because a refusal the API cannot classify comes out as HTTP 500 and a
+// capability gap reported as a server fault teaches an operator to ignore 500s. The
+// sentinels split the failures by what the operator must DO about them:
+//
+//	ErrCapabilityMissing      the hypervisor cannot do this            -> 405
+//	ErrDiskLayoutUnsupported  this VM's disks cannot be captured       -> 422
+//	ErrRestoreUnsupported     no import seam exists on any provider    -> 422
+//	ErrEncryptionKeyMissing   a required setting is absent             -> 409
+//	ErrEncryptionKeyInvalid   that setting holds an unusable value     -> 409
+//	ErrIntegrityMismatch      stored bytes != what the manifest says   -> 409
+//	ErrBackupUnusable         the stored backup cannot be read back    -> 409
+//	ErrNotFound               an id in the request names nothing       -> 404
+//	ErrBackendUnavailable     the backend refused a write              -> 503
+//
+// The statuses live in api/errors.go (engineError); what is normative here is the
+// KIND. Failures with no sentinel are deliberate: a failed database write, a full
+// staging filesystem and a nil Recorder really are faults in this server, so they
+// stay 500 — with their own sentence preserved, which is what separates them from
+// the blanket "An internal error occurred." they used to share with the refusals.
+//
 // Scheduling mirrors server/internal/replication: one goroutine per enabled
 // policy runs BackupNow on its interval, then prunes backups beyond
 // retentionCount. The engine is concurrency-safe; durable definitions live in the
@@ -178,6 +199,70 @@ var (
 	// ErrIntegrityMismatch is returned by VerifyBackup when a stored artifact does
 	// not match the digest recorded in its manifest.
 	ErrIntegrityMismatch = errors.New("backup: artifact integrity check failed")
+
+	// The six sentinels below exist for ONE reason: every refusal this engine can
+	// produce must reach the operator carrying its own kind. They were bare
+	// fmt.Errorf strings, which api.engineError could not recognise, so a VM the
+	// engine deliberately declined to back up came out of the API as
+	// 500 "An internal error occurred." — the one answer that teaches an operator to
+	// ignore the message and file the wrong bug. Callers branch on them with
+	// errors.Is; the sentence wrapped around each one names the provider, the VM or
+	// the artifact and is what actually reaches the wire.
+
+	// ErrCapabilityMissing means the hypervisor named in the request does not
+	// advertise a capability this operation requires: CapExport on the source of a
+	// backup (nothing to stream), CapGetVM to establish how many disks that source
+	// has, CapCreateVM on the target of a restore. Neither the request nor the server
+	// is wrong — that hypervisor cannot do this — which is the same claim
+	// vprovider.ErrUnsupported makes, so it takes the same answer (405).
+	ErrCapabilityMissing = errors.New("backup: the hypervisor does not support this operation")
+
+	// ErrDiskLayoutUnsupported is returned by BackupNow when the VM does not have
+	// EXACTLY one disk — the multi-disk refusal, plus the VM whose provider reports
+	// no disks at all. ExportVM yields ONE image stream, so either case would be
+	// recorded "completed" while covering something other than the whole VM, and the
+	// loss would surface at restore time. It is a property of the VM in the request,
+	// not of the hypervisor — the same provider backs up a single-disk VM correctly —
+	// so it is a 422 and not a 405: telling the operator to change hypervisor would be
+	// false advice. A multi-disk export container is wave V4 of
+	// docs/PLAN-LIVRAISON-2026-08-09.md.
+	ErrDiskLayoutUnsupported = errors.New("backup: this VM's disk layout cannot be backed up: the export pipeline yields a single image stream")
+
+	// ErrBackendUnavailable means the storage backend could not be opened, or refused
+	// a WRITE (PutObject). It is deliberately limited to those two: nothing was
+	// stored, so "the backend did not accept it, try again once it is back" is
+	// unambiguously true, which is what a 503 promises. Read failures do NOT use it
+	// (see ErrBackupUnusable). It wraps the underlying error with %w so a caller can
+	// still see an unknown-backend-id underneath and answer 404 instead.
+	ErrBackendUnavailable = errors.New("backup: the storage backend is unavailable")
+
+	// ErrBackupUnusable means the backup row exists but what is in the backend cannot
+	// be used: it is not in a completed state, its manifest is missing/unparseable/
+	// disk-less, or the artifact the manifest points at cannot be read back.
+	//
+	// It is NOT ErrBackendUnavailable even though a backend outage is one possible
+	// cause, because storage.ObjectStore returns untyped errors and this engine
+	// genuinely cannot tell "the object was deleted or was never written" from "the
+	// bucket is unreachable right now". A 503 would promise that waiting fixes a
+	// deleted object; the 409 this maps to promises nothing and the wrapped sentence
+	// carries the backend's own words ("connection refused", "NoSuchKey") so the
+	// operator can tell the two apart themselves.
+	ErrBackupUnusable = errors.New("backup: the stored backup cannot be used")
+
+	// ErrNotFound means an id in the request names nothing this engine knows: a
+	// backup policy, a source hypervisor, a restore target. Reachable mostly as
+	// defence in depth — the API handlers resolve those ids first — but a 500 for a
+	// stale id in a bookmarked URL is exactly the misdirection this set removes.
+	ErrNotFound = errors.New("backup: not found")
+
+	// ErrEncryptionKeyInvalid is the twin of ErrEncryptionKeyMissing for a key that IS
+	// present but unusable: wrong length, or a settings value that decodes to neither
+	// 64 hex characters nor 32 base64 bytes. Same answer as missing (409
+	// not_configured naming SettingBackupEncryptionKey), because the operator's next
+	// action is identical: fix the setting. It is a separate sentinel so the message
+	// can say "invalid" rather than "missing", which sends someone hunting an empty
+	// row that is not empty.
+	ErrEncryptionKeyInvalid = errors.New("backup: the configured encryption key is not usable")
 )
 
 // Policy is the engine's scheduled-backup definition (mirrors store.VMBackupPolicy).
@@ -321,7 +406,7 @@ func (e *Engine) runPolicy(ctx context.Context, id string) error {
 	j, ok := e.jobs[id]
 	e.mu.RUnlock()
 	if !ok {
-		return fmt.Errorf("backup: unknown policy %q", id)
+		return fmt.Errorf("%w: unknown backup policy %q", ErrNotFound, id)
 	}
 	j.runMu.Lock()
 	defer j.runMu.Unlock()
@@ -394,37 +479,57 @@ func (e *Engine) BackupNow(ctx context.Context, req BackupRequest) (*Record, err
 	}
 	src, ok := e.reg.Get(req.ProviderID)
 	if !ok {
-		return nil, fmt.Errorf("backup: unknown provider %q", req.ProviderID)
+		return nil, fmt.Errorf("%w: unknown hypervisor %q", ErrNotFound, req.ProviderID)
 	}
 	if !src.Capabilities().Has(vp.CapExport) {
-		return nil, fmt.Errorf("backup: provider %q cannot export disks", req.ProviderID)
+		return nil, fmt.Errorf("%w: hypervisor %q (%s) cannot export disk images (no CapExport), so there is nothing to back up",
+			ErrCapabilityMissing, req.ProviderID, src.Kind())
 	}
 	objs, err := e.backends.ObjectStore(ctx, req.BackendID)
 	if err != nil {
-		return nil, fmt.Errorf("backup: storage backend: %w", err)
+		return nil, fmt.Errorf("%w: cannot open storage backend %q: %w", ErrBackendUnavailable, req.BackendID, err)
 	}
 
 	// Resolve VM metadata (name, disk count, firmware) for the manifest.
-	var vmName, guestOS string
-	var firmware vp.Firmware
-	diskCount := 1
-	if src.Capabilities().Has(vp.CapGetVM) {
-		if d, derr := src.GetVM(ctx, req.VMID); derr == nil && d != nil {
-			vmName = d.Name
-			guestOS = d.GuestOS
-			firmware = d.Firmware
-			if len(d.Disks) > 0 {
-				diskCount = len(d.Disks)
-			}
-		}
+	//
+	// This read is NOT best-effort, because diskCount decides whether the backup is
+	// honest at all: the multi-disk guard below is the only thing standing between a
+	// four-disk VM and a "completed" backup holding one of its disks. The old code
+	// swallowed derr and left diskCount at its literal 1, which published an
+	// unmeasured value as if the VM had been inspected — a GetVM that timed out and a
+	// genuinely single-disk VM were indistinguishable, and only the second one is
+	// safe to back up. Both the missing capability and the failed call are refusals.
+	if !src.Capabilities().Has(vp.CapGetVM) {
+		return nil, fmt.Errorf("%w: hypervisor %q (%s) cannot describe VM %q (no CapGetVM), so the number of disks to back up is unknown",
+			ErrCapabilityMissing, req.ProviderID, src.Kind(), req.VMID)
 	}
+	d, derr := src.GetVM(ctx, req.VMID)
+	if derr != nil {
+		// Returned unwrapped in kind (the provider sentinel survives %w) so the API
+		// layer answers 404 for a VM that is gone and 503 for a hypervisor that is
+		// unreachable, instead of one flat status for both.
+		return nil, fmt.Errorf("backup: cannot read VM %q on hypervisor %q before backing it up: %w", req.VMID, req.ProviderID, derr)
+	}
+	if d == nil {
+		return nil, fmt.Errorf("%w: hypervisor %q returned no description for VM %q", ErrNotFound, req.ProviderID, req.VMID)
+	}
+	vmName, guestOS, firmware := d.Name, d.GuestOS, d.Firmware
+	diskCount := len(d.Disks)
 
+	// Zero disks is not "one disk" either. The provider either described a VM with
+	// nothing to back up, or did not populate Disks at all; in both cases the export
+	// below would produce an artifact nobody can match against a disk layout, and
+	// recording it "completed" is the same lie as dropping disks 2..N.
+	if diskCount == 0 {
+		return nil, fmt.Errorf("%w: hypervisor %q reports no disks for VM %q, so there is nothing to back up (or its inventory does not describe disks)",
+			ErrDiskLayoutUnsupported, req.ProviderID, req.VMID)
+	}
 	// ExportVM yields ONE image stream, so a multi-disk VM would be recorded as a
 	// completed one-disk backup and the other disks would be silently absent at
 	// restore time. Refuse instead: a multi-disk export container is wave V4.
 	if diskCount > 1 {
-		return nil, fmt.Errorf("backup: VM %q has %d disks and the export pipeline yields a single image stream: "+
-			"backing it up would silently drop %d disk(s)", req.VMID, diskCount, diskCount-1)
+		return nil, fmt.Errorf("%w: VM %q has %d disks, so backing it up would silently drop %d of them",
+			ErrDiskLayoutUnsupported, req.VMID, diskCount, diskCount-1)
 	}
 
 	ts := e.now()
@@ -441,6 +546,11 @@ func (e *Engine) BackupNow(ctx context.Context, req BackupRequest) (*Record, err
 		GuestOS: guestOS, Firmware: firmware, Status: "pending", CreatedAt: ts.Unix(),
 	}
 	if e.rec != nil {
+		// Deliberately NOT given a sentinel: a failed INSERT into UniHV's own database
+		// is a fault in this server, and 500 is the true answer. The sentence still
+		// reaches the operator (writeEngineError preserves it) and the request id is
+		// logged with it, which is what distinguishes a qualified 500 from the blanket
+		// one this wave removed.
 		if err := e.rec.RecordBackup(ctx, rec); err != nil {
 			return nil, fmt.Errorf("backup: record: %w", err)
 		}
@@ -495,7 +605,11 @@ func (e *Engine) BackupNow(ctx context.Context, req BackupRequest) (*Record, err
 		if e.rec != nil {
 			_ = e.rec.UpdateBackupResult(ctx, id, "error", 0, 0, "", rec.Error)
 		}
-		return rec, fmt.Errorf("backup: %s", rec.Error)
+		// A write the backend refused: nothing was stored, so ErrBackendUnavailable's
+		// "come back when the backend is up" is true here (unlike a failed READ, see
+		// ErrBackupUnusable). Without a manifest the disk artifact above is already
+		// unusable, which is why this is a hard error and the row is finalized "error".
+		return rec, fmt.Errorf("%w: cannot store %s under %q: %w", ErrBackendUnavailable, manifestKey, keyPrefix, perr)
 	}
 
 	rec.Disks = disks
@@ -525,6 +639,11 @@ func (e *Engine) exportAndUpload(ctx context.Context, src vp.HypervisorProvider,
 		return nil, 0, fmt.Errorf("backup: internal: exportAndUpload requires a %d-byte key, got %d", aes256KeyLen, len(encKey))
 	}
 	srcFmt := nativeFormat(src.Kind())
+	// No sentinel: the provider's own error is what matters here, and it carries its
+	// own kind (vprovider.ErrUnsupported/ErrNotFound, an unreachable Hyper-V agent).
+	// Wrapping it in a backup sentinel would REPLACE that classification with a
+	// coarser one — the API layer already maps these to 405/404/503 through
+	// vmProviderError once engineError declines them.
 	rc, info, err := src.ExportVM(ctx, vmID, srcFmt)
 	if err != nil {
 		return nil, 0, fmt.Errorf("export: %w", err)
@@ -535,6 +654,12 @@ func (e *Engine) exportAndUpload(ctx context.Context, src vp.HypervisorProvider,
 	}
 
 	// Convert the export stream to qcow2 and stage it to a temp file.
+	//
+	// The staging failures below (temp file, conversion, close, reopen, encrypt) stay
+	// unclassified on purpose: they are faults in THIS server's workspace — a full
+	// /tmp, a missing qemu-img in the image, a broken disk — and 500 with the sentence
+	// preserved is the honest answer. Nothing the caller sends and no hypervisor
+	// setting changes them.
 	tmp, err := os.CreateTemp("", "unihv-backup-*.qcow2")
 	if err != nil {
 		return nil, 0, fmt.Errorf("stage: %w", err)
@@ -573,13 +698,16 @@ func (e *Engine) exportAndUpload(ctx context.Context, src vp.HypervisorProvider,
 	key := keyPrefix + "disk-0.qcow2"
 	n, perr := objs.PutObject(ctx, key, f, encSize)
 	if perr != nil {
-		return nil, 0, fmt.Errorf("upload: %w", perr)
+		return nil, 0, fmt.Errorf("%w: cannot store artifact %q: %w", ErrBackendUnavailable, key, perr)
 	}
 	// A backend that reports fewer bytes than we staged stored a truncated artifact.
 	// Recording that as a completed backup is precisely the failure mode this engine
 	// must never produce, so it is a hard error and the row is finalized as "error".
+	// It carries ErrIntegrityMismatch rather than ErrBackendUnavailable: the backend
+	// answered, and what it holds now does not match what was sent — the same claim
+	// VerifyBackup makes about a corrupted object, and the same 409.
 	if n != encSize {
-		return nil, 0, fmt.Errorf("upload: truncated artifact %s: backend stored %d of %d bytes", key, n, encSize)
+		return nil, 0, fmt.Errorf("%w: upload of %q was truncated: backend stored %d of %d bytes", ErrIntegrityMismatch, key, n, encSize)
 	}
 	disks := []DiskArtifact{{
 		Key: key, SizeBytes: n, Format: vp.DiskQcow2, Encrypted: true,
@@ -629,25 +757,30 @@ type RestoreRequest struct {
 // It never creates, powers on, or otherwise touches a VM on the target.
 func (e *Engine) Restore(ctx context.Context, req RestoreRequest) (string, error) {
 	if e.rec == nil {
+		// Unclassified 500 by design: the server always builds the engine with a
+		// Recorder (api.Server.backupEng), so a nil one is a wiring bug in this
+		// process, not something an operator can act on.
 		return "", fmt.Errorf("backup: restore requires a persistence layer")
 	}
 	rec, err := e.rec.GetBackupRecord(ctx, req.BackupID)
 	if err != nil {
+		// Returned unwrapped so store.ErrNotFound survives to the API layer's 404.
 		return "", err
 	}
 	if rec.Status != "completed" {
-		return "", fmt.Errorf("backup: cannot restore a %s backup", rec.Status)
+		return "", fmt.Errorf("%w: backup %q is %s, not completed", ErrBackupUnusable, req.BackupID, rec.Status)
 	}
 	tgt, ok := e.reg.Get(req.TargetProviderID)
 	if !ok {
-		return "", fmt.Errorf("backup: unknown target provider %q", req.TargetProviderID)
+		return "", fmt.Errorf("%w: unknown target hypervisor %q", ErrNotFound, req.TargetProviderID)
 	}
 	if !tgt.Capabilities().Has(vp.CapCreateVM) {
-		return "", fmt.Errorf("backup: target provider %q cannot create VMs", req.TargetProviderID)
+		return "", fmt.Errorf("%w: target hypervisor %q (%s) cannot create VMs (no CapCreateVM)",
+			ErrCapabilityMissing, req.TargetProviderID, tgt.Kind())
 	}
 	objs, err := e.backends.ObjectStore(ctx, rec.BackendID)
 	if err != nil {
-		return "", fmt.Errorf("backup: storage backend: %w", err)
+		return "", fmt.Errorf("%w: cannot open storage backend %q: %w", ErrBackendUnavailable, rec.BackendID, err)
 	}
 	man, err := e.readManifest(ctx, objs, rec)
 	if err != nil {
@@ -659,7 +792,8 @@ func (e *Engine) Restore(ctx context.Context, req RestoreRequest) (string, error
 	// separate, worse problem and the operator must hear about that one instead.
 	ar, aerr := objs.GetObject(ctx, art.Key)
 	if aerr != nil {
-		return "", fmt.Errorf("backup: backup %q manifest references artifact %q which the backend cannot serve: %w", req.BackupID, art.Key, aerr)
+		return "", fmt.Errorf("%w: backup %q manifest references artifact %q which the backend cannot serve: %w",
+			ErrBackupUnusable, req.BackupID, art.Key, aerr)
 	}
 	_ = ar.Close()
 
@@ -676,25 +810,25 @@ func (e *Engine) Restore(ctx context.Context, req RestoreRequest) (string, error
 }
 
 // readManifest loads and parses a backup's manifest.json. A manifest that is
-// missing, unparseable or disk-less is a hard error: the previous code silently
-// fell back to the database row's disk list, which meant a backup whose manifest
-// had never been written still looked restorable.
+// missing, unparseable or disk-less is a hard ErrBackupUnusable: the previous code
+// silently fell back to the database row's disk list, which meant a backup whose
+// manifest had never been written still looked restorable.
 func (e *Engine) readManifest(ctx context.Context, objs storage.ObjectStore, rec *Record) (manifest, error) {
 	var man manifest
 	mr, merr := objs.GetObject(ctx, rec.KeyPrefix+manifestKey)
 	if merr != nil {
-		return man, fmt.Errorf("backup: backup %q has no readable %s under %q: %w", rec.ID, manifestKey, rec.KeyPrefix, merr)
+		return man, fmt.Errorf("%w: backup %q has no readable %s under %q: %w", ErrBackupUnusable, rec.ID, manifestKey, rec.KeyPrefix, merr)
 	}
 	mb, rerr := io.ReadAll(mr)
 	_ = mr.Close()
 	if rerr != nil {
-		return man, fmt.Errorf("backup: read %s for backup %q: %w", manifestKey, rec.ID, rerr)
+		return man, fmt.Errorf("%w: cannot read %s for backup %q: %w", ErrBackupUnusable, manifestKey, rec.ID, rerr)
 	}
 	if uerr := json.Unmarshal(mb, &man); uerr != nil {
-		return man, fmt.Errorf("backup: %s for backup %q is not valid JSON: %w", manifestKey, rec.ID, uerr)
+		return man, fmt.Errorf("%w: %s for backup %q is not valid JSON: %w", ErrBackupUnusable, manifestKey, rec.ID, uerr)
 	}
 	if len(man.Disks) == 0 {
-		return man, fmt.Errorf("backup: backup %q has no disk artifacts", rec.ID)
+		return man, fmt.Errorf("%w: backup %q has no disk artifacts", ErrBackupUnusable, rec.ID)
 	}
 	return man, nil
 }
@@ -714,6 +848,8 @@ func (e *Engine) readManifest(ctx context.Context, objs storage.ObjectStore, rec
 // an error rather than passing silently.
 func (e *Engine) VerifyBackup(ctx context.Context, backupID string, key []byte) error {
 	if e.rec == nil {
+		// See Restore: a nil Recorder is a wiring bug in this process, so it stays an
+		// unclassified 500 rather than being dressed up as an operator-fixable refusal.
 		return fmt.Errorf("backup: verify requires a persistence layer")
 	}
 	rec, err := e.rec.GetBackupRecord(ctx, backupID)
@@ -722,7 +858,7 @@ func (e *Engine) VerifyBackup(ctx context.Context, backupID string, key []byte) 
 	}
 	objs, err := e.backends.ObjectStore(ctx, rec.BackendID)
 	if err != nil {
-		return fmt.Errorf("backup: storage backend: %w", err)
+		return fmt.Errorf("%w: cannot open storage backend %q: %w", ErrBackendUnavailable, rec.BackendID, err)
 	}
 	man, err := e.readManifest(ctx, objs, rec)
 	if err != nil {
@@ -743,7 +879,7 @@ func (e *Engine) VerifyBackup(ctx context.Context, backupID string, key []byte) 
 func (e *Engine) verifyArtifact(ctx context.Context, objs storage.ObjectStore, art DiskArtifact, key []byte) error {
 	rc, err := objs.GetObject(ctx, art.Key)
 	if err != nil {
-		return fmt.Errorf("backup: download artifact %q: %w", art.Key, err)
+		return fmt.Errorf("%w: cannot download artifact %q for verification: %w", ErrBackupUnusable, art.Key, err)
 	}
 	defer func() { _ = rc.Close() }()
 
@@ -758,14 +894,21 @@ func (e *Engine) verifyArtifact(ctx context.Context, objs storage.ObjectStore, a
 	if verifyPlain {
 		dec, derr := decryptStream(key, stored)
 		if derr != nil {
-			return fmt.Errorf("backup: decrypt %q: %w", art.Key, derr)
+			// Only reachable for a key of the wrong length, which is a configuration
+			// answer, not a statement about the artifact.
+			return fmt.Errorf("%w: cannot set up decryption for %q: %w", ErrEncryptionKeyInvalid, art.Key, derr)
 		}
 		src = dec
 		sink = plainHash
 	}
 	n, cerr := io.Copy(sink, src)
 	if cerr != nil {
-		return fmt.Errorf("backup: read artifact %q: %w", art.Key, cerr)
+		// This one error covers two causes that cannot be told apart here: the backend
+		// stopped serving mid-stream, or (when verifyPlain) a GCM frame failed
+		// authentication because the object is corrupted or the installed key is not
+		// the one it was written with. Both mean "this backup did not verify", which is
+		// what ErrBackupUnusable claims; the wrapped sentence names which one it was.
+		return fmt.Errorf("%w: artifact %q could not be read back in full: %w", ErrBackupUnusable, art.Key, cerr)
 	}
 	if !verifyPlain && n != art.SizeBytes {
 		return fmt.Errorf("%w: artifact %q is %d bytes, manifest records %d", ErrIntegrityMismatch, art.Key, n, art.SizeBytes)
@@ -784,6 +927,7 @@ func (e *Engine) verifyArtifact(ctx context.Context, objs storage.ObjectStore, a
 // DeleteBackup removes a backup's artifacts from the backend AND its row.
 func (e *Engine) DeleteBackup(ctx context.Context, id string) error {
 	if e.rec == nil {
+		// See Restore: a wiring bug in this process, deliberately left as a 500.
 		return fmt.Errorf("backup: delete requires a persistence layer")
 	}
 	rec, err := e.rec.GetBackupRecord(ctx, id)
@@ -874,8 +1018,8 @@ func (s *sliceReader) Read(p []byte) (int, error) {
 // artifact's stored SHA-256 is what catches that, which is why an artifact without a
 // digest is treated as unverifiable rather than assumed good (see VerifyBackup).
 const (
-	backupEncMagic  = "UNIHBK1\n"         // 8-byte magic identifying an encrypted artifact
-	backupChunkSize = 64 * 1024           // 64KB plaintext chunks (AES-GCM per chunk)
+	backupEncMagic  = "UNIHBK1\n"          // 8-byte magic identifying an encrypted artifact
+	backupChunkSize = 64 * 1024            // 64KB plaintext chunks (AES-GCM per chunk)
 	backupMaxFrame  = backupChunkSize + 28 // max frame: nonce(12) + ct(chunk) + tag(16)
 )
 
@@ -888,7 +1032,8 @@ const (
 // is rejected here instead of hours later at upload time.
 func (e *Engine) SetEncryptionKey(key []byte) error {
 	if len(key) != 0 && len(key) != aes256KeyLen {
-		return fmt.Errorf("backup: encryption key must be %d bytes (AES-256), got %d — check the %q setting", aes256KeyLen, len(key), SettingBackupEncryptionKey)
+		return fmt.Errorf("%w: it must be %d bytes (AES-256), got %d — check the %q setting",
+			ErrEncryptionKeyInvalid, aes256KeyLen, len(key), SettingBackupEncryptionKey)
 	}
 	e.mu.Lock()
 	e.encKey = key
@@ -920,7 +1065,8 @@ func (e *Engine) resolveEncryptionKey(reqKey []byte) ([]byte, error) {
 			ErrEncryptionKeyMissing, SettingBackupEncryptionKey)
 	}
 	if len(key) != aes256KeyLen {
-		return nil, fmt.Errorf("backup: encryption key must be %d bytes (AES-256), got %d — check the %q setting", aes256KeyLen, len(key), SettingBackupEncryptionKey)
+		return nil, fmt.Errorf("%w: it must be %d bytes (AES-256), got %d — check the %q setting",
+			ErrEncryptionKeyInvalid, aes256KeyLen, len(key), SettingBackupEncryptionKey)
 	}
 	return key, nil
 }
@@ -945,7 +1091,8 @@ func ParseEncryptionKey(s string) ([]byte, error) {
 			return b, nil
 		}
 	}
-	return nil, fmt.Errorf("backup: the %q setting is not a 32-byte AES-256 key: expected 64 hex characters or base64 decoding to %d bytes", SettingBackupEncryptionKey, aes256KeyLen)
+	return nil, fmt.Errorf("%w: the %q setting is not a 32-byte AES-256 key: expected 64 hex characters or base64 decoding to %d bytes",
+		ErrEncryptionKeyInvalid, SettingBackupEncryptionKey, aes256KeyLen)
 }
 
 // NewEncryptionKey mints a fresh random AES-256 key in the stored (hex) form, so

@@ -3,23 +3,49 @@
 # bruyants".
 #
 # The problem this workflow solves: several tests gate themselves on a tool or an
-# environment variable and call t.Skip() when it is absent. `go test` prints SKIP
-# and exits 0, so on the normal CI runner those tests are indistinguishable from
-# passing tests. The build is green and nothing was proved. Affected today:
+# environment variable and end in t.Skip() when it is absent. `go test` prints
+# SKIP and exits 0, so on the normal CI runner those tests are indistinguishable
+# from passing tests. The build is green and nothing was proved. Affected today:
 #
-#   server/internal/migrate/realconv_test.go:23   TestRealQemuImgConversionChain
-#   server/internal/migrate/realconv_test.go:81   TestRealV2VEndToEnd
-#   server/internal/vprovider/kvm/realexport_test.go:20,23,33,43  TestRealExportDisk
+#   server/internal/migrate/realconv_test.go:42          TestRealQemuImgConversionChain
+#   server/internal/migrate/realconv_test.go:105         TestRealV2VEndToEnd_RefusedWithRealConverter
+#   server/internal/vprovider/kvm/realexport_test.go:26  TestRealExportDisk
+#   server/internal/vprovider/kvm/live_conformance_test.go:39  TestKVMLiveConformance_Libvirtd
 #
 # This job installs qemu-img and libvirt, seeds a libvirt domain that owns a real
-# qcow2 disk, points UNIHV_LIBVIRT_URI at the daemon socket, runs those packages —
-# and then FAILS if any of the three named tests skipped or did not run at all.
+# qcow2 disk, points UNIHV_LIBVIRT_URI at the daemon socket, and runs those
+# packages.
 #
-# The skip detection parses `go test -v` output rather than asking the tests to
-# cooperate, because the test files belong to their package owners, not to CI.
-# The better long-term shape is for each of those tests to fail instead of skip
-# when an env flag (e.g. UNIHV_REQUIRE_LIVE=1) is set; until that exists, this
-# workflow is the noise.
+# TWO INDEPENDENT NETS, because each catches what the other cannot see:
+#
+#  1. The tests fail THEMSELVES. Every gate above now has a loud form keyed on an
+#     environment variable this job sets:
+#       UNIHV_REQUIRE_LIVE=1      -> conformance.RequireLiveEnv (conformance.go:1376)
+#                                    turns "UNIHV_LIBVIRT_URI is unset" into t.Fatalf,
+#                                    and the `bail` helper in realexport_test.go:33
+#                                    turns every remaining precondition (no domain,
+#                                    no disked domain) into a failure too.
+#       UNIHV_REQUIRE_QEMU_IMG=1  -> requireQemuImg (realconv_test.go:24) turns a
+#                                    missing qemu-utils into t.Fatalf.
+#     Without those two variables the helpers fall back to their skip branch, so a
+#     job that sets only UNIHV_LIBVIRT_URI proves nothing while appearing to. They
+#     are set on the test step (not job-wide) on purpose — see the note there.
+#
+#  2. The log parse below still FAILS the job if a MUST_RUN test produced no
+#     PASS/FAIL/SKIP line at all. No environment variable can see that case: a test
+#     that was renamed or deleted simply stops existing, and the run stays green
+#     with one fewer assertion. That is not hypothetical — wave V1 renamed
+#     `TestRealV2VEndToEnd` to `TestRealV2VEndToEnd_RefusedWithRealConverter` when
+#     it inverted the assertion, this list kept the dead name, and the guard below
+#     was the only thing that would have said so.
+#
+# BEFORE declaring anything, the "Prove the harness" step verifies as the
+# UNPRIVILEGED runner user (not via sudo) that qemu-img runs, that the exact socket
+# in UNIHV_LIBVIRT_URI answers, and that the seeded domain's qcow2 is readable —
+# because exportDisk (live_libvirt.go) runs `qemu-img convert` on the path from the
+# domain XML in the TEST process, it does not go through the daemon. Declaring a
+# harness this job does not actually provide would be the same fabricated success
+# the tests exist to prevent.
 #
 # Opt-in on purpose: it installs system packages and takes minutes. It runs on
 # manual dispatch, or on a pull request labelled `ci:integration`.
@@ -44,14 +70,25 @@ permissions:
 
 env:
   GO_VERSION: "1.25.11"
-  # The tests that must genuinely run here. If one of them SKIPs, this job has
-  # failed at its only purpose and says so.
+  # The tests that must genuinely run here. Each one skips itself into invisibility
+  # on the normal runner, and this job is the only place that provides what they
+  # need. If one of them SKIPs or vanishes, this job has failed at its only purpose
+  # and says so.
   #
-  # Deliberately NOT in this list: migrate_test.go:114
-  # TestV2V_QemuImgStrictNoPassthrough, whose gate is inverted — it skips *because*
-  # qemu-img is installed. It is the assertion for environments without qemu-img,
-  # so it is expected to skip in this job and to run in the normal Linux job.
-  MUST_RUN: "TestRealQemuImgConversionChain TestRealV2VEndToEnd TestRealExportDisk"
+  # Every name here was checked against the tree on 2026-08-10 (`grep -n '^func Test'`).
+  # Keep it that way: a name in this list that no longer exists is a silent hole.
+  #
+  # Deliberately NOT in this list: TestKVMNoFabricatedSuccess and
+  # migrate/migrate_test.go:190 TestConverter_NoSilentPassthrough. Both run
+  # unconditionally in the ordinary go-linux job — they have no environment gate at
+  # all — so this job adds nothing to them. (TestConverter_NoSilentPassthrough is
+  # what replaced TestV2V_QemuImgStrictNoPassthrough, which DID skip when qemu-img
+  # was installed; that inverted gate no longer exists anywhere in the tree.)
+  MUST_RUN: >-
+    TestRealQemuImgConversionChain
+    TestRealV2VEndToEnd_RefusedWithRealConverter
+    TestRealExportDisk
+    TestKVMLiveConformance_Libvirtd
 
 jobs:
   live-tools:
@@ -73,7 +110,8 @@ jobs:
           set -euxo pipefail
           sudo apt-get update
           # qemu-utils      -> qemu-img, used by migrate.QemuImgConverter and by
-          #                    kvm liveBackend.exportDisk (live_libvirt.go:1653).
+          #                    kvm liveBackend.exportDisk (live_libvirt.go:1735,
+          #                    exec.LookPath at :1770, `qemu-img convert` at :1797).
           # qemu-system-x86 -> the emulator binary libvirt validates against when a
           #                    domain is defined.
           # libvirt-*       -> the daemon the go-libvirt client dials.
@@ -107,9 +145,9 @@ jobs:
       - name: Seed a domain with a real disk
         run: |
           set -euxo pipefail
-          # kvm.realexport_test.go skips with "no disked VM to export" unless the
+          # kvm.realexport_test.go bails with "no domains to export" unless the
           # connection reports at least one domain carrying a disk. listDomains()
-          # uses ConnectListAllDomains(1, 0) (live_libvirt.go:301), which returns
+          # uses ConnectListAllDomains(1, 0) (live_libvirt.go:303), which returns
           # inactive domains too, so a defined-but-off domain is enough — no nested
           # virtualisation required on the runner.
           #
@@ -139,9 +177,92 @@ jobs:
           XML
           sudo virsh -c qemu:///system define "$seed_dir/seed.xml"
           sudo virsh -c qemu:///system list --all
+          echo "UNIHV_CI_SEED_DIR=$seed_dir" >> "$GITHUB_ENV"
+
+      - name: Prove the harness before declaring it
+        run: |
+          set -euo pipefail
+          # Everything here runs WITHOUT sudo, as the same user that will run
+          # `go test`. That is the whole point: the steps above proved that *root*
+          # can reach libvirt, which is not the identity the test process has. The
+          # next step sets UNIHV_REQUIRE_LIVE=1 and UNIHV_REQUIRE_QEMU_IMG=1, which
+          # tells the test helpers "this job guarantees the harness"; if that
+          # guarantee were false the tests would fail for a CI-configuration reason
+          # and the failure would be blamed on the product. So the guarantee is
+          # checked first, and a broken harness fails HERE, with its own message.
+          fail=0
+
+          # 1. qemu-img on PATH for THIS user — the precondition of
+          #    requireQemuImg (realconv_test.go:24) and of the qemu-img lookup in
+          #    realexport_test.go:40.
+          if ! qemu-img --version; then
+            echo "::error title=harness::qemu-img is not runnable by the unprivileged runner user"
+            fail=1
+          fi
+
+          # 2. The EXACT socket the go-libvirt client will dial, reachable
+          #    unprivileged. `qemu+unix:///system?socket=` pins virsh to that path
+          #    instead of letting it pick its own default, so this answers the only
+          #    question that matters: can UNIHV_LIBVIRT_URI be opened from here?
+          uri="qemu+unix:///system?socket=${UNIHV_LIBVIRT_URI}"
+          if ! virsh -c "$uri" list --all; then
+            echo "::error title=harness::${UNIHV_LIBVIRT_URI} is not reachable by the unprivileged runner user; UNIHV_REQUIRE_LIVE=1 would turn this into a product failure"
+            ls -l "$UNIHV_LIBVIRT_URI" || true
+            fail=1
+          fi
+
+          # 3. The seeded domain is visible on that connection AND its XML carries a
+          #    disk. realexport_test.go:63 bails when no domain has one, and with
+          #    UNIHV_REQUIRE_LIVE set that bail is a t.Fatalf. `dumpxml --inactive`
+          #    reads the same document the provider decodes for disks
+          #    (DomainGetXMLDesc, live_libvirt.go:350), and unlike `domblklist` it
+          #    is unambiguous on a shut-off domain.
+          if xml="$(virsh -c "$uri" dumpxml --inactive unihv-ci-seed 2>&1)"; then
+            if ! printf '%s\n' "$xml" | grep -q "${UNIHV_CI_SEED_DIR}/seed.qcow2"; then
+              echo "::error title=harness::unihv-ci-seed exists but its XML does not reference ${UNIHV_CI_SEED_DIR}/seed.qcow2, so no domain on this connection has a disk to export"
+              printf '%s\n' "$xml"
+              fail=1
+            fi
+          else
+            echo "::error title=harness::the seeded domain unihv-ci-seed is not visible on $UNIHV_LIBVIRT_URI"
+            printf '%s\n' "$xml"
+            fail=1
+          fi
+
+          # 4. The backing file is readable and is a real qcow2 for THIS user.
+          #    exportDisk runs `qemu-img convert` on this path in the test process,
+          #    so a root-only file would fail the export, not the harness check.
+          if ! qemu-img info "${UNIHV_CI_SEED_DIR}/seed.qcow2"; then
+            echo "::error title=harness::${UNIHV_CI_SEED_DIR}/seed.qcow2 is not readable as a qcow2 by the runner user"
+            ls -l "$UNIHV_CI_SEED_DIR" || true
+            fail=1
+          fi
+
+          exit "$fail"
 
       - name: Run the packages whose tests skip without these tools
         id: run
+        env:
+          # Set HERE and not at job level, deliberately. UNIHV_REQUIRE_LIVE means
+          # "this process provides the live harness", and RequireLiveEnv is keyed on
+          # it at four call sites in the tree: UNIHV_LIBVIRT_URI twice
+          # (kvm/live_conformance_test.go:40, kvm/realexport_test.go:27),
+          # UNIHV_HYPERV_HOST (hyperv/live_com_conformance_test.go:30) and
+          # UNIHV_HYPERV_WINRM_ENDPOINT (hyperv/live_winrm_conformance_test.go:27).
+          # This job provides libvirt and nothing else — no Windows host exists on
+          # ubuntu-latest — so exporting the variable job-wide would make the
+          # known-gap step below fail on two harnesses this runner cannot possibly
+          # host. A fabricated failure is the same defect as a fabricated success:
+          # it reports on work that was never attempted. Scoped to this step it
+          # covers exactly the two packages named on the command line, whose only
+          # RequireLiveEnv key is UNIHV_LIBVIRT_URI, which the step above proved
+          # reachable.
+          #
+          # (The ESXi and Xen live suites need no variable: ESXi drives govmomi's
+          # in-process vcsim and Xen replays a recorded XAPI fixture, so both run
+          # everywhere already.)
+          UNIHV_REQUIRE_LIVE: "1"
+          UNIHV_REQUIRE_QEMU_IMG: "1"
         run: |
           # GitHub's default shell is `bash -e`, so -e must be turned OFF here on
           # purpose: a test FAILURE must still reach the skip report in the next
@@ -159,13 +280,15 @@ jobs:
           fail=0
           for t in $MUST_RUN; do
             # `go test -v` emits exactly "    --- SKIP: TestName (0.00s)", so the
-            # trailing space makes the match exact and prefix-safe.
+            # trailing space makes the match exact and prefix-safe — it also keeps
+            # a subtest line ("--- SKIP: TestName/sub") from masquerading as its
+            # parent, since "/" is not a space.
             if grep -q -- "--- SKIP: ${t} " test.log; then
               echo "::error title=silent skip::${t} SKIPPED in the job whose whole purpose is to run it"
               grep -A2 -- "--- SKIP: ${t} " test.log || true
               fail=1
             elif ! grep -qE -- "--- (PASS|FAIL): ${t} " test.log; then
-              echo "::error title=test did not run::${t} produced no PASS/FAIL/SKIP line — was it renamed or removed?"
+              echo "::error title=test did not run::${t} produced no PASS/FAIL/SKIP line — was it renamed or removed? Update MUST_RUN in this workflow to the new name, or this job is inert."
               fail=1
             fi
           done
@@ -192,3 +315,68 @@ jobs:
             exit "$rc"
           fi
           exit "$fail"
+
+      - name: Known-gap backlog (UNIHV_KNOWN_GAPS=1, report only, never fails)
+        # Runs even when the step above failed — the backlog is worth publishing
+        # regardless of the live result; only a cancelled run skips it.
+        if: ${{ !cancelled() }}
+        env:
+          UNIHV_KNOWN_GAPS: "1"
+          # UNIHV_REQUIRE_LIVE is deliberately NOT inherited here (see the note on
+          # the previous step): this pass covers all four providers, and only one of
+          # them has a harness on this runner. UNIHV_LIBVIRT_URI stays set from
+          # $GITHUB_ENV, so the KVM live suite still enumerates its gaps against the
+          # real libvirtd rather than against the in-memory model.
+        run: |
+          # `set +e` is what makes the step name true: with UNIHV_KNOWN_GAPS=1 the
+          # recorded findings become failures BY DESIGN (conformance.go:1428), so a
+          # non-zero exit here is the expected result, not a regression. This step
+          # reports; it never decides. It ends with an unconditional `exit 0`.
+          set +e
+          set -uo pipefail
+          # Scope is ./server/... and not ./server/internal/vprovider/... on
+          # purpose. gap() is unexported so every call site is inside the
+          # conformance package today, but RequireKnownGaps (conformance.go:1399) is
+          # EXPORTED and already used from a provider test
+          # (xen/live_conformance_test.go:113); scoping this to the directory that
+          # happens to be complete today would silently drop the first gap declared
+          # outside it.
+          go test -count=1 ./server/... 2>&1 | tee gaps.log
+
+          # gap() emits "KNOWN GAP [finding]: ..." once per firing assertion.
+          fired="$(grep -c 'KNOWN GAP \[' gaps.log)"
+          # Top-level failing tests, anchored at column 0 so nested subtest lines
+          # ("    --- FAIL: TestX/sub") are not double-counted.
+          failed="$(grep -c '^--- FAIL: ' gaps.log)"
+          findings="$(grep -o 'KNOWN GAP \[[^]]*\]' gaps.log | sort -u)"
+          distinct="$(printf '%s' "$findings" | grep -c . )"
+
+          echo "::notice title=known gaps::${fired} gap assertion(s) fired across ${distinct} distinct finding(s); ${failed} top-level test(s) failed under UNIHV_KNOWN_GAPS=1"
+
+          {
+            echo "### Known-gap backlog (non-blocking)"
+            echo ""
+            echo "Run with \`UNIHV_KNOWN_GAPS=1\`, which turns every assertion the"
+            echo "2026-08-09 audit already recorded into a failure. These numbers are"
+            echo "the remaining backlog of \`docs/PLAN-LIVRAISON-2026-08-09.md\`; they"
+            echo "should shrink and must never grow. Nothing here gates a merge."
+            echo ""
+            echo "| metric | count |"
+            echo "|---|---|"
+            echo "| gap assertions fired | $fired |"
+            echo "| distinct findings | $distinct |"
+            echo "| top-level tests failing | $failed |"
+            echo ""
+            echo "Suites guarded by \`RequireKnownGaps\` carry no \`KNOWN GAP\` marker —"
+            echo "their assertions fail as ordinary failures, so they show up only in"
+            echo "the last row."
+            if [ -n "$findings" ]; then
+              echo ""
+              echo "<details><summary>Distinct findings</summary>"
+              echo ""
+              printf '%s\n' "$findings" | sed 's/^/- /'
+              echo ""
+              echo "</details>"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit 0
