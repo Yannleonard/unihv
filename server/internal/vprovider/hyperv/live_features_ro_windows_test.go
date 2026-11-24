@@ -61,28 +61,19 @@ func TestHyperVLiveRO_Capabilities(t *testing.T) {
 			t.Errorf("the live provider does not advertise %s", name)
 		}
 	}
-	// Not advertised until their on-host write tests have passed, and never migrate.
-	for name, bit := range map[string]vp.CapabilityMatrix{"clone": vp.CapClone, "migrate": vp.CapMigrate, "hot-plug": vp.CapHotPlug,
+	// Proven by the on-host write tests, so advertised by default.
+	for name, bit := range map[string]vp.CapabilityMatrix{"clone": vp.CapClone, "hot-plug": vp.CapHotPlug,
 		"disk resize": vp.CapDiskResize, "templates": vp.CapTemplates, "resource control": vp.CapResourceControl,
 		"storage migrate": vp.CapStorageMigrate, "disk import": vp.CapDiskImport, "disk export": vp.CapDiskExport} {
-		if c.Has(bit) {
-			t.Errorf("the live provider advertises %s, which is not proven on a host", name)
+		if !c.Has(bit) {
+			t.Errorf("the live provider does not advertise %s", name)
 		}
 	}
-	if liveFullCaps&liveUnprovenCaps != 0 {
-		t.Errorf("liveFullCaps and liveUnprovenCaps overlap: %b", liveFullCaps&liveUnprovenCaps)
+	// Migration to another host is not implemented: never advertised, always refused.
+	if c.Has(vp.CapMigrate) {
+		t.Error("the live provider advertises migrate")
 	}
-	// Without the capability the operations are refused before anything is read.
 	ctx := t.Context()
-	if _, err := p.Clone(ctx, "00000000-0000-4000-8000-000000000000", vp.CloneSpec{Name: "x"}); !errors.Is(err, vp.ErrUnsupported) {
-		t.Errorf("Clone = %v, want ErrUnsupported", err)
-	}
-	if _, err := p.MarkTemplate(ctx, "x", true); !errors.Is(err, vp.ErrUnsupported) {
-		t.Errorf("MarkTemplate = %v, want ErrUnsupported", err)
-	}
-	if _, err := p.ImportDisk(ctx, vp.DiskImportSpec{Format: vp.DiskVHDX, SizeBytes: 1}, strings.NewReader("x")); !errors.Is(err, vp.ErrUnsupported) {
-		t.Errorf("ImportDisk = %v, want ErrUnsupported", err)
-	}
 	if _, err := p.MigrateVM(ctx, "x", "y", vp.MigrateOptions{}); !errors.Is(err, vp.ErrUnsupported) {
 		t.Errorf("MigrateVM = %v, want ErrUnsupported", err)
 	}

@@ -6,11 +6,8 @@ package hyperv
 // disk resize, storage migration, clone, disk import, per-disk export, templates and
 // resource control.
 //
-// STATUS: every operation in this file is implemented and its decisions are
-// unit-tested, but its on-host test (TestHyperVLiveWRITE_* in
-// live_features_windows_test.go) has NOT been run against a real host yet. The
-// capability bits are therefore in liveUnprovenCaps, which a provider only gets with
-// WithUnprovenWrites.
+// STATUS: every operation in this file is implemented, unit-tested and proven on a
+// real host (TestHyperVLiveWRITE_* in live_features_windows_test.go, 2026-11-24).
 
 import (
 	"context"

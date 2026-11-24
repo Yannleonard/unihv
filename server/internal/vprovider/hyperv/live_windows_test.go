@@ -104,9 +104,8 @@ func TestHyperVLiveRO_HealthAndHosts(t *testing.T) {
 		t.Fatalf("HealthCheck = %+v, %v; want healthy with a version", h, err)
 	}
 	t.Logf("health: %s", h.Version)
-	if !p.Capabilities().Has(vp.CapCreateVM|vp.CapMetrics) ||
-		p.Capabilities().Has(vp.CapClone) || p.Capabilities().Has(vp.CapMigrate) {
-		t.Errorf("live caps = %b: want create and metrics, without clone/migrate", p.Capabilities())
+	if !p.Capabilities().Has(vp.CapCreateVM|vp.CapMetrics|vp.CapClone) || p.Capabilities().Has(vp.CapMigrate) {
+		t.Errorf("live caps = %b: want create, metrics and clone, without migrate", p.Capabilities())
 	}
 	hosts, err := p.ListHosts(ctx)
 	if err != nil || len(hosts) != 1 {
@@ -871,7 +870,6 @@ func TestHyperVLiveWRITE_Lifecycle(t *testing.T) {
 			NICs: []vp.NICSpec{{NetworkID: "00000000-0000-4000-8000-00000000dead"}}}, vp.ErrInvalidSpec},
 		{"storage outside the roots", vp.VMSpec{Name: pr.prefix + "-bad2", VCPUs: 1, MemoryMB: 512,
 			Disks: []vp.DiskSpec{{CapacityGB: 1, StorageID: `C:\Windows\Temp`}}}, vp.ErrInvalidSpec},
-		{"labels", vp.VMSpec{Name: pr.prefix + "-bad3", VCPUs: 1, MemoryMB: 512, Labels: map[string]string{"a": "b"}}, vp.ErrUnsupported},
 		{"missing boot ISO", vp.VMSpec{Name: pr.prefix + "-bad4", VCPUs: 1, MemoryMB: 512, BootISO: pr.dir + `\nope.iso`}, vp.ErrInvalidSpec},
 	}
 	for _, b := range bad {
@@ -913,9 +911,6 @@ func TestHyperVLiveWRITE_Lifecycle(t *testing.T) {
 	if vm.NICs[1].Connected || vm.NICs[1].NetworkID != "" {
 		t.Errorf("the second NIC must be unconnected: %+v", vm.NICs[1])
 	}
-	if _, err := p.ReconfigureVM(ctx, vmID, vp.VMReconfigureSpec{Labels: map[string]string{"a": "b"}}); !errors.Is(err, vp.ErrUnsupported) {
-		t.Errorf("ReconfigureVM(labels) = %v, want ErrUnsupported", err)
-	}
 	zero := 0
 	if _, err := p.ReconfigureVM(ctx, vmID, vp.VMReconfigureSpec{VCPUs: &zero}); !errors.Is(err, vp.ErrInvalidSpec) {
 		t.Errorf("ReconfigureVM(0 vCPU) = %v, want ErrInvalidSpec", err)
@@ -955,9 +950,8 @@ func TestHyperVLiveWRITE_Lifecycle(t *testing.T) {
 		t.Errorf("RevertSnapshot on a running VM returned no error")
 	}
 	pr.wantState(vmID, vp.StateRunning)
-	if _, _, err := p.ExportVM(ctx, vmID, vp.DiskVHDX); !errors.Is(err, vp.ErrConflict) {
-		t.Errorf("ExportVM(running) = %v, want ErrConflict", err)
-	}
+	// (Labels at create / reconfigure and the export of a running VM are covered by
+	// TestHyperVLiveWRITE_OptionsLabelsTemplate and TestHyperVLiveWRITE_ImportExportDisk.)
 
 	// --- checkpoint B (running, with memory) ---
 	pr.own(vmID, "checkpoint B")

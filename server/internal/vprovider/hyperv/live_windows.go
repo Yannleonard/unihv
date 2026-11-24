@@ -49,19 +49,15 @@ import (
 )
 
 // liveFullCaps is the live (Windows) capability set: what the real WMI backend
-// implements AND a test has proven against a real Hyper-V host. Beyond the core set
-// that is the console endpoint, virtual-switch and storage writes, real metrics, guest
-// information through the integration services and the recorded maintenance state.
+// implements AND a test has proven against a real Hyper-V host (TestHyperVLiveRO_* and
+// TestHyperVLiveWRITE_*, all passed on Windows 11 build 26200 on 2026-11-24). Beyond
+// the core set that is the console endpoint, virtual-switch and storage writes, real
+// metrics, guest information through the integration services, the recorded
+// maintenance state, clone (full and linked), hot-plug, disk resize, templates,
+// resource control, storage migration and disk import / export.
 // Migration to another host is not implemented (CapMigrate is never advertised).
-const liveFullCaps = (FullCaps &^ (vp.CapClone | vp.CapMigrate)) | vp.CapConsole | vp.CapNetworkWrite | vp.CapStorageWrite |
-	vp.CapGuestAgent | vp.CapMaintenance
-
-// liveUnprovenCaps are the capabilities whose code is written and unit-tested but
-// whose on-host test (TestHyperVLiveWRITE_*) has NOT been run on a real host yet.
-// They are not advertised by default: a provider gets them, together with label /
-// hardware-option writes, only when built with WithUnprovenWrites. Move a bit to
-// liveFullCaps once its on-host test has passed.
-const liveUnprovenCaps = vp.CapClone | vp.CapHotPlug | vp.CapDiskResize | vp.CapTemplates | vp.CapResourceControl |
+const liveFullCaps = (FullCaps &^ vp.CapMigrate) | vp.CapClone | vp.CapConsole | vp.CapNetworkWrite | vp.CapStorageWrite |
+	vp.CapGuestAgent | vp.CapMaintenance | vp.CapHotPlug | vp.CapDiskResize | vp.CapTemplates | vp.CapResourceControl |
 	vp.CapStorageMigrate | vp.CapDiskImport | vp.CapDiskExport
 
 // virtNamespace is the official Hyper-V management WMI namespace; cimNamespace is the
@@ -191,8 +187,9 @@ type liveBackend struct {
 	// extraRoots are the additional storage directories configured on the Provider.
 	extraRoots []string
 
-	// unproven enables the write paths whose on-host tests have not been run yet
-	// (see liveUnprovenCaps).
+	// unproven enables the write paths that were once gated behind WithUnprovenWrites
+	// (clone, labels, hardware options...). They are proven on a host now, so NewLive
+	// always sets it; the name is kept for the validators that take it.
 	unproven bool
 	// maintenance is the recorded maintenance state of the host (see EnterMaintenance).
 	maintenance atomic.Bool
@@ -222,10 +219,7 @@ func NewLiveRemote(id, computerName, username, password string, opts ...Option) 
 	opts = append([]Option{WithCaps(liveFullCaps)}, opts...)
 	opts = append(opts, WithBackend(be))
 	p := New(id, opts...)
-	if p.unprovenWrites {
-		p.caps |= liveUnprovenCaps
-		be.unproven = true
-	}
+	be.unproven = true
 	be.extraRoots = append(be.extraRoots, p.storageRoots...)
 	for _, d := range strings.Split(os.Getenv("UNIHV_HYPERV_STORAGE_PATHS"), ";") {
 		if strings.TrimSpace(d) != "" {

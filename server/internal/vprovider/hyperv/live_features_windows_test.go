@@ -2,13 +2,12 @@
 
 package hyperv
 
-// MUTATING on-host tests of the operations in liveUnprovenCaps (clone, hot-plug, disk
+// MUTATING on-host tests of the extended write operations (clone, hot-plug, disk
 // resize, templates, resource control, storage migration, disk import / export) and
 // of labels / hardware options at create and reconfigure.
 //
-// STATUS: written, compiled and vetted, but NOT YET RUN on a real host — the host
-// was not available for mutating tests when they were written. Until each of them has
-// passed, its capability stays in liveUnprovenCaps. To run them:
+// STATUS: all six passed on a real host (Windows 11 build 26200, 2026-11-24); their
+// capabilities are in liveFullCaps. To run them:
 //
 //	$env:UNIHV_HYPERV_LIVE='1'; $env:UNIHV_HYPERV_LIVE_WRITE='1'
 //	& .\hyperv.test.exe '-test.v' '-test.timeout' '30m' '-test.run' '^TestHyperVLiveWRITE_(Options|Clone|HotPlug|ImportExport|MigrateStorage|Events)'
@@ -35,11 +34,7 @@ import (
 
 func liveWriteUnproven(t *testing.T) *proof {
 	t.Helper()
-	pr := liveWrite(t, WithUnprovenWrites())
-	if !pr.p.Capabilities().Has(liveUnprovenCaps) {
-		t.Fatalf("WithUnprovenWrites did not enable the unproven capabilities: %v", pr.p.Capabilities().Strings())
-	}
-	return pr
+	return liveWrite(t)
 }
 
 // proofSwitch creates a PRIVATE switch owned by the test.
@@ -311,8 +306,9 @@ func TestHyperVLiveWRITE_OptionsLabelsTemplate(t *testing.T) {
 	if w.Nested || w.Maximum != 100 || w.Reserve != 10 || w.Checkpoint != "Production" || w.AutoStart != "Start" {
 		t.Errorf("cmdlets after reconfigure: %+v", w)
 	}
-	if len(w.BootOrder) < 2 || w.BootOrder[0] != "Network" || w.BootOrder[1] != "Drive" {
-		t.Errorf("Get-VMFirmware boot order = %v, want Network then Drive", w.BootOrder)
+	// The VM has two adapters: "network" puts both of them ahead of the disk.
+	if len(w.BootOrder) != 3 || w.BootOrder[0] != "Network" || w.BootOrder[1] != "Network" || w.BootOrder[2] != "Drive" {
+		t.Errorf("Get-VMFirmware boot order = %v, want both network adapters then the drive", w.BootOrder)
 	}
 	for _, n := range w.NICs {
 		if n.VlanMode == "Access" || n.Spoof == "On" || n.MaxBandwidth != 0 {
@@ -527,7 +523,13 @@ func TestHyperVLiveWRITE_HotPlugResizeMetrics(t *testing.T) {
 	if s, err := p.GetMetrics(ctx, vmID, vp.MetricWindow{}); err != nil || len(s.Samples) != 0 {
 		t.Errorf("GetMetrics(stopped) = %+v, %v; want no sample", s, err)
 	}
-	payload := bytes.Repeat([]byte("unihv proof iso "), 4096)
+	// A running VM only accepts a real ISO 9660 image (Hyper-V checks the volume
+	// descriptors; arbitrary bytes are refused with "failed to add device 'Virtual
+	// CD/DVD Disk'"). This is the smallest one: an empty system area, a primary
+	// volume descriptor and the set terminator.
+	payload := make([]byte, 18*2048)
+	copy(payload[16*2048:], "\x01CD001\x01")
+	copy(payload[17*2048:], "\xffCD001\x01")
 	iso, err := p.UploadISO(ctx, pr.dir, pr.prefix+"-media", int64(len(payload)), bytes.NewReader(payload))
 	if err != nil {
 		t.Fatalf("UploadISO: %v", err)

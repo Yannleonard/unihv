@@ -8,8 +8,7 @@ package hyperv
 //
 // STATUS: exporting a standalone disk of a stopped VM is proven on a real host. The
 // other paths (a disk with checkpoints, a running VM, per-disk export, import) are
-// implemented but their on-host tests have not been run yet: they need
-// WithUnprovenWrites (see liveUnprovenCaps).
+// proven by TestHyperVLiveWRITE_ImportExportDisk (2026-11-24).
 
 import (
 	"context"
@@ -45,8 +44,6 @@ func (t *tempExport) Close() error {
 //     (ConvertVirtualHardDisk) next to the disk, streamed, and removed on Close.
 //   - VM running: a temporary checkpoint freezes the attached image, which is then
 //     flattened the same way; the checkpoint is deleted again before returning.
-//
-// The last two need WithUnprovenWrites; without it they are refused with ErrConflict.
 func (l *liveBackend) openDiskExport(ctx context.Context, vmID string, idx int) (io.ReadCloser, *hypervVM, vp.DiskFormat, int64, error) {
 	fail := func(err error) (io.ReadCloser, *hypervVM, vp.DiskFormat, int64, error) {
 		return nil, nil, "", 0, err

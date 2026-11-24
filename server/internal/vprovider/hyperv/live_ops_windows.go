@@ -275,7 +275,10 @@ func (l *liveBackend) setCPU(ctx context.Context, vmID string, vcpus int) error 
 		[]wmiProp{{"VirtualQuantity", strconv.Itoa(vcpus)}})
 }
 
-func (l *liveBackend) setMemory(ctx context.Context, vmID string, mb int64) error {
+// setMemory sets the startup memory. forceStatic (VM creation) also turns dynamic memory
+// off: a freshly defined VM has it ON with a 1 TB maximum on current Windows builds,
+// which is not the fixed amount the caller asked for. Otherwise the VM keeps its mode.
+func (l *liveBackend) setMemory(ctx context.Context, vmID string, mb int64, forceStatic bool) error {
 	mb = alignMemoryMB(mb)
 	v := strconv.FormatInt(mb, 10)
 	fetch := vmChild(vmID, "Msvm_MemorySettingData")
@@ -292,6 +295,10 @@ func (l *liveBackend) setMemory(ctx context.Context, vmID string, mb int64) erro
 		return fmt.Errorf("hyperv: set memory: %w", err)
 	}
 	props := []wmiProp{{"VirtualQuantity", v}}
+	if forceStatic && dynamic {
+		dynamic = false
+		props = append([]wmiProp{{"DynamicMemoryEnabled", false}}, props...)
+	}
 	if !dynamic {
 		// Static memory: startup, minimum and maximum are the same amount.
 		props = append(props, wmiProp{"Reservation", v}, wmiProp{"Limit", v})
@@ -703,7 +710,7 @@ func (l *liveBackend) createVM(ctx context.Context, vm *hypervVM, spec vp.VMSpec
 	if err = l.setCPU(ctx, vmID, spec.VCPUs); err != nil {
 		return err
 	}
-	if err = l.setMemory(ctx, vmID, spec.MemoryMB); err != nil {
+	if err = l.setMemory(ctx, vmID, spec.MemoryMB, true); err != nil {
 		return err
 	}
 	for i, p := range plans {
@@ -728,7 +735,7 @@ func (l *liveBackend) createVM(ctx context.Context, vm *hypervVM, spec vp.VMSpec
 			return err
 		}
 	}
-	// Hardware options, labels and the template marker (WithUnprovenWrites only).
+	// Hardware options, labels and the template marker .
 	if !opts.empty() || !meta.empty() {
 		if err = l.placeNICOptions(vmID, &opts, 0, nicPorts); err != nil {
 			return err
@@ -1129,7 +1136,7 @@ func (l *liveBackend) reconfigureVM(ctx context.Context, vmID string, spec vp.VM
 	if opts.memoryOptions() {
 		startup = spec.MemoryMB
 	} else if spec.MemoryMB != nil && alignMemoryMB(*spec.MemoryMB) != vm.MemoryMB {
-		if err := l.setMemory(ctx, vmID, *spec.MemoryMB); err != nil {
+		if err := l.setMemory(ctx, vmID, *spec.MemoryMB, false); err != nil {
 			return err
 		}
 	}

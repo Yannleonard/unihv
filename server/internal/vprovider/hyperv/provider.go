@@ -139,11 +139,10 @@ func WithStorageRoots(dirs ...string) Option {
 	return func(p *Provider) { p.storageRoots = append(p.storageRoots, dirs...) }
 }
 
-// WithUnprovenWrites enables, on a live provider, the operations that are implemented
-// and unit-tested but whose test against a real Hyper-V host has not been run yet
-// (clone, hot-plug, disk resize, templates, resource control, storage migration, disk
-// import, per-disk export, labels and hardware options at create / reconfigure). They
-// stay off by default so that no capability is advertised before it is proven.
+// WithUnprovenWrites used to enable the live operations that had not yet been run
+// against a real Hyper-V host. They all have been, and are on by default.
+//
+// Deprecated: it has no effect any more.
 func WithUnprovenWrites() Option { return func(p *Provider) { p.unprovenWrites = true } }
 
 // New constructs a Hyper-V provider. With no WithBackend option it uses the seeded
