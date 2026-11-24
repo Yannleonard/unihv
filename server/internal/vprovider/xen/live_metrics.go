@@ -16,6 +16,7 @@
 package xen
 
 import (
+	"errors"
 	"context"
 	"encoding/xml"
 	"fmt"
@@ -110,6 +111,13 @@ func (b *liveBackend) metrics(ctx context.Context, base, kind, uuid string, wind
 	}
 	resp, err := b.httpGetAt(ctx, base, "/rrd_updates", q)
 	if err != nil {
+		// A VM that has only just started has no round-robin archive yet: XAPI
+		// answers HTTP 500 "Rrd.No_RRA_Available" (seen on XCP-ng 8.3). That is
+		// "no sample yet", not a failure — and no sample is invented.
+		var he *httpError
+		if errors.As(err, &he) && strings.Contains(he.body, "No_RRA_Available") {
+			return nil, nil
+		}
 		return nil, err
 	}
 	defer resp.Body.Close()
