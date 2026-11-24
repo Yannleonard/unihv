@@ -445,6 +445,12 @@ func (p *Provider) Clone(ctx context.Context, vmID string, spec vp.CloneSpec) (*
 	if strings.TrimSpace(spec.Name) == "" {
 		return nil, vp.ErrInvalidSpec
 	}
+	// LIVE vSphere: a real clone is a CloneVM_Task that copies the disks. That is
+	// not implemented; the model copy below would create an EMPTY VM and report it
+	// as a clone, so refuse instead.
+	if _, live := p.backend.(*liveBackend); live {
+		return nil, fmt.Errorf("%w: cloning is not implemented for live vSphere hosts yet", vp.ErrUnsupported)
+	}
 	moRef := p.nextID("vm")
 	clone := *src
 	clone.MoRef = moRef
@@ -479,7 +485,14 @@ func (p *Provider) MigrateVM(ctx context.Context, vmID, targetHost string, opts 
 	if _, ok := p.backend.getHost(targetHost); !ok {
 		return nil, vp.ErrInvalidSpec
 	}
-	// vMotion (live) / cold relocate: re-place the VM on the target host.
+	// LIVE vSphere: perform the real vMotion / relocate and surface its error. Only
+	// the in-memory simulator re-places the VM by mutating the model.
+	if lb, live := p.backend.(*liveBackend); live {
+		if err := lb.migrate(vmID, targetHost, opts.Live); err != nil {
+			return nil, err
+		}
+		return p.finishTask("migrate", vmID), nil
+	}
 	vm.HostRef = targetHost
 	return p.finishTask("migrate", vmID), nil
 }
@@ -576,6 +589,12 @@ func (p *Provider) GetMetrics(ctx context.Context, entityID string, window vp.Me
 	_, hostOK := p.backend.getHost(entityID)
 	if !vmOK && !hostOK {
 		return nil, vp.ErrNotFound
+	}
+	// LIVE vSphere: there is no PerformanceManager collector yet. The ramp below
+	// is simulator data; serving it for a real VM would show invented CPU/memory
+	// figures (and feed them to alarms and rightsizing). Report "no metrics".
+	if _, live := p.backend.(*liveBackend); live {
+		return nil, fmt.Errorf("%w: performance metrics are not collected from live vSphere hosts yet", vp.ErrUnsupported)
 	}
 	base := window.Since
 	if base.IsZero() {

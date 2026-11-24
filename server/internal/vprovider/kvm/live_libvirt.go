@@ -89,8 +89,13 @@ func NewLiveWithID(id, endpoint string) (*Provider, error) {
 // fulfils: graphical console (<graphics> in domain XML), virtual-network write
 // (NetworkDefineXML/Create/Destroy/Undefine), storage/ISO write (StorageVol*) and
 // hot-plug device management (DomainAttach/Detach/UpdateDeviceFlags, LIVE|CONFIG).
-const LiveCaps = FullCaps | vp.CapConsole | vp.CapNetworkWrite | vp.CapStorageWrite | vp.CapHotPlug |
-	vp.CapGuestAgent | vp.CapDiskResize | vp.CapResourceControl | vp.CapDiskQoS | vp.CapStorageMigrate
+//
+// CapMigrate is REMOVED: a live KVM provider is ONE libvirt connection to ONE
+// host, so there is no second node to migrate to. Advertising it made MigrateVM
+// (and host evacuation) report success while the VM never moved.
+const LiveCaps = (FullCaps &^ vp.CapMigrate) | vp.CapConsole | vp.CapNetworkWrite | vp.CapStorageWrite | vp.CapHotPlug |
+	vp.CapGuestAgent | vp.CapDiskResize | vp.CapResourceControl | vp.CapDiskQoS | vp.CapStorageMigrate |
+	vp.CapDiskImport
 
 // newLiveBackend dials libvirt and runs the RPC handshake (the official
 // New(conn)+Connect() sequence).
@@ -471,6 +476,15 @@ func (b *liveBackend) defineDomain(d *libvirtDomain) error {
 	// a source file) and the VM boots diskless — which then can't be snapshotted or
 	// booted. We create a qcow2 volume in the disk's pool (default "default") and
 	// point the disk at the real file path libvirt returns.
+	//
+	// created tracks the volumes provisioned here so a later failure (seed ISO,
+	// define, start) removes them instead of leaving orphan images in the pool.
+	var created []string
+	rollback := func() {
+		for _, p := range created {
+			_ = b.deleteVolumeByPath(p)
+		}
+	}
 	for i := range d.Disks {
 		dk := &d.Disks[i]
 		if dk.Source != "" || dk.CapBytes <= 0 {
@@ -484,13 +498,15 @@ func (b *liveBackend) defineDomain(d *libvirtDomain) error {
 		if format == "" {
 			format = "qcow2"
 		}
-		volName := fmt.Sprintf("%s-%s.%s", sanitizeBridge(d.Name), dk.Target, format)
+		volName := fmt.Sprintf("%s-%s.%s", safeVolBase(d.Name), dk.Target, format)
 		// thick -> full preallocation; thin (default) -> sparse.
 		thick := strings.EqualFold(dk.Provisioning, "thick")
 		path, err := b.provisionVolumeProv(poolName, volName, dk.CapBytes, format, thick)
 		if err != nil {
+			rollback()
 			return err
 		}
+		created = append(created, path)
 		dk.Source = path
 		dk.Driver = format
 	}
@@ -504,6 +520,7 @@ func (b *liveBackend) defineDomain(d *libvirtDomain) error {
 		}
 		seed, err := b.buildSeedISO(d.Name, poolName, d.CloudInit)
 		if err != nil {
+			rollback()
 			return err
 		}
 		d.SeedISO = seed
@@ -518,6 +535,7 @@ func (b *liveBackend) defineDomain(d *libvirtDomain) error {
 		}
 		seed, err := b.buildSysprepISO(d.Name, poolName, d.Sysprep)
 		if err != nil {
+			rollback()
 			return err
 		}
 		d.SysprepISO = seed
@@ -526,6 +544,7 @@ func (b *liveBackend) defineDomain(d *libvirtDomain) error {
 	dom, err := l.DomainDefineXML(xmlDesc)
 	if err != nil {
 		b.fail(err)
+		rollback()
 		return mapLibvirtErr(err)
 	}
 	// Reflect the real libvirt-assigned UUID back into the model.
@@ -541,6 +560,7 @@ func (b *liveBackend) defineDomain(d *libvirtDomain) error {
 			b.mu.Lock()
 			delete(b.domHandles, d.UUID)
 			b.mu.Unlock()
+			rollback()
 			return mapLibvirtErr(err)
 		}
 	}
@@ -1672,8 +1692,8 @@ func (c *cleanupReadCloser) Close() error {
 
 // provisionVolume creates a backing volume in poolName and returns its on-disk
 // path (for use as a domain disk <source file>). Used by defineDomain to back
-// size-only disks. If a volume of that name already exists, its existing path is
-// returned (idempotent).
+// size-only disks. The volume is always NEW: if volName is taken a free variant
+// is used, so a VM never inherits another VM's image.
 func (b *liveBackend) provisionVolume(poolName, volName string, capBytes int64, format string) (string, error) {
 	return b.provisionVolumeProv(poolName, volName, capBytes, format, false)
 }
@@ -1695,12 +1715,9 @@ func (b *liveBackend) provisionVolumeProv(poolName, volName string, capBytes int
 	if format != "raw" {
 		format = "qcow2"
 	}
-	// Reuse an existing volume of the same name if present.
-	if vol, err := l.StorageVolLookupByName(pool, volName); err == nil {
-		if p, perr := l.StorageVolGetPath(vol); perr == nil {
-			return p, nil
-		}
-	}
+	// Never reuse an existing volume: a fresh disk must be a fresh image. If the
+	// name is taken (another VM, or a deleted VM's leftover disk) pick a free one.
+	volName = uniqueVolName(l, pool, volName)
 	xmlDesc := renderVolumeXMLProv(volName, format, uint64(capBytes), thick)
 	vol, err := l.StorageVolCreateXML(pool, xmlDesc, 0)
 	if err != nil {

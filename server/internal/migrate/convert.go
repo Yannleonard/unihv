@@ -13,9 +13,10 @@ import (
 
 // QemuImgConverter converts virtual-disk images between formats using the
 // `qemu-img convert` tool (the industry-standard V2V disk converter, supporting
-// vmdk, qcow2, raw, vhdx, vpc/vhd). When qemu-img is unavailable on the host, or
-// when source and target formats already match, it falls back to a pure-Go stream
-// passthrough so the pipeline still functions (and the simulator path always works).
+// vmdk, qcow2, raw, vhdx, vpc/vhd). When source and target formats already match
+// the bytes are copied through unchanged. When they differ and qemu-img is not
+// installed, Convert returns an error: it never passes bytes through under the
+// wrong format label.
 type QemuImgConverter struct{}
 
 // qemuImgFormat maps our DiskFormat to qemu-img's `-O`/`-f` format token.
@@ -36,8 +37,8 @@ func qemuImgFormat(f vp.DiskFormat) (string, bool) {
 	}
 }
 
-// Convert streams src->dst converting from `from` to `to`. If the formats match,
-// or qemu-img is not installed, it copies the bytes through unchanged. Otherwise
+// Convert streams src->dst converting from `from` to `to`. If the formats match
+// it copies the bytes through unchanged. Otherwise (qemu-img required)
 // it stages src to a temp file, runs `qemu-img convert -f <from> -O <to>`, and
 // streams the result back out.
 func (QemuImgConverter) Convert(ctx context.Context, src io.Reader, dst io.Writer, from, to vp.DiskFormat) (int64, error) {
@@ -46,14 +47,18 @@ func (QemuImgConverter) Convert(ctx context.Context, src io.Reader, dst io.Write
 	}
 	fromTok, ok1 := qemuImgFormat(from)
 	toTok, ok2 := qemuImgFormat(to)
+	if !ok1 || !ok2 {
+		return 0, fmt.Errorf("disk conversion %s -> %s is not supported", from, to)
+	}
 	qemuImg, lookErr := exec.LookPath("qemu-img")
-	if !ok1 || !ok2 || lookErr != nil {
-		// No real converter available (or unknown format): passthrough so the
-		// pipeline still completes. A real deployment ships qemu-img in the image.
-		return io.Copy(dst, src)
+	if lookErr != nil {
+		// The formats differ and there is no converter. Copying the bytes through
+		// would hand the caller an image in the WRONG format labelled as the right
+		// one (an unbootable disk or a corrupt backup), so fail instead.
+		return 0, fmt.Errorf("disk conversion %s -> %s requires qemu-img, which is not installed: %w", from, to, lookErr)
 	}
 
-	tmpDir, err := os.MkdirTemp("", "unihv-v2v-*")
+	tmpDir, err := os.MkdirTemp(StagingDir(), "unihv-v2v-*")
 	if err != nil {
 		return 0, err
 	}

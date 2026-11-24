@@ -336,6 +336,15 @@ func (s *Server) TOTPEnroll(w http.ResponseWriter, r *http.Request) {
 		authz.WriteError(w, r, authz.ErrUnauthenticated)
 		return
 	}
+	// Re-enrolling REPLACES the active secret and switches 2FA off until the new
+	// one is confirmed. An account that already has 2FA must therefore prove the
+	// second factor first: otherwise a password-only session (a stolen password,
+	// or a login that never completed the TOTP step) could strip 2FA by calling
+	// this endpoint. Enforced whatever the "TOTP required for mutations" setting.
+	if u.TOTPEnabled && u.AMR != authz.AMRPasswordTOTP {
+		authz.WriteError(w, r, authz.ErrAALRequired)
+		return
+	}
 	enroll, err := authz.GenerateTOTP(u.Username)
 	if err != nil {
 		authz.WriteError(w, r, authz.ErrInternal)

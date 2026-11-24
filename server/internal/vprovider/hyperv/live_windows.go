@@ -55,7 +55,9 @@ import (
 // extension bits (console / network write / storage write) that only the real WMI
 // backend implements (the cross-platform sim-backed Provider does NOT advertise
 // these, so the type assertion + cap bit gate them correctly).
-const liveFullCaps = FullCaps | vp.CapConsole | vp.CapNetworkWrite | vp.CapStorageWrite
+// Metrics, Clone and Migrate are simulator-only today (no WMI collector, no
+// Export+Import clone, no Move-VM), so the live set does not advertise them.
+const liveFullCaps = (FullCaps &^ (vp.CapMetrics | vp.CapClone | vp.CapMigrate)) | vp.CapConsole | vp.CapNetworkWrite | vp.CapStorageWrite
 
 var stderr = os.Stderr
 

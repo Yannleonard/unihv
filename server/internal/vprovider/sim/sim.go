@@ -27,7 +27,7 @@ const FullCaps = vp.CapListHosts | vp.CapListVMs | vp.CapGetVM | vp.CapListClust
 	vp.CapReconfigureVM | vp.CapSnapshot | vp.CapRevertSnapshot | vp.CapClone |
 	vp.CapMigrate | vp.CapExport | vp.CapClusterTopology | vp.CapNodeState |
 	vp.CapMetrics | vp.CapEvents |
-	vp.CapConsole | vp.CapNetworkWrite | vp.CapStorageWrite
+	vp.CapConsole | vp.CapNetworkWrite | vp.CapStorageWrite | vp.CapDiskImport
 
 // Provider is an in-memory HypervisorProvider.
 type Provider struct {
@@ -43,6 +43,7 @@ type Provider struct {
 	networks  map[string]vp.Network
 	snapshots map[string][]vp.Snapshot // vmID -> snapshots
 	volumes   map[string][]vp.Volume   // storageID -> volumes (disks + ISOs)
+	imported  map[string]int64         // imported volume path -> bytes received
 	tracker   *vp.TaskTracker
 	seq       int64
 	closed    bool
@@ -251,7 +252,7 @@ func (p *Provider) CreateVM(ctx context.Context, spec vp.VMSpec) (*vp.Task, erro
 		VCPUs: spec.VCPUs, MemoryMB: spec.MemoryMB, GuestOS: spec.GuestOS,
 		Firmware: spec.Firmware, Labels: spec.Labels, CreatedAt: now}
 	for i, d := range spec.Disks {
-		v.Disks = append(v.Disks, vp.Disk{ID: fmt.Sprintf("%s-d%d", id, i), Format: d.Format, CapacityGB: d.CapacityGB, StorageID: d.StorageID})
+		v.Disks = append(v.Disks, vp.Disk{ID: fmt.Sprintf("%s-d%d", id, i), Format: d.Format, CapacityGB: d.CapacityGB, StorageID: d.StorageID, Path: d.SourcePath})
 	}
 	for i, n := range spec.NICs {
 		v.NICs = append(v.NICs, vp.NIC{ID: fmt.Sprintf("%s-n%d", id, i), NetworkID: n.NetworkID, Model: n.Model, MAC: n.MAC, Connected: true})
@@ -712,8 +713,61 @@ func (p *Provider) UploadISO(ctx context.Context, storageID, name string, size i
 	return &vol, nil
 }
 
+// ImportDisk stores a disk image stream as a volume (DiskImporter). The sim keeps
+// no bytes, but it enforces the contract the engines rely on: the stream must
+// deliver exactly SizeBytes, otherwise the import fails. The byte count is
+// recorded so tests can assert that V2V/restore really pushed the image.
+func (p *Provider) ImportDisk(ctx context.Context, spec vp.DiskImportSpec, r io.Reader) (*vp.Volume, error) {
+	if !p.caps.Has(vp.CapDiskImport) {
+		return nil, vp.ErrUnsupported
+	}
+	if spec.Name == "" || spec.SizeBytes <= 0 {
+		return nil, vp.ErrInvalidSpec
+	}
+	n, err := io.Copy(io.Discard, r)
+	if err != nil {
+		return nil, err
+	}
+	if n != spec.SizeBytes {
+		return nil, fmt.Errorf("sim: disk import truncated: got %d of %d bytes", n, spec.SizeBytes)
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	storageID := spec.StorageID
+	if storageID == "" {
+		for id := range p.storage {
+			if storageID == "" || id < storageID {
+				storageID = id
+			}
+		}
+	}
+	if _, ok := p.storage[storageID]; !ok {
+		return nil, vp.ErrNotFound
+	}
+	id := p.nextID("vol")
+	gb := float64(n) / (1 << 30)
+	vol := vp.Volume{ID: id, Name: spec.Name, StorageID: storageID, Format: spec.Format,
+		CapacityGB: gb, AllocGB: gb, Path: "sim://" + storageID + "/" + id + "/" + spec.Name}
+	p.volumes[storageID] = append(p.volumes[storageID], vol)
+	if p.imported == nil {
+		p.imported = map[string]int64{}
+	}
+	p.imported[vol.Path] = n
+	return &vol, nil
+}
+
+// ImportedBytes reports how many bytes ImportDisk stored at path (0, false when
+// no disk was imported there). Test helper.
+func (p *Provider) ImportedBytes(path string) (int64, bool) {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	n, ok := p.imported[path]
+	return n, ok
+}
+
 // compile-time assertions: *Provider satisfies the core + extension contracts.
 var (
+	_ vp.DiskImporter       = (*Provider)(nil)
 	_ vp.HypervisorProvider = (*Provider)(nil)
 	_ vp.ConsoleProvider    = (*Provider)(nil)
 	_ vp.NetworkWriter      = (*Provider)(nil)

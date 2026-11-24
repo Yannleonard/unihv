@@ -475,8 +475,13 @@ func (p *Provider) Clone(ctx context.Context, vmID string, spec vp.CloneSpec) (*
 	if strings.TrimSpace(spec.Name) == "" {
 		return nil, vp.ErrInvalidSpec
 	}
-	// Linked clone -> VM.clone (CoW); full clone -> VM.copy. Either way a new VM
-	// object with a fresh opaque ref.
+	// LIVE XAPI: a real clone is VM.clone / VM.copy, which is not implemented; the
+	// model copy below would create an EMPTY VM and report it as a clone.
+	if _, live := p.backend.(*liveBackend); live {
+		return nil, fmt.Errorf("%w: cloning is not implemented for live XAPI hosts yet", vp.ErrUnsupported)
+	}
+	// SIMULATOR: linked clone -> VM.clone (CoW); full clone -> VM.copy. Either way
+	// a new VM object with a fresh opaque ref.
 	ref := p.newRef("VM")
 	clone := *src
 	clone.Ref = ref
@@ -511,7 +516,14 @@ func (p *Provider) MigrateVM(ctx context.Context, vmID, targetHost string, opts 
 	if _, ok := p.backend.getHost(targetHost); !ok {
 		return nil, vp.ErrInvalidSpec
 	}
-	// VM.pool_migrate (XenMotion) within the pool: change resident host.
+	// LIVE XAPI: perform the real VM.pool_migrate (XenMotion) and surface its
+	// error. Only the in-memory simulator moves the VM by mutating the model.
+	if lb, live := p.backend.(*liveBackend); live {
+		if err := lb.migrate(vmID, targetHost); err != nil {
+			return nil, err
+		}
+		return p.finishTask("migrate", vmID), nil
+	}
 	v.ResidentOn = targetHost
 	return p.finishTask("migrate", vmID), nil
 }
@@ -612,6 +624,11 @@ func (p *Provider) GetMetrics(ctx context.Context, entityID string, window vp.Me
 	_, hostOK := p.backend.getHost(entityID)
 	if !vmOK && !hostOK {
 		return nil, vp.ErrNotFound
+	}
+	// LIVE XAPI: there is no RRD collector yet. The ramp below is simulator data;
+	// serving it for a real VM would show invented figures. Report "no metrics".
+	if _, live := p.backend.(*liveBackend); live {
+		return nil, fmt.Errorf("%w: performance metrics are not collected from live XAPI hosts yet", vp.ErrUnsupported)
 	}
 	base := window.Since
 	if base.IsZero() {

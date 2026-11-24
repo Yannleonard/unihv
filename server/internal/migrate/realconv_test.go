@@ -3,6 +3,7 @@ package migrate_test
 import (
 	"bytes"
 	"context"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -73,20 +74,39 @@ func TestRealQemuImgConversionChain(t *testing.T) {
 	}
 }
 
+// realDiskSource is a sim provider whose ExportVM streams a REAL disk image (the
+// sim's own export is a short text marker, which qemu-img rightly rejects).
+type realDiskSource struct {
+	*sim.Provider
+	image []byte
+}
+
+func (s realDiskSource) ExportVM(_ context.Context, vmID string, format vp.DiskFormat) (io.ReadCloser, *vp.ExportInfo, error) {
+	return io.NopCloser(bytes.NewReader(s.image)),
+		&vp.ExportInfo{Format: format, SizeBytes: int64(len(s.image)), DiskCount: 1, SourceVMID: vmID}, nil
+}
+
 // TestRealV2VEndToEnd runs the WHOLE engine (preflight -> export -> real qemu-img
-// convert -> import -> power-on) between two providers of different families,
-// using the real QemuImgConverter. Skips without qemu-img.
+// convert -> disk import -> create -> power-on) from a VMware-family source that
+// exports a real VMDK to a KVM-family target, and checks the converted image was
+// really delivered to the target. Skips without qemu-img.
 func TestRealV2VEndToEnd(t *testing.T) {
-	if _, err := exec.LookPath("qemu-img"); err != nil {
+	qemu, err := exec.LookPath("qemu-img")
+	if err != nil {
 		t.Skip("qemu-img not installed; skipping real V2V e2e")
 	}
-	// Use the sim providers as the two endpoints (their ExportVM emits a small real
-	// byte stream); the REAL part under test is the engine + qemu-img conversion of
-	// the exported bytes between vmdk and qcow2 families. (A live two-hypervisor V2V
-	// is covered operationally; here we exercise the real converter in the pipeline.)
+	vmdk := filepath.Join(t.TempDir(), "src.vmdk")
+	if out, err := exec.Command(qemu, "create", "-f", "vmdk", vmdk, "10M").CombinedOutput(); err != nil {
+		t.Fatalf("create source vmdk: %v: %s", err, out)
+	}
+	image, err := os.ReadFile(vmdk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := sim.New("kvm-1", sim.WithKind(vp.KindKVM))
 	reg := newReg(
-		sim.New("esxi-1", sim.WithKind(vp.KindVMware)),
-		sim.New("kvm-1", sim.WithKind(vp.KindKVM)),
+		realDiskSource{Provider: sim.New("esxi-1", sim.WithKind(vp.KindVMware)), image: image},
+		target,
 	)
 	eng := migrate.New(reg, migrate.QemuImgConverter{})
 	prog, err := eng.Run(context.Background(), migrate.Request{
@@ -99,8 +119,16 @@ func TestRealV2VEndToEnd(t *testing.T) {
 	if prog.Phase != migrate.PhaseDone || prog.Percent != 100 {
 		t.Fatalf("V2V not done: phase=%s pct=%d err=%s", prog.Phase, prog.Percent, prog.Error)
 	}
-	if prog.TargetVMID == "" {
-		t.Fatal("V2V produced no target VM")
+	d, err := target.GetVM(context.Background(), prog.TargetVMID)
+	if err != nil {
+		t.Fatalf("migrated VM not found: %v", err)
 	}
-	t.Logf("V2V esxi(vmdk)->kvm(qcow2) done, target=%s", prog.TargetVMID)
+	if len(d.Disks) != 1 || d.Disks[0].Path == "" {
+		t.Fatalf("migrated VM has no imported disk: %+v", d.Disks)
+	}
+	n, ok := target.ImportedBytes(d.Disks[0].Path)
+	if !ok || n == 0 {
+		t.Fatalf("no disk bytes were imported on the target (found=%v, n=%d)", ok, n)
+	}
+	t.Logf("V2V esxi(vmdk)->kvm(qcow2) done, target=%s, %d converted bytes imported", prog.TargetVMID, n)
 }

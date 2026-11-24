@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"sync"
 	"time"
 
@@ -145,6 +146,13 @@ func (e *Engine) Preflight(ctx context.Context, req Request) (*PreflightResult, 
 			res.Issues = append(res.Issues, "source VM not found: "+req.SourceVMID)
 		}
 	}
+	// The converted disk must actually land on the target. Without a disk-import
+	// path the only thing the engine could do is create a VM with BLANK disks and
+	// call it migrated, so that is refused up front.
+	if _, ok := tgt.(vp.DiskImporter); !ok || !tgt.Capabilities().Has(vp.CapDiskImport) {
+		res.OK = false
+		res.Issues = append(res.Issues, "target hypervisor cannot receive disk images (no disk_import capability): the VM's data could not be transferred")
+	}
 	res.SourceFormat = nativeFormat(src.Kind())
 	res.TargetFormat = nativeFormat(tgt.Kind())
 	return res, nil
@@ -157,9 +165,17 @@ func (e *Engine) Run(ctx context.Context, req Request) (*Progress, error) {
 	prog := &Progress{ID: id, Phase: PhasePreflight, SourceVMID: req.SourceVMID,
 		StartedAt: e.now(), UpdatedAt: e.now(), Message: "running pre-flight checks"}
 	e.put(prog)
+	return e.run(ctx, id, req)
+}
 
-	src, _ := e.reg.Get(req.SourceProviderID)
-	tgt, _ := e.reg.Get(req.TargetProviderID)
+// run executes the migration under an already-registered job id.
+func (e *Engine) run(ctx context.Context, id string, req Request) (*Progress, error) {
+	src, okSrc := e.reg.Get(req.SourceProviderID)
+	tgt, okTgt := e.reg.Get(req.TargetProviderID)
+	if !okSrc || !okTgt {
+		err := fmt.Errorf("migrate: unknown source or target provider")
+		return e.fail(id, err.Error()), err
+	}
 
 	pf, err := e.Preflight(ctx, req)
 	if err != nil {
@@ -184,30 +200,66 @@ func (e *Engine) Run(ctx context.Context, req Request) (*Progress, error) {
 	}
 	defer rc.Close()
 
-	// --- convert ---
-	e.update(id, PhaseConvert, 45, fmt.Sprintf("converting %s -> %s", pf.SourceFormat, pf.TargetFormat))
-	pr, pw := io.Pipe()
-	convErr := make(chan error, 1)
-	go func() {
-		_, cerr := e.conv.Convert(ctx, rc, pw, pf.SourceFormat, pf.TargetFormat)
-		_ = pw.CloseWithError(cerr)
-		convErr <- cerr
-	}()
-	// Drain the converted stream (in a real target this is uploaded to target
-	// storage; for the sim/import path we consume it to validate the pipeline).
-	convertedBytes, drainErr := io.Copy(io.Discard, pr)
-	if cerr := <-convErr; cerr != nil {
-		return e.fail(id, "conversion failed: "+cerr.Error()), cerr
-	}
-	if drainErr != nil {
-		return e.fail(id, "conversion drain failed: "+drainErr.Error()), drainErr
+	// ExportVM yields ONE disk stream. Migrating a multi-disk VM through it would
+	// silently drop every disk but the first, so refuse rather than lose data.
+	if info != nil && info.DiskCount > 1 {
+		err := fmt.Errorf("source VM has %d disks; only single-disk VMs can be migrated (the export carries one disk)", info.DiskCount)
+		return e.fail(id, err.Error()), err
 	}
 
-	// --- import (create on target) ---
-	e.update(id, PhaseImport, 80, "creating VM on target hypervisor")
-	spec := mapToTargetSpec(req, info, pf.TargetFormat, convertedBytes)
+	// Source hardware, so the target VM is sized like the source (best effort: a
+	// provider without GetVM leaves the defaults).
+	var srcVM *vp.VM
+	if src.Capabilities().Has(vp.CapGetVM) {
+		if d, gerr := src.GetVM(ctx, req.SourceVMID); gerr == nil && d != nil {
+			srcVM = &d.VM
+		}
+	}
+
+	// --- convert (spooled to the staging dir so its exact size is known) ---
+	e.update(id, PhaseConvert, 40, fmt.Sprintf("converting %s -> %s", pf.SourceFormat, pf.TargetFormat))
+	spool, err := os.CreateTemp(StagingDir(), "unihv-v2v-disk-*.img")
+	if err != nil {
+		return e.fail(id, "staging failed: "+err.Error()), err
+	}
+	spoolPath := spool.Name()
+	defer func() { _ = spool.Close(); _ = os.Remove(spoolPath) }()
+	convertedBytes, err := e.conv.Convert(ctx, rc, spool, pf.SourceFormat, pf.TargetFormat)
+	if err != nil {
+		return e.fail(id, "conversion failed: "+err.Error()), err
+	}
+	if convertedBytes <= 0 {
+		err := errors.New("export produced no disk data")
+		return e.fail(id, err.Error()), err
+	}
+	if _, err := spool.Seek(0, io.SeekStart); err != nil {
+		return e.fail(id, "staging failed: "+err.Error()), err
+	}
+
+	// --- import: push the converted image into the target's storage ---
+	e.update(id, PhaseImport, 65, "uploading disk to target storage")
+	name := targetName(req, srcVM)
+	imp := tgt.(vp.DiskImporter) // guaranteed by Preflight
+	vol, err := imp.ImportDisk(ctx, vp.DiskImportSpec{
+		StorageID: req.TargetStorageID, Name: name + "-disk0",
+		Format: pf.TargetFormat, SizeBytes: convertedBytes,
+	}, spool)
+	if err != nil {
+		return e.fail(id, "disk import failed: "+err.Error()), err
+	}
+	if vol == nil || vol.Path == "" {
+		err := errors.New("target returned no volume for the imported disk")
+		return e.fail(id, "disk import failed: "+err.Error()), err
+	}
+
+	e.update(id, PhaseImport, 85, "creating VM on target hypervisor")
+	spec := mapToTargetSpec(req, info, srcVM, name, pf.TargetFormat, vol)
 	task, err := tgt.CreateVM(ctx, spec)
 	if err != nil {
+		// Do not leave the uploaded image orphaned on the target.
+		if sp, ok := tgt.(vp.StorageProvider); ok && tgt.Capabilities().Has(vp.CapStorageWrite) {
+			_, _ = sp.DeleteVolume(ctx, vol.StorageID, vol.ID)
+		}
 		return e.fail(id, "target create failed: "+err.Error()), err
 	}
 	targetVMID := task.EntityID
@@ -232,30 +284,33 @@ func (e *Engine) Start(req Request) string {
 		StartedAt: e.now(), UpdatedAt: e.now(), Message: "queued"}
 	e.put(prog)
 	go func() {
-		// Detached context with a generous cap; a real impl wires cancellation.
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
+		// Detached from the HTTP request. The cap is generous because a real disk
+		// has to be exported, converted and uploaded.
+		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Hour)
 		defer cancel()
-		// Re-run under the existing id by mutating its progress in place.
-		e.runUnder(ctx, id, req)
+		// Progress is reported live under the id returned to the caller.
+		_, _ = e.run(ctx, id, req)
 	}()
 	return id
 }
 
-// runUnder executes a migration reusing an already-created job id (for Start).
-func (e *Engine) runUnder(ctx context.Context, id string, req Request) {
-	// Delegate to Run but adopt its phases onto the existing id by copying.
-	res, _ := e.Run(ctx, req)
-	if res != nil {
-		e.mu.Lock()
-		// Map the freshly-run job's terminal state onto the public id.
-		if j, ok := e.jobs[res.ID]; ok && res.ID != id {
-			cp := *j
-			cp.ID = id
-			e.jobs[id] = &cp
-			delete(e.jobs, res.ID)
-		}
-		e.mu.Unlock()
+// StagingDir is where disk images are spooled during conversion. It honours
+// UNIHV_STAGING_DIR so a deployment can point it at a real disk: the default
+// (os.TempDir) is often a small RAM-backed tmpfs in containers. "" lets the os
+// package pick its default.
+func StagingDir() string {
+	return os.Getenv("UNIHV_STAGING_DIR")
+}
+
+// targetName picks the new VM's name: the request's, else "<source name>-migrated".
+func targetName(req Request, srcVM *vp.VM) string {
+	if req.TargetName != "" {
+		return req.TargetName
 	}
+	if srcVM != nil && srcVM.Name != "" {
+		return srcVM.Name + "-migrated"
+	}
+	return req.SourceVMID + "-migrated"
 }
 
 // Get returns a job's progress.
@@ -351,33 +406,39 @@ func nativeFormat(k vp.HypervisorKind) vp.DiskFormat {
 
 // mapToTargetSpec performs hardware mapping from the exported source into a target
 // VMSpec (firmware preserved, disks re-formatted to the target's native format).
-func mapToTargetSpec(req Request, info *vp.ExportInfo, targetFmt vp.DiskFormat, sizeBytes int64) vp.VMSpec {
-	name := req.TargetName
-	if name == "" {
-		name = req.SourceVMID + "-migrated"
-	}
+//
+// The single disk points at the IMPORTED volume (SourcePath), so the target VM
+// boots the migrated image. vCPU/memory come from the source VM when known; the
+// 2 vCPU / 4 GiB fallback only applies to a source that cannot report them.
+func mapToTargetSpec(req Request, info *vp.ExportInfo, srcVM *vp.VM, name string, targetFmt vp.DiskFormat, vol *vp.Volume) vp.VMSpec {
 	fw := vp.FirmwareUEFI
 	gos := ""
-	disks := 1
 	if info != nil {
 		if info.Firmware != "" {
 			fw = info.Firmware
 		}
 		gos = info.GuestOS
-		if info.DiskCount > 0 {
-			disks = info.DiskCount
-		}
 	}
 	spec := vp.VMSpec{
 		Name: name, HostID: req.TargetHostID, VCPUs: 2, MemoryMB: 4096,
 		GuestOS: gos, Firmware: fw,
 	}
-	gb := float64(sizeBytes) / (1 << 30)
-	if gb < 1 {
-		gb = 20 // sim/streamed exports report tiny sizes; provision a sane default
+	capGB := vol.CapacityGB
+	if srcVM != nil {
+		if srcVM.VCPUs > 0 {
+			spec.VCPUs = srcVM.VCPUs
+		}
+		if srcVM.MemoryMB > 0 {
+			spec.MemoryMB = srcVM.MemoryMB
+		}
+		if len(srcVM.Disks) > 0 && srcVM.Disks[0].CapacityGB > 0 {
+			capGB = srcVM.Disks[0].CapacityGB
+		}
 	}
-	for i := 0; i < disks; i++ {
-		spec.Disks = append(spec.Disks, vp.DiskSpec{CapacityGB: gb, Format: targetFmt, StorageID: req.TargetStorageID})
+	storageID := vol.StorageID
+	if storageID == "" {
+		storageID = req.TargetStorageID
 	}
+	spec.Disks = []vp.DiskSpec{{CapacityGB: capGB, Format: targetFmt, StorageID: storageID, SourcePath: vol.Path}}
 	return spec
 }

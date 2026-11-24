@@ -109,7 +109,9 @@ func (s *Server) Router() http.Handler {
 			// only needs an authenticated principal. AuditWrap records one row for the
 			// batch. Works under EITHER a session OR a bearer token (the group's
 			// BearerOrSession handles both).
-			pr.With(az.AuditWrap("vm.bulk")).Post("/vm/bulk", s.VMBulk)
+			// RequireAAL: bulk runs power-off and DELETE, so it needs the same step-up
+			// as the single-VM mutations it fans out to.
+			pr.With(az.AuditWrap("vm.bulk"), az.RequireAAL).Post("/vm/bulk", s.VMBulk)
 
 			// API-token management (create/list/revoke). Self-service: any
 			// authenticated principal manages their OWN tokens; ownership enforced in

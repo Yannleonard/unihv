@@ -143,6 +143,15 @@ type extBackend interface {
 	// migrateStorage live-migrates the disk to targetStorageID (pool) / path via
 	// DomainBlockCopy + pivot (DomainBlockJobAbort PIVOT).
 	migrateStorage(uuid, diskID, targetStorageID string) error
+
+	// --- real VM data (live_volumes.go) ---
+	// importDisk streams a disk image into a new volume (StorageVolUpload).
+	importDisk(spec vp.DiskImportSpec, r io.Reader) (*vp.Volume, error)
+	// cloneDiskVolume copies (or, for a template, overlays) a disk volume so a
+	// clone owns its own image. Returns the new volume's path.
+	cloneDiskVolume(srcPath, baseName, format string, linked bool) (string, error)
+	// deleteVolumeByPath removes a volume by host path (rollback helper).
+	deleteVolumeByPath(path string) error
 }
 
 // Provider is the KVM/libvirt HypervisorProvider. The core is CGO-free; the
@@ -481,8 +490,38 @@ func (p *Provider) DeleteVM(ctx context.Context, vmID string, opts vp.DeleteOpti
 			return nil, err
 		}
 	}
+	// DeleteDisks (live backend): remember the VM's disk images before the domain
+	// goes away. An image still referenced by ANOTHER domain is never deleted.
+	var diskPaths []string
+	e, live := p.ext()
+	if live && opts.DeleteDisks {
+		inUse := map[string]bool{}
+		for _, other := range p.backend.listDomains() {
+			if other.UUID == vmID {
+				continue
+			}
+			for _, dk := range other.Disks {
+				inUse[dk.Source] = true
+			}
+		}
+		for _, dk := range d.Disks {
+			if dk.Source != "" && !inUse[dk.Source] {
+				diskPaths = append(diskPaths, dk.Source)
+			}
+		}
+	}
 	if err := p.backend.undefineDomain(vmID); err != nil {
 		return nil, err
+	}
+	// The VM is gone; a disk that cannot be removed must not be reported as removed.
+	var leftover []string
+	for _, path := range diskPaths {
+		if err := e.deleteVolumeByPath(path); err != nil {
+			leftover = append(leftover, path)
+		}
+	}
+	if len(leftover) > 0 {
+		return nil, fmt.Errorf("VM deleted, but %d disk image(s) could not be removed: %s", len(leftover), strings.Join(leftover, ", "))
 	}
 	return p.finishTask("deleteVM", vmID), nil
 }
@@ -638,10 +677,63 @@ func (p *Provider) Clone(ctx context.Context, vmID string, spec vp.CloneSpec) (*
 	// deep-copy disks/NICs so the clone is independent
 	clone.Disks = append([]libvirtDisk(nil), src.Disks...)
 	clone.NICs = append([]libvirtNIC(nil), src.NICs...)
+	// A clone must not reuse the source's MAC addresses (libvirt generates new ones).
+	for i := range clone.NICs {
+		clone.NICs[i].MAC = ""
+	}
+
+	// LIVE backend: give the clone its OWN disk images. Copying the libvirtDisk
+	// structs alone leaves Source pointing at the source VM's files, i.e. two VMs
+	// writing to the same image. Each disk is copied byte-for-byte into a new
+	// volume (or, for a template, optionally overlaid as a linked clone).
+	var copied []string
+	if e, ok := p.ext(); ok {
+		if st := normalizeState(src.State); st != vp.StateStopped {
+			return nil, fmt.Errorf("%w: shut down %q before cloning it (its disks are in use)", vp.ErrConflict, src.Name)
+		}
+		for i := range clone.Disks {
+			dk := &clone.Disks[i]
+			if dk.Source == "" {
+				continue
+			}
+			linked := spec.Linked && src.IsTemplate && (dk.Driver == "qcow2" || dk.Driver == "raw")
+			path, err := e.cloneDiskVolume(dk.Source, fmt.Sprintf("%s-%s", spec.Name, dk.Target), dk.Driver, linked)
+			if err != nil {
+				for _, c := range copied {
+					_ = e.deleteVolumeByPath(c)
+				}
+				return nil, err
+			}
+			copied = append(copied, path)
+			dk.Source = path
+			if linked {
+				dk.Driver = "qcow2"
+			}
+		}
+	}
 	if err := p.backend.defineDomain(&clone); err != nil {
+		if e, ok := p.ext(); ok {
+			for _, c := range copied {
+				_ = e.deleteVolumeByPath(c)
+			}
+		}
 		return nil, err
 	}
 	return p.finishTask("clone", clone.UUID), nil
+}
+
+// ImportDisk streams a disk image into the provider's storage (vp.DiskImporter).
+// It is what V2V, backup restore and replication use to put real data on a KVM
+// target. Live backend only.
+func (p *Provider) ImportDisk(ctx context.Context, spec vp.DiskImportSpec, r io.Reader) (*vp.Volume, error) {
+	if !p.caps.Has(vp.CapDiskImport) {
+		return nil, vp.ErrUnsupported
+	}
+	e, ok := p.ext()
+	if !ok {
+		return nil, vp.ErrUnsupported
+	}
+	return e.importDisk(spec, r)
 }
 
 // --- templates (Lot 4A): mark / unmark a VM as a template ---
@@ -700,6 +792,12 @@ func (p *Provider) MigrateVM(ctx context.Context, vmID, targetHost string, opts 
 	d, ok := p.backend.getDomain(vmID)
 	if !ok {
 		return nil, vp.ErrNotFound
+	}
+	// LIVE backend: one libvirt connection is one host, so there is no destination
+	// to migrate to. Changing HostID on the in-memory model (the sim behaviour
+	// below) would report a migration that never happened.
+	if _, live := p.ext(); live {
+		return nil, fmt.Errorf("%w: this KVM connection manages a single host; host-to-host migration needs a destination libvirt endpoint, which is not configured", vp.ErrUnsupported)
 	}
 	if _, ok := p.backend.getNode(targetHost); !ok {
 		return nil, vp.ErrInvalidSpec
@@ -1356,4 +1454,5 @@ var (
 	_ vp.ResourceController  = (*Provider)(nil)
 	_ vp.DiskQoSManager      = (*Provider)(nil)
 	_ vp.StorageMigrator     = (*Provider)(nil)
+	_ vp.DiskImporter        = (*Provider)(nil)
 )

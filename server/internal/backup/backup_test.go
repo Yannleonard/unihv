@@ -354,6 +354,15 @@ func TestRestoreCreatesNewVM(t *testing.T) {
 	if d.Name != "restored-vm" {
 		t.Fatalf("restored VM name=%q want restored-vm", d.Name)
 	}
+	// Regression test for "restore creates a VM with a blank disk": the restored VM's
+	// disk must point at a volume holding every byte of the backup artifact.
+	if len(d.Disks) != 1 || d.Disks[0].Path == "" {
+		t.Fatalf("restored VM has no imported disk: %+v", d.Disks)
+	}
+	got, ok := p.ImportedBytes(d.Disks[0].Path)
+	if !ok || got != rec.SizeBytes || got == 0 {
+		t.Fatalf("restored disk bytes = %d (found=%v), want the artifact size %d", got, ok, rec.SizeBytes)
+	}
 }
 
 func TestPolicySchedulingTick(t *testing.T) {

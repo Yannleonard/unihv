@@ -462,7 +462,12 @@ func (p *Provider) Clone(ctx context.Context, vmID string, spec vp.CloneSpec) (*
 	if strings.TrimSpace(spec.Name) == "" {
 		return nil, vp.ErrInvalidSpec
 	}
-	// Hyper-V clone = Export-VM then Import-VM (-Copy -GenerateNewId).
+	// LIVE Hyper-V: a real clone is Export-VM then Import-VM (-Copy -GenerateNewId),
+	// which is not implemented; the model copy below would create an EMPTY VM and
+	// report it as a clone.
+	if p.backend.isLive() {
+		return nil, fmt.Errorf("%w: cloning is not implemented for live Hyper-V hosts yet", vp.ErrUnsupported)
+	}
 	newID := p.nextID("vm")
 	clone := *src
 	clone.VMID = newID
@@ -497,7 +502,11 @@ func (p *Provider) MigrateVM(ctx context.Context, vmID, targetHost string, opts 
 	if _, ok := p.backend.getHost(targetHost); !ok {
 		return nil, vp.ErrInvalidSpec
 	}
-	// Move-VM / Live Migration: re-place the VM on the target cluster node.
+	// LIVE Hyper-V: Move-VM / Live Migration is not implemented. Mutating the model
+	// (the simulator behaviour below) would report a migration that never happened.
+	if p.backend.isLive() {
+		return nil, fmt.Errorf("%w: live migration is not implemented for live Hyper-V hosts yet", vp.ErrUnsupported)
+	}
 	vm.HostID = targetHost
 	return p.finishTask("migrate", vmID), nil
 }
@@ -596,6 +605,11 @@ func (p *Provider) GetMetrics(ctx context.Context, entityID string, window vp.Me
 	_, hostOK := p.backend.getHost(entityID)
 	if !vmOK && !hostOK {
 		return nil, vp.ErrNotFound
+	}
+	// LIVE Hyper-V: there is no WMI metrics collector yet. The ramp below is
+	// simulator data; serving it for a real VM would show invented figures.
+	if p.backend.isLive() {
+		return nil, fmt.Errorf("%w: performance metrics are not collected from live Hyper-V hosts yet", vp.ErrUnsupported)
 	}
 	base := window.Since
 	if base.IsZero() {

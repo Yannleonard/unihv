@@ -73,6 +73,12 @@ type liveBackend struct {
 	hostRefs map[string]types.ManagedObjectReference
 }
 
+// LiveCaps is what a LIVE vSphere provider advertises: FullCaps minus the
+// operations that only exist in the simulator. Metrics (no PerformanceManager
+// collector) and Clone (no CloneVM_Task) are not implemented against a real
+// host, so the UI greys them out instead of showing invented data or a fake clone.
+const LiveCaps = FullCaps &^ (vp.CapMetrics | vp.CapClone)
+
 // NewLive constructs a Provider backed by a REAL vSphere connection. endpoint is the
 // vCenter/ESXi SDK URL ("vcenter.lab.local" or "https://vcenter/sdk"); user/pass are
 // the SOAP credentials; insecure skips TLS verification (lab/self-signed certs).
@@ -81,6 +87,8 @@ func NewLive(id, endpoint, user, pass string, insecure bool, opts ...Option) (*P
 	if err != nil {
 		return nil, err
 	}
+	// Advertise only what the live backend really does (see LiveCaps).
+	opts = append([]Option{WithCaps(LiveCaps)}, opts...)
 	opts = append(opts, WithBackend(be))
 	return New(id, opts...), nil
 }

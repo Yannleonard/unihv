@@ -283,7 +283,33 @@ const (
 	// CapStorageMigrate declares LIVE storage migration: move a running VM's disk to
 	// another pool/path via DomainBlockCopy + pivot (StorageMigrator). Lot 5A.
 	CapStorageMigrate CapabilityMatrix = 1 << 42
+	// CapDiskImport declares that a disk IMAGE can be streamed INTO the provider's
+	// storage and then attached to a new VM (DiskImporter). It is what makes V2V,
+	// backup restore and replication carry real data: without it those engines
+	// refuse to run instead of creating a VM with blank disks.
+	CapDiskImport CapabilityMatrix = 1 << 43
 )
+
+// DiskImportSpec describes one disk image to import into a provider's storage.
+type DiskImportSpec struct {
+	// StorageID is the target pool/datastore ("" = the provider's default).
+	StorageID string
+	// Name is the base name of the new volume; the provider makes it unique.
+	Name string
+	// Format is the format of the image BYTES being streamed.
+	Format DiskFormat
+	// SizeBytes is the exact length of the stream (required: must be > 0).
+	SizeBytes int64
+}
+
+// DiskImporter is implemented by providers that can receive a disk image stream
+// and store it as a volume a VM can boot from. The returned Volume.Path is what
+// the caller passes as DiskSpec.SourcePath to CreateVM. Requires CapDiskImport.
+// An implementation MUST store exactly the streamed bytes or return an error —
+// never a volume that does not contain the image.
+type DiskImporter interface {
+	ImportDisk(ctx context.Context, spec DiskImportSpec, r io.Reader) (*Volume, error)
+}
 
 // extTokens maps the extension capability bits to wire tokens (appended to the
 // core Strings() output by the API layer when present).
@@ -302,6 +328,7 @@ var extTokens = []struct {
 	{CapResourceControl, "resource_control"},
 	{CapDiskQoS, "disk_qos"},
 	{CapStorageMigrate, "storage_migrate"},
+	{CapDiskImport, "disk_import"},
 }
 
 // ExtStrings returns the active EXTENSION capability tokens (console/network_write/

@@ -48,6 +48,13 @@ func (f *fakeExtBackend) resizeDisk(string, string, float64) error    { return v
 func (f *fakeExtBackend) setResources(string, vp.ResourceSpec) error  { return vp.ErrUnsupported }
 func (f *fakeExtBackend) setDiskQoS(string, string, vp.DiskQoS) error { return vp.ErrUnsupported }
 func (f *fakeExtBackend) migrateStorage(string, string, string) error { return vp.ErrUnsupported }
+func (f *fakeExtBackend) importDisk(vp.DiskImportSpec, io.Reader) (*vp.Volume, error) {
+	return nil, vp.ErrUnsupported
+}
+func (f *fakeExtBackend) cloneDiskVolume(string, string, string, bool) (string, error) {
+	return "", vp.ErrUnsupported
+}
+func (f *fakeExtBackend) deleteVolumeByPath(string) error { return vp.ErrUnsupported }
 
 // TestLiveExportNoFakeOnNonFileDisk proves the owner's guarantee: on the LIVE path,
 // when the disk is NOT file-backed (exportDisk -> errNoRealDisk), ExportVM returns a

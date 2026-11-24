@@ -1198,6 +1198,7 @@ export type VMCapability =
   | "resource_control" // Lot 5A: CPU/mem reservation/limit/shares (<cputune>/<memtune>)
   | "disk_qos" // Lot 5A: per-disk IOPS/bandwidth throttle (<iotune>)
   | "storage_migrate" // Lot 5A: live storage migration (DomainBlockCopy + pivot)
+  | "disk_import" // can receive a disk image: required as a V2V / restore / replication TARGET
   | "readonly"
   | (string & {});
 

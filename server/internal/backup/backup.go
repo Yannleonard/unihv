@@ -95,6 +95,9 @@ type manifest struct {
 	VMName    string         `json:"vmName"`
 	GuestOS   string         `json:"guestOs,omitempty"`
 	Firmware  vp.Firmware    `json:"firmware,omitempty"`
+	VCPUs     int            `json:"vcpus,omitempty"`
+	MemoryMB  int64          `json:"memoryMb,omitempty"`
+	DiskGB    float64        `json:"diskGb,omitempty"` // virtual size of the (single) disk
 	Disks     []DiskArtifact `json:"disks"`
 	CreatedAt int64          `json:"createdAt"`
 }
@@ -314,14 +317,19 @@ func (e *Engine) BackupNow(ctx context.Context, req BackupRequest) (*Record, err
 	// Resolve VM metadata (name, disk count, firmware) for the manifest.
 	var vmName, guestOS string
 	var firmware vp.Firmware
+	var vcpus int
+	var memMB int64
+	var diskGB float64
 	diskCount := 1
 	if src.Capabilities().Has(vp.CapGetVM) {
 		if d, derr := src.GetVM(ctx, req.VMID); derr == nil && d != nil {
 			vmName = d.Name
 			guestOS = d.GuestOS
 			firmware = d.Firmware
+			vcpus, memMB = d.VCPUs, d.MemoryMB
 			if len(d.Disks) > 0 {
 				diskCount = len(d.Disks)
+				diskGB = d.Disks[0].CapacityGB
 			}
 		}
 	}
@@ -378,7 +386,8 @@ func (e *Engine) BackupNow(ctx context.Context, req BackupRequest) (*Record, err
 	}
 
 	// --- step 4: write the manifest + finalize the record ---
-	man := manifest{VMID: req.VMID, VMName: vmName, GuestOS: guestOS, Firmware: firmware, Disks: disks, CreatedAt: ts.Unix()}
+	man := manifest{VMID: req.VMID, VMName: vmName, GuestOS: guestOS, Firmware: firmware,
+		VCPUs: vcpus, MemoryMB: memMB, DiskGB: diskGB, Disks: disks, CreatedAt: ts.Unix()}
 	manBytes, _ := json.Marshal(man)
 	if _, perr := objs.PutObject(ctx, keyPrefix+manifestKey, byteReader(manBytes), int64(len(manBytes))); perr != nil {
 		rec.Status = "error"
@@ -415,9 +424,15 @@ func (e *Engine) exportAndUpload(ctx context.Context, src vp.HypervisorProvider,
 	if info != nil && info.Format != "" {
 		srcFmt = info.Format
 	}
+	// ExportVM yields ONE disk stream. Backing up a multi-disk VM through it would
+	// store the first disk only and still be recorded "completed" — a backup that
+	// cannot restore the VM. Refuse instead of silently dropping disks.
+	if n := exportedDiskCount(info, diskCount); n > 1 {
+		return nil, 0, fmt.Errorf("VM has %d disks; only single-disk VMs can be backed up (the export carries one disk)", n)
+	}
 
 	// Convert the export stream to qcow2 and stage it to a temp file.
-	tmp, err := os.CreateTemp("", "unihv-backup-*.qcow2")
+	tmp, err := os.CreateTemp(migrate.StagingDir(), "unihv-backup-*.qcow2")
 	if err != nil {
 		return nil, 0, fmt.Errorf("stage: %w", err)
 	}
@@ -435,6 +450,9 @@ func (e *Engine) exportAndUpload(ctx context.Context, src vp.HypervisorProvider,
 	st, err := os.Stat(tmpPath)
 	if err != nil {
 		return nil, 0, fmt.Errorf("stage stat: %w", err)
+	}
+	if st.Size() == 0 {
+		return nil, 0, fmt.Errorf("export produced no disk data")
 	}
 	f, err := os.Open(tmpPath)
 	if err != nil {
@@ -516,29 +534,44 @@ func (e *Engine) Restore(ctx context.Context, req RestoreRequest) (string, error
 		return "", fmt.Errorf("backup: backup %q has no disk artifacts", req.BackupID)
 	}
 
-	// Pull the first disk artifact, convert qcow2 -> target native format, measure.
+	if len(man.Disks) > 1 {
+		return "", fmt.Errorf("backup: backup %q has %d disk artifacts; multi-disk restore is not supported", req.BackupID, len(man.Disks))
+	}
+	// The restored VM must boot the BACKED-UP image, so the target has to accept a
+	// disk upload. Without that the only possible outcome is a VM with a blank disk
+	// reported as "restored" — refuse instead.
+	imp, ok := tgt.(vp.DiskImporter)
+	if !ok || !tgt.Capabilities().Has(vp.CapDiskImport) {
+		return "", fmt.Errorf("backup: target provider %q cannot receive disk images (no disk_import capability); nothing was restored", req.TargetProviderID)
+	}
+
+	// Pull the disk artifact and convert qcow2 -> the target's native format.
 	tgtFmt := nativeFormat(tgt.Kind())
+	srcFmt := man.Disks[0].Format
+	if srcFmt == "" {
+		srcFmt = vp.DiskQcow2
+	}
 	dr, err := objs.GetObject(ctx, man.Disks[0].Key)
 	if err != nil {
 		return "", fmt.Errorf("backup: download artifact: %w", err)
 	}
 	defer func() { _ = dr.Close() }()
 
-	tmp, err := os.CreateTemp("", "unihv-restore-*.img")
+	tmp, err := os.CreateTemp(migrate.StagingDir(), "unihv-restore-*.img")
 	if err != nil {
 		return "", fmt.Errorf("backup: stage: %w", err)
 	}
 	tmpPath := tmp.Name()
-	defer os.Remove(tmpPath)
-	if _, cerr := e.conv.Convert(ctx, dr, tmp, vp.DiskQcow2, tgtFmt); cerr != nil {
-		_ = tmp.Close()
+	defer func() { _ = tmp.Close(); _ = os.Remove(tmpPath) }()
+	sizeBytes, cerr := e.conv.Convert(ctx, dr, tmp, srcFmt, tgtFmt)
+	if cerr != nil {
 		return "", fmt.Errorf("backup: convert: %w", cerr)
 	}
-	_ = tmp.Close()
-	st, _ := os.Stat(tmpPath)
-	var sizeBytes int64
-	if st != nil {
-		sizeBytes = st.Size()
+	if sizeBytes <= 0 {
+		return "", fmt.Errorf("backup: artifact %q is empty; nothing to restore", man.Disks[0].Key)
+	}
+	if _, err := tmp.Seek(0, io.SeekStart); err != nil {
+		return "", fmt.Errorf("backup: stage: %w", err)
 	}
 
 	name := req.TargetName
@@ -553,19 +586,39 @@ func (e *Engine) Restore(ctx context.Context, req RestoreRequest) (string, error
 	if fw == "" {
 		fw = vp.FirmwareUEFI
 	}
-	gb := float64(sizeBytes) / (1 << 30)
-	if gb < 1 {
-		gb = 20
+	// Upload the image into the target's storage, then create the VM ON it.
+	vol, err := imp.ImportDisk(ctx, vp.DiskImportSpec{
+		Name: name + "-disk0", Format: tgtFmt, SizeBytes: sizeBytes,
+	}, tmp)
+	if err != nil {
+		return "", fmt.Errorf("backup: import disk on target: %w", err)
 	}
+	if vol == nil || vol.Path == "" {
+		return "", fmt.Errorf("backup: target returned no volume for the restored disk")
+	}
+	// Hardware comes from the manifest; 2 vCPU / 4 GiB only for backups taken
+	// before the manifest recorded it.
 	spec := vp.VMSpec{
 		Name: name, HostID: req.TargetHostID, VCPUs: 2, MemoryMB: 4096,
 		GuestOS: man.GuestOS, Firmware: fw,
 	}
-	for range man.Disks {
-		spec.Disks = append(spec.Disks, vp.DiskSpec{CapacityGB: gb, Format: tgtFmt})
+	if man.VCPUs > 0 {
+		spec.VCPUs = man.VCPUs
 	}
+	if man.MemoryMB > 0 {
+		spec.MemoryMB = man.MemoryMB
+	}
+	gb := man.DiskGB
+	if gb <= 0 {
+		gb = vol.CapacityGB
+	}
+	spec.Disks = []vp.DiskSpec{{CapacityGB: gb, Format: tgtFmt, StorageID: vol.StorageID, SourcePath: vol.Path}}
 	task, err := tgt.CreateVM(ctx, spec)
 	if err != nil {
+		// Do not leave the uploaded image orphaned on the target.
+		if sp, ok := tgt.(vp.StorageProvider); ok && tgt.Capabilities().Has(vp.CapStorageWrite) {
+			_, _ = sp.DeleteVolume(ctx, vol.StorageID, vol.ID)
+		}
 		return "", fmt.Errorf("backup: create restored VM: %w", err)
 	}
 	newID := task.EntityID
@@ -645,4 +698,14 @@ func (s *sliceReader) Read(p []byte) (int, error) {
 	n := copy(p, s.b[s.off:])
 	s.off += n
 	return n, nil
+}
+
+// exportedDiskCount is the number of disks the VM really has: the larger of what
+// the export reports and what the inventory reported.
+func exportedDiskCount(info *vp.ExportInfo, inventoryCount int) int {
+	n := inventoryCount
+	if info != nil && info.DiskCount > n {
+		n = info.DiskCount
+	}
+	return n
 }

@@ -26,6 +26,7 @@ package replication
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -262,12 +263,36 @@ func (e *Engine) runCycle(ctx context.Context, id string) (*Cycle, error) {
 	// --- step 1: consistency snapshot on the source (best-effort) ---
 	// A failed snapshot is non-fatal (a crash-consistent export still protects data),
 	// but it is recorded so the operator knows consistency was not guaranteed.
-	if src, found := e.reg.Get(pol.SourceProviderID); found && src.Capabilities().Has(vp.CapSnapshot) {
-		snapName := fmt.Sprintf("unihv-repl-%d", start.Unix())
+	src, srcFound := e.reg.Get(pol.SourceProviderID)
+	snapName := ""
+	if srcFound && src.Capabilities().Has(vp.CapSnapshot) {
+		name := fmt.Sprintf("unihv-repl-%d", start.Unix())
 		if _, err := src.Snapshot(ctx, pol.SourceVMID, vp.SnapshotOptions{
-			Name: snapName, Description: "UniHV replication consistency point", Quiesce: true,
+			Name: name, Description: "UniHV replication consistency point", Quiesce: true,
 		}); err != nil {
 			cyc.Error = "snapshot warning: " + err.Error()
+		} else {
+			snapName = name
+		}
+	}
+	// The consistency snapshot only has to exist for the duration of the export.
+	// Left in place, one accumulates on the source VM every interval.
+	dropSnapshot := func() {
+		if snapName == "" {
+			return
+		}
+		sm, ok := src.(vp.SnapshotManager)
+		if !ok {
+			return
+		}
+		snaps, err := src.ListSnapshots(ctx, pol.SourceVMID)
+		if err != nil {
+			return
+		}
+		for _, s := range snaps {
+			if s.Name == snapName {
+				_, _ = sm.DeleteSnapshot(ctx, pol.SourceVMID, s.ID)
+			}
 		}
 	}
 
@@ -284,6 +309,7 @@ func (e *Engine) runCycle(ctx context.Context, id string) (*Cycle, error) {
 		TargetName:       targetName,
 		PowerOnAfter:     false, // a DR replica stays OFF until failover
 	})
+	dropSnapshot()
 
 	fin := e.now()
 	cyc.FinishedAt = fin
@@ -307,6 +333,18 @@ func (e *Engine) runCycle(ctx context.Context, id string) (*Cycle, error) {
 
 	cyc.OK = true
 	cyc.ReplicaVMID = prog.TargetVMID
+
+	// The new replica supersedes the previous one. Each cycle is a full copy into a
+	// NEW VM, so without this a replica VM (and its disks) piled up on the target
+	// every interval. The old one is removed only now that the new one exists, so
+	// there is always at least one valid replica.
+	if priorReplica != "" && priorReplica != prog.TargetVMID {
+		if tgt, found := e.reg.Get(pol.TargetProviderID); found && tgt.Capabilities().Has(vp.CapDeleteVM) {
+			if _, derr := tgt.DeleteVM(ctx, priorReplica, vp.DeleteOptions{Force: true, DeleteDisks: true}); derr != nil && !errors.Is(derr, vp.ErrNotFound) {
+				cyc.Error = "warning: previous replica " + priorReplica + " could not be removed: " + derr.Error()
+			}
+		}
+	}
 	// migrate.Progress does not surface byte counts; approximate transferred volume
 	// from the replica's provisioned disk capacity so RPO dashboards have a figure.
 	cyc.BytesTransferred = e.estimateBytes(ctx, pol.TargetProviderID, prog.TargetVMID)
@@ -358,12 +396,14 @@ func (e *Engine) Failover(ctx context.Context, id string) (*State, error) {
 	if !found {
 		return nil, fmt.Errorf("replication: target provider %q not found", pol.TargetProviderID)
 	}
-	if tgt.Capabilities().Has(vp.CapPowerStart) {
-		if _, err := tgt.PowerOp(ctx, replica, vp.PowerStart); err != nil {
-			e.setStatus(id, StatusError, "failover power-on failed: "+err.Error())
-			st := e.snapshotState(id)
-			return st, fmt.Errorf("replication: failover power-on failed: %w", err)
-		}
+	// A failover that cannot start the replica is not a failover.
+	if !tgt.Capabilities().Has(vp.CapPowerStart) {
+		return e.snapshotState(id), fmt.Errorf("replication: target provider %q cannot power on VMs; the replica was not started", pol.TargetProviderID)
+	}
+	if _, err := tgt.PowerOp(ctx, replica, vp.PowerStart); err != nil {
+		e.setStatus(id, StatusError, "failover power-on failed: "+err.Error())
+		st := e.snapshotState(id)
+		return st, fmt.Errorf("replication: failover power-on failed: %w", err)
 	}
 	// Stop the scheduler for this policy: it is now failed-over.
 	e.mu.Lock()
