@@ -80,6 +80,25 @@ type wmiBackend interface {
 	deleteSnapshot(ctx context.Context, vmID, snapID string) error
 }
 
+// metricsBackend is implemented by a backend that serves REAL metrics. A VM that is
+// not running yields a series without samples.
+type metricsBackend interface {
+	metrics(ctx context.Context, entityID string, window vp.MetricWindow) (*vp.MetricSeries, error)
+}
+
+// cloneBackend is implemented by a backend that can really clone a VM: new disk
+// files (never shared with the source) and a new VM with a new id. It returns that id.
+type cloneBackend interface {
+	cloneVM(ctx context.Context, src *hypervVM, spec vp.CloneSpec) (string, error)
+}
+
+// eventBackend is implemented by a backend with a real event source. streamEvents
+// returns once the subscription is established (or failed); it then feeds ch until
+// ctx is done and closes it.
+type eventBackend interface {
+	streamEvents(ctx context.Context, providerID string, ch chan<- vp.Event) error
+}
+
 // Provider is the Microsoft Hyper-V HypervisorProvider. The core is CGO-free; the
 // Hyper-V/WMI-specific bits live behind the wmiBackend seam.
 type Provider struct {
@@ -93,6 +112,9 @@ type Provider struct {
 	// storageRoots are extra host directories (beyond the host's Hyper-V defaults) the
 	// live storage operations may work in. See WithStorageRoots.
 	storageRoots []string
+
+	// unprovenWrites: see WithUnprovenWrites.
+	unprovenWrites bool
 
 	mu     sync.Mutex
 	seq    int64
@@ -116,6 +138,13 @@ func WithBackend(b wmiBackend) Option { return func(p *Provider) { p.backend = b
 func WithStorageRoots(dirs ...string) Option {
 	return func(p *Provider) { p.storageRoots = append(p.storageRoots, dirs...) }
 }
+
+// WithUnprovenWrites enables, on a live provider, the operations that are implemented
+// and unit-tested but whose test against a real Hyper-V host has not been run yet
+// (clone, hot-plug, disk resize, templates, resource control, storage migration, disk
+// import, per-disk export, labels and hardware options at create / reconfigure). They
+// stay off by default so that no capability is advertised before it is proven.
+func WithUnprovenWrites() Option { return func(p *Provider) { p.unprovenWrites = true } }
 
 // New constructs a Hyper-V provider. With no WithBackend option it uses the seeded
 // in-memory WMI fake so it can be constructed in tests without a Hyper-V host (and
@@ -473,11 +502,19 @@ func (p *Provider) Clone(ctx context.Context, vmID string, spec vp.CloneSpec) (*
 	if strings.TrimSpace(spec.Name) == "" {
 		return nil, vp.ErrInvalidSpec
 	}
-	// LIVE Hyper-V: a real clone is Export-VM then Import-VM (-Copy -GenerateNewId),
-	// which is not implemented; the model copy below would create an EMPTY VM and
-	// report it as a clone.
+	// LIVE Hyper-V: the backend copies the VM's disks into new files and defines a new
+	// VM on them (cloneBackend). A live backend without that ability refuses: the
+	// model copy below would create an EMPTY VM and report it as a clone.
 	if p.backend.isLive() {
-		return nil, fmt.Errorf("%w: cloning is not implemented for live Hyper-V hosts yet", vp.ErrUnsupported)
+		cb, ok := p.backend.(cloneBackend)
+		if !ok {
+			return nil, fmt.Errorf("%w: cloning is not available on this Hyper-V connection", vp.ErrUnsupported)
+		}
+		newID, err := cb.cloneVM(ctx, src, spec)
+		if err != nil {
+			return nil, err
+		}
+		return p.finishTask("clone", newID), nil
 	}
 	newID := p.nextID("vm")
 	clone := *src
@@ -623,10 +660,14 @@ func (p *Provider) GetMetrics(ctx context.Context, entityID string, window vp.Me
 			return nil, err
 		}
 	}
-	// LIVE Hyper-V: there is no WMI metrics collector yet. The ramp below is
+	// LIVE Hyper-V: real figures from the host (metricsBackend). The ramp below is
 	// simulator data; serving it for a real VM would show invented figures.
 	if p.backend.isLive() {
-		return nil, fmt.Errorf("%w: performance metrics are not collected from live Hyper-V hosts yet", vp.ErrUnsupported)
+		mb, ok := p.backend.(metricsBackend)
+		if !ok {
+			return nil, fmt.Errorf("%w: performance metrics are not available on this Hyper-V connection", vp.ErrUnsupported)
+		}
+		return mb.metrics(ctx, entityID, window)
 	}
 	base := window.Since
 	if base.IsZero() {
@@ -662,6 +703,13 @@ func (p *Provider) StreamEvents(ctx context.Context) (<-chan vp.Event, error) {
 	// event surface — when wired to a live host's WMI event subscription this
 	// becomes the real __InstanceModificationEvent stream.)
 	ch := make(chan vp.Event, 8)
+	// LIVE Hyper-V: a real WMI event subscription that runs until ctx is done.
+	if eb, ok := p.backend.(eventBackend); ok {
+		if err := eb.streamEvents(ctx, p.id, ch); err != nil {
+			return nil, err
+		}
+		return ch, nil
+	}
 	go func() {
 		defer close(ch)
 		now := time.Now().UTC()

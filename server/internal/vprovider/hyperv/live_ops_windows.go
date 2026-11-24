@@ -488,25 +488,67 @@ func (l *liveBackend) attachImage(ctx context.Context, vmID string, generation i
 	return err
 }
 
-// attachNIC adds a synthetic adapter and, when a network is given, connects it.
-func (l *liveBackend) attachNIC(ctx context.Context, vmID string, n vp.NICSpec, switchPath string) error {
+// attachNIC adds a synthetic adapter and, when a network is given, connects it. It
+// returns the WMI path of the new adapter setting.
+func (l *liveBackend) attachNIC(ctx context.Context, vmID string, n vp.NICSpec, switchPath string) (string, error) {
 	guid, err := newGUID()
 	if err != nil {
-		return err
+		return "", err
 	}
 	spec, err := nicSpec("Network Adapter", n.MAC, guid)
 	if err != nil {
-		return err
+		return "", err
 	}
 	port, err := l.addResource(ctx, "add network adapter", vmID, spec)
 	if err != nil {
-		return err
+		return "", err
 	}
 	if switchPath == "" {
-		return nil
+		return port, nil
 	}
 	_, err = l.addResource(ctx, "connect network adapter to "+n.NetworkID, vmID, nicConnectionSpec(port, switchPath))
-	return err
+	return port, err
+}
+
+// placeNICOptions re-keys the options given for NEW adapters (keyed by their
+// position in the request, offset by base) to the index each adapter really has on
+// the VM, found by the adapter setting path returned when it was added.
+func (l *liveBackend) placeNICOptions(vmID string, o *hwOptions, base int, ports []string) error {
+	pending := false
+	for idx := range o.NICs {
+		if idx >= base {
+			pending = true
+		}
+	}
+	if !pending {
+		return nil
+	}
+	vm, err := l.getVM(vmID)
+	if err != nil {
+		return err
+	}
+	placed := map[int]*nicOptions{}
+	for idx, n := range o.NICs {
+		if idx < base {
+			placed[idx] = n
+			continue
+		}
+		if idx-base >= len(ports) {
+			return fmt.Errorf("%w: the VM has no network adapter %d", vp.ErrInvalidSpec, idx)
+		}
+		found := -1
+		for _, nic := range vm.NICs {
+			if sameInstance(nic.PortPath, ports[idx-base]) {
+				found = nic.Index
+			}
+		}
+		if found < 0 {
+			return fmt.Errorf("hyperv: the adapter that was just added to VM %s was not found again", vmID)
+		}
+		placed[found] = n
+	}
+	o.NICs = placed
+	return nil
 }
 
 // resolveSwitches resolves the switch of each NIC up front ("" = not connected).
@@ -568,8 +610,18 @@ func (l *liveBackend) resolveISO(bootISO string) (string, error) {
 // removed again and the error is returned: there is no half-built VM reported as
 // created. On success vm.VMID holds the GUID Hyper-V assigned.
 func (l *liveBackend) createVM(ctx context.Context, vm *hypervVM, spec vp.VMSpec) (err error) {
-	if err := validateLiveCreateSpec(spec); err != nil {
+	if err := validateLiveCreateSpec(spec, l.unproven); err != nil {
 		return err
+	}
+	if err := l.maintenanceError("creating a VM"); err != nil {
+		return err
+	}
+	var opts hwOptions
+	var meta vmMeta
+	if l.unproven {
+		if opts, meta, err = createOptions(spec); err != nil {
+			return err
+		}
 	}
 	generation := vm.Generation
 	if generation != 1 {
@@ -670,8 +722,22 @@ func (l *liveBackend) createVM(ctx context.Context, vm *hypervVM, spec vp.VMSpec
 			return err
 		}
 	}
+	nicPorts := make([]string, len(spec.NICs))
 	for i, n := range spec.NICs {
-		if err = l.attachNIC(ctx, vmID, n, switches[i]); err != nil {
+		if nicPorts[i], err = l.attachNIC(ctx, vmID, n, switches[i]); err != nil {
+			return err
+		}
+	}
+	// Hardware options, labels and the template marker (WithUnprovenWrites only).
+	if !opts.empty() || !meta.empty() {
+		if err = l.placeNICOptions(vmID, &opts, 0, nicPorts); err != nil {
+			return err
+		}
+		var m *vmMeta
+		if !meta.empty() {
+			m = &meta
+		}
+		if err = l.applyOptions(ctx, vmID, nil, opts, m); err != nil {
 			return err
 		}
 	}
@@ -723,26 +789,34 @@ func (l *liveBackend) destroySystem(ctx context.Context, vmID string) error {
 	}, jobPollInterval, stateWaitTimeout)
 }
 
+// vhdParentPath returns the parent image of a differencing disk ("" when it has none
+// or it cannot be read). COM thread only.
+func (c *wmiConn) vhdParentPath(path string) string {
+	svc, err := c.service(classIMS)
+	if err != nil {
+		return ""
+	}
+	defer svc.Release()
+	rv, out, err := c.exec(svc, "GetVirtualHardDiskSettingData", []wmiProp{{"Path", path}})
+	if err != nil {
+		return ""
+	}
+	defer out.Release()
+	if rv != wmiCompleted {
+		return ""
+	}
+	parent, _ := cimXMLProperty(prop(out, "SettingData"), "ParentPath")
+	return strings.TrimSpace(parent)
+}
+
 // vhdParent returns the parent image of a differencing disk ("" when it has none).
 func (l *liveBackend) vhdParent(path string) string {
 	var parent string
 	_ = l.run(func(c *wmiConn) error {
-		svc, err := c.service(classIMS)
-		if err != nil {
-			return nil
-		}
-		defer svc.Release()
-		rv, out, err := c.exec(svc, "GetVirtualHardDiskSettingData", []wmiProp{{"Path", path}})
-		if err != nil {
-			return nil
-		}
-		defer out.Release()
-		if rv == wmiCompleted {
-			parent, _ = cimXMLProperty(prop(out, "SettingData"), "ParentPath")
-		}
+		parent = c.vhdParentPath(path)
 		return nil
 	})
-	return strings.TrimSpace(parent)
+	return parent
 }
 
 // diskFilesOf lists the files to remove with a VM: each attached virtual disk and,
@@ -909,6 +983,19 @@ func (l *liveBackend) powerOp(ctx context.Context, vmID string, op vp.PowerOp) e
 	if plan.Noop {
 		return nil
 	}
+	if plan.RequestedState == reqStateRunning && cur != enabledPaused && cur != enabledSaved {
+		// Starting a VM: not on a host in maintenance, and never a template.
+		if err := l.maintenanceError("starting a VM"); err != nil {
+			return err
+		}
+		vm, err := l.getVM(vmID)
+		if err != nil {
+			return err
+		}
+		if vm.Meta.Template {
+			return fmt.Errorf("%w: VM %q is a template; clone it, or unmark it, before starting it", vp.ErrConflict, vm.Name)
+		}
+	}
 	if plan.GuestShutdown {
 		initiated, err := l.guestShutdown(ctx, vmID)
 		if err != nil {
@@ -930,15 +1017,71 @@ func (l *liveBackend) powerOp(ctx context.Context, vmID string, op vp.PowerOp) e
 // Hyper-V itself refuses what the VM's state does not allow (e.g. changing the vCPU
 // count of a running VM); that refusal is returned.
 func (l *liveBackend) reconfigureVM(ctx context.Context, vmID string, spec vp.VMReconfigureSpec) error {
-	if len(spec.Labels) > 0 {
-		return fmt.Errorf("%w: storing labels is not implemented for Hyper-V VMs", vp.ErrUnsupported)
+	supported := []string{"VCPUs", "MemoryMB", "AddDisks", "AddNICs", "Labels", "Resources"}
+	if !l.unproven {
+		if len(spec.Labels) > 0 {
+			return fmt.Errorf("%w: storing labels is not implemented for Hyper-V VMs", vp.ErrUnsupported)
+		}
+		if spec.Resources != nil && *spec.Resources != (vp.ResourceSpec{}) {
+			return fmt.Errorf("%w: CPU / memory shares, reservations and limits are not implemented for Hyper-V VMs", vp.ErrUnsupported)
+		}
+	} else {
+		supported = append(supported, "RemoveLabels", "BootOrder", "Autostart")
 	}
-	if spec.Resources != nil && *spec.Resources != (vp.ResourceSpec{}) {
-		return fmt.Errorf("%w: CPU / memory shares, reservations and limits are not implemented for Hyper-V VMs", vp.ErrUnsupported)
+	if err := refuseUnsupportedFields("reconfigure", spec, supported...); err != nil {
+		return err
 	}
 	vm, err := l.getVM(vmID)
 	if err != nil {
 		return err
+	}
+	var opts hwOptions
+	var meta *vmMeta
+	if l.unproven {
+		var user map[string]string
+		if opts, user, err = splitLabels(spec.Labels); err != nil {
+			return err
+		}
+		autostart := spec.Autostart != nil && *spec.Autostart
+		if err = opts.mergeTyped(spec.BootOrder, autostart); err != nil {
+			return err
+		}
+		if spec.Autostart != nil && !*spec.Autostart && opts.AutoStart == nil {
+			s := "nothing"
+			opts.AutoStart = &s
+		}
+		for i, n := range spec.AddNICs {
+			if err = opts.mergeNICSpec(len(vm.NICs)+i, n); err != nil {
+				return fmt.Errorf("nic %d: %w", i, err)
+			}
+		}
+		if spec.Resources != nil && *spec.Resources != (vp.ResourceSpec{}) {
+			vcpus := vm.VCPUs
+			if spec.VCPUs != nil {
+				vcpus = *spec.VCPUs
+			}
+			dynamic := vm.Mem.Dynamic
+			if opts.DynamicMemory != nil {
+				dynamic = *opts.DynamicMemory
+			}
+			ro, rerr := resourceOptions(*spec.Resources, vcpus, l.listHosts()[0].CPUMHz, dynamic)
+			if rerr != nil {
+				return rerr
+			}
+			opts.fillFrom(ro)
+		}
+		if len(user) > 0 || len(spec.RemoveLabels) > 0 {
+			labels, lerr := mergeLabels(vm.Meta.Labels, user, spec.RemoveLabels)
+			if lerr != nil {
+				return lerr
+			}
+			meta = &vmMeta{Labels: labels, Template: vm.Meta.Template}
+		}
+		for idx := range opts.NICs {
+			if idx >= len(vm.NICs)+len(spec.AddNICs) {
+				return fmt.Errorf("%w: the VM has no network adapter %d", vp.ErrInvalidSpec, idx)
+			}
+		}
 	}
 	roots, err := l.storageRoots()
 	if err != nil {
@@ -961,14 +1104,17 @@ func (l *liveBackend) reconfigureVM(ctx context.Context, vmID string, spec vp.VM
 		plans = append(plans, p)
 	}
 	for i, n := range spec.AddNICs {
-		if n.MAC != "" {
-			if _, err := macForWMI(n.MAC); err != nil {
-				return fmt.Errorf("nic %d: %w", i, err)
-			}
+		if err := validateLiveNICSpec(n, l.unproven); err != nil {
+			return fmt.Errorf("nic %d: %w", i, err)
 		}
 	}
 	switches, err := l.resolveSwitches(spec.AddNICs)
 	if err != nil {
+		return err
+	}
+	// Everything about the options that can be checked is checked before the first
+	// change, so a request that cannot be honoured changes nothing.
+	if err := l.precheckOptions(vm, spec.MemoryMB, opts, spec.AddNICs); err != nil {
 		return err
 	}
 
@@ -977,7 +1123,12 @@ func (l *liveBackend) reconfigureVM(ctx context.Context, vmID string, spec vp.VM
 			return err
 		}
 	}
-	if spec.MemoryMB != nil && alignMemoryMB(*spec.MemoryMB) != vm.MemoryMB {
+	// With memory options the startup size is applied together with them (the
+	// minimum / maximum must stay consistent with it).
+	var startup *int64
+	if opts.memoryOptions() {
+		startup = spec.MemoryMB
+	} else if spec.MemoryMB != nil && alignMemoryMB(*spec.MemoryMB) != vm.MemoryMB {
 		if err := l.setMemory(ctx, vmID, *spec.MemoryMB); err != nil {
 			return err
 		}
@@ -999,8 +1150,19 @@ func (l *liveBackend) reconfigureVM(ctx context.Context, vmID string, spec vp.VM
 			return err
 		}
 	}
+	nicPorts := make([]string, len(spec.AddNICs))
 	for i, n := range spec.AddNICs {
-		if err := l.attachNIC(ctx, vmID, n, switches[i]); err != nil {
+		port, err := l.attachNIC(ctx, vmID, n, switches[i])
+		if err != nil {
+			return err
+		}
+		nicPorts[i] = port
+	}
+	if !opts.empty() || meta != nil || startup != nil {
+		if err := l.placeNICOptions(vmID, &opts, len(vm.NICs), nicPorts); err != nil {
+			return err
+		}
+		if err := l.applyOptions(ctx, vmID, startup, opts, meta); err != nil {
 			return err
 		}
 	}

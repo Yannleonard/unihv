@@ -16,9 +16,6 @@ package kvm
 import (
 	"encoding/xml"
 	"fmt"
-	"os"
-	"os/exec"
-	"path/filepath"
 	"strings"
 
 	vp "github.com/gtek-it/castor/server/internal/vprovider"
@@ -119,104 +116,6 @@ func nonEmpty(in []string) []string {
 		}
 	}
 	return out
-}
-
-// buildSeedISO renders the NoCloud files for ci and packs them into a 'cidata'
-// ISO9660 image via `xorriso -as mkisofs`, written into the storage pool's target
-// directory so libvirt can use it as a domain cdrom <source>. Returns the absolute
-// path of the seed ISO. LIVE backend only (writes files + runs xorriso).
-//
-// poolName selects where the ISO lands (defaults to "default"); the file is named
-// after the domain so it is easy to correlate and clean up.
-func (b *liveBackend) buildSeedISO(domName, poolName string, ci *vp.CloudInitSpec) (string, error) {
-	if ci == nil {
-		return "", nil
-	}
-	xorriso, err := exec.LookPath("xorriso")
-	if err != nil {
-		return "", fmt.Errorf("kvm: cloud-init needs xorriso to build the NoCloud seed ISO: %w", err)
-	}
-	if poolName == "" {
-		poolName = "default"
-	}
-	dir, err := b.poolTargetDir(poolName)
-	if err != nil {
-		return "", err
-	}
-
-	base := sanitizeFileToken(domName)
-	instanceID := "iid-" + base + "-cidata"
-	userData := renderUserData(ci)
-	metaData := renderMetaData(instanceID, ci.Hostname)
-
-	// Stage the NoCloud files in a temp dir, then have xorriso pack them.
-	stage, err := os.MkdirTemp("", "unihv-cidata-*")
-	if err != nil {
-		return "", err
-	}
-	defer os.RemoveAll(stage)
-
-	files := []string{"user-data", "meta-data"}
-	if err := os.WriteFile(filepath.Join(stage, "user-data"), []byte(userData), 0o600); err != nil {
-		return "", err
-	}
-	if err := os.WriteFile(filepath.Join(stage, "meta-data"), []byte(metaData), 0o600); err != nil {
-		return "", err
-	}
-	if nc := strings.TrimSpace(ci.NetworkConfig); nc != "" {
-		if err := os.WriteFile(filepath.Join(stage, "network-config"), []byte(ci.NetworkConfig), 0o600); err != nil {
-			return "", err
-		}
-		files = append(files, "network-config")
-	}
-
-	seedPath := filepath.Join(dir, base+"-seed.iso")
-	// xorriso -as mkisofs -output <seed.iso> -volid cidata -joliet -rock <files...>
-	// The volume id MUST be "cidata" for the NoCloud datasource to find it.
-	args := []string{"-as", "mkisofs", "-output", seedPath, "-volid", "cidata", "-joliet", "-rock"}
-	args = append(args, files...)
-	cmd := exec.Command(xorriso, args...)
-	cmd.Dir = stage // resolve the file args relative to the staging dir
-	if out, err := cmd.CombinedOutput(); err != nil {
-		return "", fmt.Errorf("kvm: xorriso seed build failed: %v: %s", err, strings.TrimSpace(string(out)))
-	}
-
-	// Refresh the pool so libvirt sees the new file as a volume (best-effort).
-	if pool, perr := b.poolHandle(poolName); perr == nil {
-		b.mu.RLock()
-		l := b.l
-		b.mu.RUnlock()
-		if l != nil {
-			_ = l.StoragePoolRefresh(pool, 0)
-		}
-	}
-	return seedPath, nil
-}
-
-// poolTargetDir resolves a storage pool's on-disk target directory from its XML
-// (<pool><target><path>). Used to place the cloud-init seed ISO inside the pool so
-// libvirt (and the qemu process) can read it.
-func (b *liveBackend) poolTargetDir(poolName string) (string, error) {
-	pool, err := b.poolHandle(poolName)
-	if err != nil {
-		return "", err
-	}
-	b.mu.RLock()
-	l := b.l
-	b.mu.RUnlock()
-	if l == nil {
-		return "", errNoConn
-	}
-	raw, err := l.StoragePoolGetXMLDesc(pool, 0)
-	if err != nil {
-		b.fail(err)
-		return "", mapLibvirtErr(err)
-	}
-	dir := poolTargetPathFromXML(raw)
-	if dir == "" {
-		return "", fmt.Errorf("kvm: storage pool %q has no target path (not a dir-backed pool?)", poolName)
-	}
-	return dir, nil
 }
 
 // sanitizeFileToken derives a safe, reasonably-unique filename fragment from a VM

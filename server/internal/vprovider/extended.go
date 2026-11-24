@@ -3,6 +3,7 @@ package vprovider
 import (
 	"context"
 	"io"
+	"time"
 )
 
 // This file defines OPTIONAL capability interfaces that a HypervisorProvider may
@@ -329,6 +330,20 @@ var extTokens = []struct {
 	{CapDiskQoS, "disk_qos"},
 	{CapStorageMigrate, "storage_migrate"},
 	{CapDiskImport, "disk_import"},
+	{CapSerialConsole, "serial_console"},
+	{CapStoragePoolWrite, "storage_pool_write"},
+	{CapNetworkIPAM, "network_ipam"},
+	{CapFirewall, "firewall"},
+	{CapIncrementalBackup, "incremental_backup"},
+	{CapHostMigrate, "host_migrate"},
+	{CapImageImport, "image_import"},
+	{CapHostDetails, "host_details"},
+	{CapHostDevices, "host_devices"},
+	{CapDiskExport, "disk_export"},
+	{CapSnapshotAdvanced, "snapshot_advanced"},
+	{CapHardwareOptions, "hardware_options"},
+	{CapDiskEncryption, "disk_encryption"},
+	{CapDevicePassthrough, "device_passthrough"},
 }
 
 // ExtStrings returns the active EXTENSION capability tokens (console/network_write/
@@ -341,4 +356,470 @@ func (c CapabilityMatrix) ExtStrings() []string {
 		}
 	}
 	return out
+}
+
+// =============================================================================
+// Hypervisor feature-completion extensions (bits 48+). Each optional interface
+// below is discovered by a type assertion + its capability bit, like the ones
+// above. A provider advertises a bit ONLY for what it really implements.
+// =============================================================================
+
+const (
+	// CapSerialConsole declares a text (serial) console stream (SerialConsoleProvider).
+	CapSerialConsole CapabilityMatrix = 1 << 48
+	// CapStoragePoolWrite declares storage-pool create/delete/start/stop
+	// (StoragePoolManager): dir, NFS, iSCSI, LVM, Ceph RBD, ZFS.
+	CapStoragePoolWrite CapabilityMatrix = 1 << 49
+	// CapNetworkIPAM declares DHCP lease listing + static reservations (NetworkIPAM).
+	CapNetworkIPAM CapabilityMatrix = 1 << 50
+	// CapFirewall declares per-NIC firewall filters / security groups (FirewallManager).
+	CapFirewall CapabilityMatrix = 1 << 51
+	// CapIncrementalBackup declares checkpoint-based full + incremental disk backup
+	// (IncrementalBackuper).
+	CapIncrementalBackup CapabilityMatrix = 1 << 52
+	// CapHostMigrate declares migration of a VM to ANOTHER hypervisor host addressed
+	// by URI (HostMigrator). Distinct from CapMigrate (intra-provider target host).
+	CapHostMigrate CapabilityMatrix = 1 << 53
+	// CapImageImport declares import of an OVA/OVF/VMDK/VHDX/qcow2/raw image as a new
+	// VM (ImageImporter).
+	CapImageImport CapabilityMatrix = 1 << 54
+	// CapHostDetails declares host hardware details + the valid hardware choices for
+	// new VMs (HostInspector).
+	CapHostDetails CapabilityMatrix = 1 << 55
+	// CapHostDevices declares host PCI/USB/mediated device listing (HostDeviceLister).
+	CapHostDevices CapabilityMatrix = 1 << 56
+	// CapDiskExport declares per-disk export (DiskExporter), so multi-disk VMs can be
+	// exported disk by disk.
+	CapDiskExport CapabilityMatrix = 1 << 57
+	// CapSnapshotAdvanced declares explicit snapshot control: memory / disk-only /
+	// external / quiesced, and disk-chain consolidation (AdvancedSnapshotter).
+	CapSnapshotAdvanced CapabilityMatrix = 1 << 58
+	// CapHardwareOptions declares that VMSpec.Hardware and the extended DiskSpec /
+	// NICSpec options (bus, cache, VLAN, bandwidth, ...) are honoured and read back.
+	CapHardwareOptions CapabilityMatrix = 1 << 59
+	// CapDiskEncryption declares encryption at rest for new disks (DiskSpec.Encryption).
+	CapDiskEncryption CapabilityMatrix = 1 << 60
+	// CapDevicePassthrough declares host device passthrough at VM definition
+	// (HardwareSpec.HostDevices, NICSpec SourceType hostdev).
+	CapDevicePassthrough CapabilityMatrix = 1 << 61
+)
+
+// --- serial console ---
+
+// SerialConsoleProvider is implemented by providers that expose a VM's text
+// (serial) console as a byte stream. Requires CapSerialConsole. The caller closes
+// the stream. Write may return ErrUnsupported when the transport is output-only.
+type SerialConsoleProvider interface {
+	SerialConsole(ctx context.Context, vmID string) (io.ReadWriteCloser, error)
+}
+
+// --- storage pools ---
+
+// StoragePoolSpec is a normalized storage-pool create request.
+type StoragePoolSpec struct {
+	Name string `json:"name"`
+	// Type is dir | netfs (NFS) | iscsi | logical (LVM) | rbd (Ceph) | zfs.
+	Type string `json:"type"`
+	// TargetPath is the host mount point / directory (dir, netfs, iscsi, logical).
+	TargetPath string `json:"targetPath,omitempty"`
+	// SourceHosts are the storage servers ("host" or "host:port"): NFS server, iSCSI
+	// portal, Ceph monitors.
+	SourceHosts []string `json:"sourceHosts,omitempty"`
+	// SourcePath is the NFS export directory.
+	SourcePath string `json:"sourcePath,omitempty"`
+	// SourceName is the iSCSI target IQN, LVM volume group, Ceph pool or ZFS pool.
+	SourceName string `json:"sourceName,omitempty"`
+	// SourceDevices are the backing block devices (LVM physical volumes, ZFS vdevs).
+	SourceDevices []string `json:"sourceDevices,omitempty"`
+	// AuthUsername + AuthSecretUUID authenticate to Ceph / iSCSI CHAP with a secret
+	// already stored on the hypervisor.
+	AuthUsername   string `json:"authUsername,omitempty"`
+	AuthSecretUUID string `json:"authSecretUuid,omitempty"`
+	// Autostart starts the pool with the host. Build initialises the target first
+	// (creates the directory / mount point).
+	Autostart bool `json:"autostart,omitempty"`
+	Build     bool `json:"build,omitempty"`
+}
+
+// StoragePoolManager is implemented by providers that can define, start, stop and
+// remove storage pools. Requires CapStoragePoolWrite.
+type StoragePoolManager interface {
+	// CreateStoragePool defines the pool and starts it. A pool that cannot be started
+	// is not left behind.
+	CreateStoragePool(ctx context.Context, spec StoragePoolSpec) (*Task, error)
+	// DeleteStoragePool stops and removes the pool definition. Its data is kept
+	// unless deleteData is set (and the pool type supports it).
+	DeleteStoragePool(ctx context.Context, poolID string, deleteData bool) (*Task, error)
+	// SetStoragePoolActive starts or stops a pool.
+	SetStoragePoolActive(ctx context.Context, poolID string, active bool) (*Task, error)
+}
+
+// --- networks: extended create + IPAM ---
+
+// NetworkOptions are optional create-time settings a NetworkWriter that also
+// implements NetworkConfigurer honours.
+type NetworkOptions struct {
+	// DHCPStart / DHCPEnd override the DHCP range inside NetworkSpec.CIDR.
+	DHCPStart string `json:"dhcpStart,omitempty"`
+	DHCPEnd   string `json:"dhcpEnd,omitempty"`
+	// DisableDHCP creates the managed subnet with no DHCP server.
+	DisableDHCP bool `json:"disableDhcp,omitempty"`
+	// Hosts are static DHCP reservations.
+	Hosts []DHCPHost `json:"hosts,omitempty"`
+	// TrunkVLANs trunks these tags (with NetworkSpec.VLAN as the native tag when set).
+	TrunkVLANs []int `json:"trunkVlans,omitempty"`
+	// OpenVSwitch marks NetworkSpec.Bridge as an Open vSwitch bridge (VLAN tagging on
+	// a host bridge needs it; a Linux bridge needs a VLAN sub-interface instead).
+	OpenVSwitch bool `json:"openVSwitch,omitempty"`
+	// Domain is the DNS domain served on the network.
+	Domain string `json:"domain,omitempty"`
+}
+
+// NetworkConfigurer creates a network with the extended options. Requires
+// CapNetworkWrite.
+type NetworkConfigurer interface {
+	CreateNetworkWithOptions(ctx context.Context, spec NetworkSpec, opts NetworkOptions) (*Task, error)
+}
+
+// DHCPHost is a static DHCP reservation.
+type DHCPHost struct {
+	MAC  string `json:"mac"`
+	IP   string `json:"ip"`
+	Name string `json:"name,omitempty"`
+}
+
+// DHCPLease is a lease currently held on a managed network.
+type DHCPLease struct {
+	MAC       string    `json:"mac"`
+	IP        string    `json:"ip"`
+	Hostname  string    `json:"hostname,omitempty"`
+	Interface string    `json:"interface,omitempty"`
+	ExpiresAt time.Time `json:"expiresAt,omitempty"`
+}
+
+// NetworkIPAM is implemented by providers with basic IP address management on
+// managed networks. Requires CapNetworkIPAM.
+type NetworkIPAM interface {
+	ListDHCPLeases(ctx context.Context, networkID string) ([]DHCPLease, error)
+	ListDHCPReservations(ctx context.Context, networkID string) ([]DHCPHost, error)
+	// ReserveDHCPHost binds host.IP to host.MAC (live and persistent).
+	ReserveDHCPHost(ctx context.Context, networkID string, host DHCPHost) error
+	// ReleaseDHCPHost removes the reservation of a MAC.
+	ReleaseDHCPHost(ctx context.Context, networkID, mac string) error
+}
+
+// --- per-NIC firewall (security groups) ---
+
+// FirewallRule is one packet-filter rule.
+type FirewallRule struct {
+	// Action is accept | drop | reject.
+	Action string `json:"action"`
+	// Direction is in | out | inout (relative to the VM).
+	Direction string `json:"direction"`
+	// Protocol is tcp | udp | icmp | all.
+	Protocol string `json:"protocol"`
+	// Priority orders rules (lower first). 0 = provider default.
+	Priority int `json:"priority,omitempty"`
+	// RemoteCIDR restricts the peer address ("" = any): the source of inbound
+	// traffic, the destination of outbound traffic.
+	RemoteCIDR string `json:"remoteCidr,omitempty"`
+	// PortStart / PortEnd restrict the DESTINATION port for tcp/udp (0 = any): the
+	// VM's port for inbound traffic, the peer's port for outbound traffic.
+	PortStart int `json:"portStart,omitempty"`
+	PortEnd   int `json:"portEnd,omitempty"`
+}
+
+// FirewallFilter is a named set of rules bound to NICs through NICSpec.FilterRef.
+type FirewallFilter struct {
+	Name  string         `json:"name"`
+	Rules []FirewallRule `json:"rules"`
+}
+
+// FirewallManager is implemented by providers with per-NIC packet filtering.
+// Requires CapFirewall.
+type FirewallManager interface {
+	ListFirewallFilters(ctx context.Context) ([]FirewallFilter, error)
+	// SetFirewallFilter creates the filter or replaces its rules.
+	SetFirewallFilter(ctx context.Context, filter FirewallFilter) error
+	DeleteFirewallFilter(ctx context.Context, name string) error
+}
+
+// --- incremental backup ---
+
+// BackupRequest asks for a point-in-time copy of a RUNNING VM's disks.
+type BackupRequest struct {
+	// Checkpoint names the checkpoint created with this backup; the next incremental
+	// backup passes it as Since.
+	Checkpoint string `json:"checkpoint"`
+	// Since, when set, makes the backup INCREMENTAL: only blocks changed since that
+	// checkpoint are copied. Empty = full backup.
+	Since string `json:"since,omitempty"`
+	// StorageID is the pool receiving the backup images ("" = the default pool).
+	StorageID string `json:"storageId,omitempty"`
+	// DiskIDs restricts the backup to these disks (empty = all).
+	DiskIDs []string `json:"diskIds,omitempty"`
+}
+
+// BackupDisk is one disk image produced by a backup.
+type BackupDisk struct {
+	DiskID string `json:"diskId"`
+	// Path is the produced image (qcow2). For an incremental backup it holds only
+	// the changed blocks.
+	Path      string `json:"path"`
+	SizeBytes int64  `json:"sizeBytes"`
+}
+
+// BackupResult describes a completed backup.
+type BackupResult struct {
+	Checkpoint  string       `json:"checkpoint"`
+	Since       string       `json:"since,omitempty"`
+	Incremental bool         `json:"incremental"`
+	Disks       []BackupDisk `json:"disks"`
+}
+
+// BackupCheckpoint is a point in time the hypervisor tracks changed blocks from.
+type BackupCheckpoint struct {
+	Name      string    `json:"name"`
+	ParentID  string    `json:"parentId,omitempty"`
+	CreatedAt time.Time `json:"createdAt,omitempty"`
+}
+
+// IncrementalBackuper is implemented by providers with changed-block-tracking
+// backup. Requires CapIncrementalBackup.
+type IncrementalBackuper interface {
+	BackupVM(ctx context.Context, vmID string, req BackupRequest) (*BackupResult, error)
+	ListCheckpoints(ctx context.Context, vmID string) ([]BackupCheckpoint, error)
+	DeleteCheckpoint(ctx context.Context, vmID, name string) error
+}
+
+// --- migration to another host ---
+
+// HostMigrateOptions controls HostMigrator.MigrateToHost.
+type HostMigrateOptions struct {
+	// Live keeps the VM running during the move (else it must be stopped: offline).
+	Live bool `json:"live"`
+	// CopyStorage copies the disks to the destination (no shared storage).
+	// IncrementalStorage copies only the top layer (shared backing image).
+	CopyStorage        bool `json:"copyStorage,omitempty"`
+	IncrementalStorage bool `json:"incrementalStorage,omitempty"`
+	// KeepSource keeps the VM defined on the source after the move.
+	KeepSource bool `json:"keepSource,omitempty"`
+	// DestName renames the VM on the destination.
+	DestName string `json:"destName,omitempty"`
+	// MigrateURI overrides the data-transfer URI (e.g. tcp://10.0.0.2).
+	MigrateURI string `json:"migrateUri,omitempty"`
+	// BandwidthMiBps caps the transfer rate (0 = unlimited).
+	BandwidthMiBps int64 `json:"bandwidthMiBps,omitempty"`
+	// AutoConverge throttles the guest when it dirties memory too fast; Compressed
+	// compresses the stream.
+	AutoConverge bool `json:"autoConverge,omitempty"`
+	Compressed   bool `json:"compressed,omitempty"`
+	// SkipCPUCheck bypasses the destination CPU compatibility pre-check.
+	SkipCPUCheck bool `json:"skipCpuCheck,omitempty"`
+}
+
+// MigrationCheck is the result of the pre-flight checks for a host migration.
+type MigrationCheck struct {
+	Compatible bool     `json:"compatible"`
+	Reasons    []string `json:"reasons,omitempty"`
+}
+
+// HostMigrator is implemented by providers that can move a VM to another
+// hypervisor host addressed by a URI. Requires CapHostMigrate.
+type HostMigrator interface {
+	// CheckMigration runs the pre-flight checks (destination reachable, CPU
+	// compatible, name free) without moving anything.
+	CheckMigration(ctx context.Context, vmID, destURI string, opts HostMigrateOptions) (*MigrationCheck, error)
+	MigrateToHost(ctx context.Context, vmID, destURI string, opts HostMigrateOptions) (*Task, error)
+}
+
+// --- image import (OVA / OVF / VMDK / VHDX) ---
+
+// ImageImportSpec describes an appliance or disk image to import as a new VM.
+type ImageImportSpec struct {
+	// Name of the VM to create.
+	Name string `json:"name"`
+	// Format is ova | vmdk | vhdx | vhd | qcow2 | raw ("" = detect).
+	Format string `json:"format,omitempty"`
+	// StorageID is the pool receiving the disks ("" = default).
+	StorageID string `json:"storageId,omitempty"`
+	// VCPUs / MemoryMB override the values found in the appliance descriptor (they
+	// are required for a bare disk image).
+	VCPUs    int       `json:"vcpus,omitempty"`
+	MemoryMB int64     `json:"memoryMb,omitempty"`
+	Firmware Firmware  `json:"firmware,omitempty"`
+	NICs     []NICSpec `json:"nics,omitempty"`
+}
+
+// ImageImportResult describes the VM created by an import.
+type ImageImportResult struct {
+	VMID     string   `json:"vmId"`
+	Disks    []Volume `json:"disks"`
+	VCPUs    int      `json:"vcpus"`
+	MemoryMB int64    `json:"memoryMb"`
+}
+
+// ImageImporter is implemented by providers that can turn an appliance / disk
+// image stream into a VM. Requires CapImageImport.
+type ImageImporter interface {
+	ImportImage(ctx context.Context, spec ImageImportSpec, r io.Reader) (*ImageImportResult, error)
+}
+
+// --- host details / hardware capabilities / host devices ---
+
+// HostNUMACell is one host NUMA node.
+type HostNUMACell struct {
+	ID       int   `json:"id"`
+	CPUs     []int `json:"cpus"`
+	MemoryMB int64 `json:"memoryMb"`
+	FreeMB   int64 `json:"freeMb"`
+}
+
+// HostHugePages is one huge-page pool of the host.
+type HostHugePages struct {
+	SizeKB int64 `json:"sizeKb"`
+	Total  int64 `json:"total"`
+	Free   int64 `json:"free"`
+}
+
+// HostDetails is the detailed hardware view of a host.
+type HostDetails struct {
+	HostID         string          `json:"hostId"`
+	Hostname       string          `json:"hostname"`
+	Arch           string          `json:"arch,omitempty"`
+	CPUModel       string          `json:"cpuModel,omitempty"`
+	CPUVendor      string          `json:"cpuVendor,omitempty"`
+	CPUFeatures    []string        `json:"cpuFeatures,omitempty"`
+	Sockets        int             `json:"sockets,omitempty"`
+	CoresPerSocket int             `json:"coresPerSocket,omitempty"`
+	ThreadsPerCore int             `json:"threadsPerCore,omitempty"`
+	CPUs           int             `json:"cpus"`
+	CPUMHz         int             `json:"cpuMhz,omitempty"`
+	MemoryMB       int64           `json:"memoryMb"`
+	FreeMemoryMB   int64           `json:"freeMemoryMb,omitempty"`
+	NUMA           []HostNUMACell  `json:"numa,omitempty"`
+	HugePages      []HostHugePages `json:"hugePages,omitempty"`
+	// Virtualization is the acceleration in use: "kvm" (hardware) or "qemu"
+	// (software emulation, much slower).
+	Virtualization    string  `json:"virtualization,omitempty"`
+	HypervisorVersion string  `json:"hypervisorVersion,omitempty"`
+	LibraryVersion    string  `json:"libraryVersion,omitempty"`
+	StoragePools      int     `json:"storagePools"`
+	StorageCapacityGB float64 `json:"storageCapacityGb"`
+	StorageFreeGB     float64 `json:"storageFreeGb"`
+	Networks          int     `json:"networks"`
+	// Notes carries human-readable caveats (e.g. "no hardware acceleration").
+	Notes []string `json:"notes,omitempty"`
+}
+
+// HardwareCapabilities lists what the host accepts for a new VM, so a UI only
+// offers valid choices.
+type HardwareCapabilities struct {
+	VirtType      string   `json:"virtType"`
+	MachineType   string   `json:"machineType,omitempty"`
+	MachineTypes  []string `json:"machineTypes,omitempty"`
+	MaxVCPUs      int      `json:"maxVcpus,omitempty"`
+	CPUModes      []string `json:"cpuModes,omitempty"`
+	CPUModels     []string `json:"cpuModels,omitempty"`
+	DiskBuses     []string `json:"diskBuses,omitempty"`
+	NICModels     []string `json:"nicModels,omitempty"`
+	VideoModels   []string `json:"videoModels,omitempty"`
+	GraphicsTypes []string `json:"graphicsTypes,omitempty"`
+	Firmwares     []string `json:"firmwares,omitempty"`
+	SecureBoot    bool     `json:"secureBoot,omitempty"`
+	TPMModels     []string `json:"tpmModels,omitempty"`
+	HostdevTypes  []string `json:"hostdevTypes,omitempty"`
+	// Raw is the hypervisor's own capability document (libvirt domainCapabilities XML).
+	Raw string `json:"raw,omitempty"`
+}
+
+// HostInspector is implemented by providers that expose host hardware details and
+// the valid hardware choices. Requires CapHostDetails.
+type HostInspector interface {
+	HostDetails(ctx context.Context, hostID string) (*HostDetails, error)
+	// HardwareCapabilities returns the choices valid for machineType ("" = default).
+	HardwareCapabilities(ctx context.Context, hostID, machineType string) (*HardwareCapabilities, error)
+}
+
+// HostDevice is a physical/mediated device of a host that can be passed through.
+type HostDevice struct {
+	// ID is the hypervisor's device name (e.g. pci_0000_01_00_0).
+	ID string `json:"id"`
+	// Kind is pci | usb | mdev.
+	Kind string `json:"kind"`
+	// Address is the PCI address dddd:bb:ss.f, or bus.device for USB.
+	Address   string `json:"address,omitempty"`
+	VendorID  string `json:"vendorId,omitempty"`
+	ProductID string `json:"productId,omitempty"`
+	Vendor    string `json:"vendor,omitempty"`
+	Product   string `json:"product,omitempty"`
+	Driver    string `json:"driver,omitempty"`
+	// IOMMUGroup is the device's IOMMU group (-1 = none: passthrough impossible).
+	IOMMUGroup int `json:"iommuGroup"`
+	// SRIOVVirtualFunctions is the number of VFs a physical function exposes;
+	// IsVirtualFunction marks a VF.
+	SRIOVVirtualFunctions int  `json:"sriovVirtualFunctions,omitempty"`
+	IsVirtualFunction     bool `json:"isVirtualFunction,omitempty"`
+	// MdevTypes are the mediated-device (vGPU) types the device can create.
+	MdevTypes []string `json:"mdevTypes,omitempty"`
+}
+
+// HostDeviceLister is implemented by providers that can list host devices
+// eligible for passthrough. Requires CapHostDevices.
+type HostDeviceLister interface {
+	// ListHostDevices lists devices of kind pci | usb | mdev ("" = all three).
+	ListHostDevices(ctx context.Context, hostID, kind string) ([]HostDevice, error)
+}
+
+// --- per-disk export ---
+
+// DiskExportInfo is the metadata of one exported disk.
+type DiskExportInfo struct {
+	VMID      string     `json:"vmId"`
+	DiskID    string     `json:"diskId"`
+	Format    DiskFormat `json:"format"`
+	SizeBytes int64      `json:"sizeBytes"` // 0 when streamed without a known length
+}
+
+// DiskExporter is implemented by providers that can export ONE disk of a VM. A
+// multi-disk VM is exported by calling it for each Disk.ID. Requires CapDiskExport.
+type DiskExporter interface {
+	ExportDisk(ctx context.Context, vmID, diskID string, format DiskFormat) (io.ReadCloser, *DiskExportInfo, error)
+}
+
+// --- explicit snapshot control ---
+
+// SnapshotRequest is the explicit form of a snapshot request.
+type SnapshotRequest struct {
+	Name        string `json:"name"`
+	Description string `json:"description,omitempty"`
+	// Memory captures the running VM's memory (a revert resumes it running).
+	Memory bool `json:"memory,omitempty"`
+	// DiskOnly captures the disks only, even on a running VM.
+	DiskOnly bool `json:"diskOnly,omitempty"`
+	// External stores the snapshot as overlay files instead of inside the image.
+	External bool `json:"external,omitempty"`
+	// Quiesce freezes the guest filesystems through the guest agent for an
+	// application-consistent snapshot. It FAILS when that is impossible, unless
+	// QuiesceBestEffort is set (the result then says whether it was quiesced).
+	Quiesce           bool `json:"quiesce,omitempty"`
+	QuiesceBestEffort bool `json:"quiesceBestEffort,omitempty"`
+}
+
+// SnapshotResult reports what was really captured.
+type SnapshotResult struct {
+	Snapshot Snapshot `json:"snapshot"`
+	// Quiesced is true only when the guest filesystems were really frozen.
+	Quiesced bool `json:"quiesced"`
+	// Note explains a degraded result (e.g. why the snapshot is not quiesced).
+	Note string `json:"note,omitempty"`
+}
+
+// AdvancedSnapshotter is implemented by providers with explicit snapshot control.
+// Requires CapSnapshotAdvanced.
+type AdvancedSnapshotter interface {
+	SnapshotEx(ctx context.Context, vmID string, req SnapshotRequest) (*SnapshotResult, error)
+	// ConsolidateDisks merges the overlay chains left by external snapshots back into
+	// each disk's base image and drops those snapshots.
+	ConsolidateDisks(ctx context.Context, vmID string) (*Task, error)
 }

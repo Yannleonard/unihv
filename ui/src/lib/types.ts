@@ -1199,6 +1199,20 @@ export type VMCapability =
   | "disk_qos" // Lot 5A: per-disk IOPS/bandwidth throttle (<iotune>)
   | "storage_migrate" // Lot 5A: live storage migration (DomainBlockCopy + pivot)
   | "disk_import" // can receive a disk image: required as a V2V / restore / replication TARGET
+  | "serial_console" // text (serial) console stream
+  | "storage_pool_write" // create/delete/start/stop storage pools (dir, NFS, iSCSI, LVM, RBD, ZFS)
+  | "network_ipam" // DHCP leases + static reservations
+  | "firewall" // per-NIC firewall filters (security groups)
+  | "incremental_backup" // checkpoint-based full + incremental backup
+  | "host_migrate" // migrate a VM to another hypervisor host (by URI)
+  | "image_import" // import OVA / VMDK / VHDX / qcow2 / raw as a new VM
+  | "host_details" // host hardware details + valid hardware choices
+  | "host_devices" // host PCI / USB / mediated device listing
+  | "disk_export" // per-disk export (multi-disk VMs)
+  | "snapshot_advanced" // memory / disk-only / external / quiesced snapshots + consolidate
+  | "hardware_options" // VMSpec.hardware + extended disk/NIC options honoured and read back
+  | "disk_encryption" // LUKS encryption at rest for new disks
+  | "device_passthrough" // PCI / USB / mdev / SR-IOV passthrough at VM definition
   | "readonly"
   | (string & {});
 

@@ -891,6 +891,9 @@ type wmiInstance struct {
 	Class        string
 	SubType      string
 	ResourceType int
+	// FromDefault starts from the class's own "...Default" instance (the feature
+	// setting classes, which have no resource sub-type).
+	FromDefault bool
 	Props        []wmiProp
 }
 
@@ -1031,7 +1034,9 @@ func diskSizeBytes(capacityGB float64) int64 {
 
 // validateLiveCreateSpec rejects, before anything is created, the parts of a VMSpec
 // the live backend cannot honour, so a VM is never reported created without them.
-func validateLiveCreateSpec(spec vp.VMSpec) error {
+// unproven is true when the provider was built with WithUnprovenWrites: labels,
+// hardware options and the template marker are then accepted (and applied).
+func validateLiveCreateSpec(spec vp.VMSpec, unproven bool) error {
 	unsupported := func(what string) error {
 		return fmt.Errorf("%w: %s is not implemented for Hyper-V VMs", vp.ErrUnsupported, what)
 	}
@@ -1042,12 +1047,32 @@ func validateLiveCreateSpec(spec vp.VMSpec) error {
 		return unsupported("cloud-init seeding")
 	case spec.Sysprep != nil:
 		return unsupported("sysprep customization")
-	case spec.IsTemplate:
+	case spec.IsTemplate && !unproven:
 		return unsupported("template marking")
-	case len(spec.Labels) > 0:
+	case len(spec.Labels) > 0 && !unproven:
 		return unsupported("storing labels")
 	case spec.SecureBoot && spec.Firmware == vp.FirmwareBIOS:
 		return fmt.Errorf("%w: Secure Boot needs UEFI firmware (generation 2)", vp.ErrInvalidSpec)
+	}
+	// Everything else of the spec that is set and not handled here is refused by
+	// name, rather than dropped.
+	if err := refuseUnsupportedFields("VM", spec, "Name", "HostID", "ClusterID", "VCPUs", "MemoryMB", "GuestOS", "Firmware",
+		"Disks", "NICs", "Labels", "BootISO", "TPM", "SecureBoot", "CloudInit", "CPU", "IsTemplate", "Sysprep", "Hardware"); err != nil {
+		return err
+	}
+	if spec.Hardware != nil {
+		var ok []string
+		if unproven {
+			ok = []string{"BootOrder", "Autostart"}
+		}
+		if err := refuseUnsupportedFields("hardware", *spec.Hardware, ok...); err != nil {
+			return err
+		}
+	}
+	if unproven {
+		if _, _, err := createOptions(spec); err != nil {
+			return err
+		}
 	}
 	if c := spec.CPU; c != nil {
 		if n := c.Sockets * c.CoresPerSocket * maxInt(c.ThreadsPerCore, 1); n != 0 && n != spec.VCPUs {
@@ -1063,10 +1088,37 @@ func validateLiveCreateSpec(spec vp.VMSpec) error {
 		}
 	}
 	for i, n := range spec.NICs {
-		if n.MAC != "" {
-			if _, err := macForWMI(n.MAC); err != nil {
-				return fmt.Errorf("nic %d: %w", i, err)
-			}
+		if err := validateLiveNICSpec(n, unproven); err != nil {
+			return fmt.Errorf("nic %d: %w", i, err)
+		}
+	}
+	return nil
+}
+
+// validateLiveNICSpec checks one adapter request.
+func validateLiveNICSpec(n vp.NICSpec, unproven bool) error {
+	ok := []string{"NetworkID", "MAC"}
+	if unproven {
+		ok = append(ok, "VLAN", "Bandwidth")
+	}
+	switch strings.ToLower(n.Model) {
+	case "", "synthetic":
+		ok = append(ok, "Model")
+	}
+	if err := refuseUnsupportedFields("network adapter", n, ok...); err != nil {
+		return err
+	}
+	if n.MAC != "" {
+		if _, err := macForWMI(n.MAC); err != nil {
+			return err
+		}
+	}
+	if unproven {
+		if n.VLAN < 0 || n.VLAN > 4094 {
+			return fmt.Errorf("%w: VLAN id %d is not between 0 and 4094", vp.ErrInvalidSpec, n.VLAN)
+		}
+		if _, err := nicBandwidthMbps(n.Bandwidth); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -1075,6 +1127,14 @@ func validateLiveCreateSpec(spec vp.VMSpec) error {
 func validateLiveDiskSpec(d vp.DiskSpec) error {
 	if d.QoS != nil {
 		return fmt.Errorf("%w: disk QoS is not implemented for Hyper-V", vp.ErrUnsupported)
+	}
+	if err := refuseUnsupportedFields("disk", d, "CapacityGB", "Format", "StorageID", "SourcePath", "QoS", "Provisioning", "Discard"); err != nil {
+		return err
+	}
+	switch strings.ToLower(d.Provisioning) {
+	case "", "thin", "thick":
+	default:
+		return fmt.Errorf("%w: disk provisioning %q (thin or thick)", vp.ErrInvalidSpec, d.Provisioning)
 	}
 	switch d.Format {
 	case "", vp.DiskVHDX, vp.DiskVHD:

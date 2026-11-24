@@ -162,6 +162,19 @@ type libvirtDomain struct {
 	// (hard_limit/soft_limit/min_guarantee); ReconfigureVM/SetResources applies it
 	// to the live+config domain. nil leaves the host scheduler defaults.
 	Resources *vp.ResourceSpec
+
+	// --- advanced hardware (HardwareSpec) ---
+	// HW carries the optional hardware options (machine type, memory/CPU tuning,
+	// devices, boot order). The live backend renders them into the domain XML and
+	// reads them back; nil means "provider defaults".
+	HW *vp.HardwareSpec
+	// VNCListen / GraphicsPassword are the listen address and the console password
+	// rendered into <graphics> at define time (live backend).
+	VNCListen        string
+	GraphicsPassword string
+	// SeedVolumes are the seed ISO volumes (cloud-init / sysprep) the live backend
+	// uploaded for this domain, recorded so a failed define removes them.
+	SeedVolumes []string
 }
 
 // unihvMetadataNS is the metadata namespace UniHV uses on libvirt domains.
@@ -184,6 +197,19 @@ type libvirtDisk struct {
 	Provisioning string
 	// Discard enables TRIM/UNMAP passthrough (<driver discard='unmap'/>).
 	Discard bool
+	// Bus is the guest controller (virtio|scsi|sata|ide|usb|nvme; "" = virtio).
+	Bus string
+	// Cache / IO are the <driver cache=... io=...> modes.
+	Cache, IO string
+	// BootOrder is the per-device <boot order>.
+	BootOrder int
+	// SrcType is the <disk type>: file | block | network | volume ("" = file).
+	SrcType string
+	// Encrypted marks a LUKS disk; SecretUUID is the libvirt secret holding its key.
+	Encrypted  bool
+	SecretUUID string
+	// EncPassphrase is the passphrase of a disk to CREATE encrypted (define time only).
+	EncPassphrase string
 }
 
 // libvirtNIC subsets an <interface> element.
@@ -192,6 +218,19 @@ type libvirtNIC struct {
 	Network string // <source network='...'> -> NetworkID
 	Model   string // <model type='virtio'>
 	Link    bool   // <link state='up'>
+	// SrcType is the <interface type>: network | bridge | direct | hostdev.
+	SrcType string
+	// DirectMode is the macvtap mode (<source mode=...>) for SrcType direct.
+	DirectMode string
+	// HostDev is the PCI address of the VF for SrcType hostdev.
+	HostDev string
+	// VLAN / Trunk are the <vlan> tags; Bandwidth the <bandwidth> shaping; FilterRef
+	// the nwfilter bound to the NIC; BootOrder the per-device <boot order>.
+	VLAN      int
+	Trunk     []int
+	Bandwidth *vp.NICBandwidth
+	FilterRef string
+	BootOrder int
 }
 
 // libvirtPool subsets a storage pool (virStoragePoolGetInfo + XML).
@@ -203,6 +242,9 @@ type libvirtPool struct {
 	AvailBytes int64
 	Active     bool
 	Hosts      []string
+	// TargetPath is <target><path>; Autostart the pool's autostart flag.
+	TargetPath string
+	Autostart  bool
 }
 
 // libvirtNet subsets a virtual network (virNetworkGetXMLDesc).
@@ -211,6 +253,10 @@ type libvirtNet struct {
 	Name   string
 	Mode   string // bridge|nat|route|isolated ...
 	VLAN   int
+	// Bridge / CIDR / DHCP range / trunk tags read from the network XML.
+	Bridge, CIDR, DHCPStart, DHCPEnd string
+	Trunk                            []int
+	Active                           bool
 }
 
 // libvirtNode subsets a libvirt node/host (virNodeGetInfo). KVM has no native
@@ -304,6 +350,12 @@ func (p *Provider) normalizeDomain(d *libvirtDomain) vp.VM {
 			CapacityGB: float64(dk.CapBytes) / bytesPerGB,
 			StorageID:  dk.Pool,
 			Path:       dk.Source,
+			Bus:        dk.Bus,
+			Cache:      dk.Cache,
+			IOMode:     dk.IO,
+			SourceType: dk.SrcType,
+			BootOrder:  dk.BootOrder,
+			Encrypted:  dk.Encrypted,
 		})
 	}
 	for i, n := range d.NICs {
@@ -313,7 +365,17 @@ func (p *Provider) normalizeDomain(d *libvirtDomain) vp.VM {
 			NetworkID: n.Network,
 			Model:     n.Model,
 			Connected: n.Link,
+			SourceType: n.SrcType,
+			VLAN:       n.VLAN,
+			TrunkVLANs: append([]int(nil), n.Trunk...),
+			Bandwidth:  n.Bandwidth,
+			FilterRef:  n.FilterRef,
+			BootOrder:  n.BootOrder,
 		})
+	}
+	if d.HW != nil {
+		hw := *d.HW
+		v.Hardware = &hw
 	}
 	v.SnapshotCount = len(p.backend.listSnapshots(d.UUID))
 	return v
@@ -344,6 +406,12 @@ func normalizeDiskFormat(driver string) vp.DiskFormat {
 		return vp.DiskQcow2
 	case "raw":
 		return vp.DiskRaw
+	case "vmdk":
+		return vp.DiskVMDK
+	case "vhdx":
+		return vp.DiskVHDX
+	case "vpc", "vhd":
+		return vp.DiskVHD
 	default:
 		// libvirt/QEMU domains are qcow2/raw; default to qcow2.
 		return vp.DiskQcow2
@@ -361,6 +429,8 @@ func (p *Provider) normalizePool(pl *libvirtPool) vp.StoragePool {
 		FreeGB:     float64(pl.AvailBytes) / bytesPerGB,
 		HostIDs:    append([]string(nil), pl.Hosts...),
 		Accessible: pl.Active,
+		TargetPath: pl.TargetPath,
+		Autostart:  pl.Autostart,
 	}
 }
 
@@ -372,6 +442,12 @@ func (p *Provider) normalizeNet(n *libvirtNet) vp.Network {
 		ProviderID: p.id,
 		Type:       n.Mode,
 		VLAN:       n.VLAN,
+		Bridge:     n.Bridge,
+		CIDR:       n.CIDR,
+		DHCPStart:  n.DHCPStart,
+		DHCPEnd:    n.DHCPEnd,
+		TrunkVLANs: append([]int(nil), n.Trunk...),
+		Active:     n.Active,
 	}
 }
 

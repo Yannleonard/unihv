@@ -15,6 +15,7 @@
 package kvm
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"time"
@@ -152,27 +153,6 @@ func renderDiskDriverEl(format string, discard bool) string {
 		return fmt.Sprintf("<driver name='qemu' type='%s' discard='unmap'/>", xmlEscape(format))
 	}
 	return fmt.Sprintf("<driver name='qemu' type='%s'/>", xmlEscape(format))
-}
-
-// renderHotDiskDeviceXML builds a <disk device='disk'> for hot-attach carrying an
-// optional discard='unmap' driver flag (TRIM) + an optional <iotune> QoS block.
-func renderHotDiskDeviceXML(target, format, source string, discard bool, qos *vp.DiskQoS) string {
-	if format == "" {
-		format = "qcow2"
-	}
-	if target == "" {
-		target = "vdb"
-	}
-	var sb strings.Builder
-	fmt.Fprintf(&sb, "<disk type='file' device='disk'>\n")
-	fmt.Fprintf(&sb, "  %s\n", renderDiskDriverEl(format, discard))
-	fmt.Fprintf(&sb, "  <source file='%s'/>\n", xmlEscape(source))
-	fmt.Fprintf(&sb, "  <target dev='%s' bus='virtio'/>\n", xmlEscape(target))
-	if iot := renderIotuneEl(qos); iot != "" {
-		fmt.Fprintf(&sb, "%s", indentLines(iot, "  "))
-	}
-	fmt.Fprintf(&sb, "</disk>\n")
-	return sb.String()
 }
 
 // indentLines prefixes every non-empty line of s with indent.
@@ -413,6 +393,13 @@ func max0(v int64) int64 {
 //
 // The VM stays running throughout (true live storage migration / Storage vMotion).
 func (b *liveBackend) migrateStorage(uuid, diskID, target string) error {
+	return b.migrateStorageCtx(context.Background(), uuid, diskID, target)
+}
+
+// migrateStorageCtx is migrateStorage honouring ctx: a cancellation aborts the
+// mirror job (the VM keeps running on its original disk) and removes the
+// half-written destination.
+func (b *liveBackend) migrateStorageCtx(ctx context.Context, uuid, diskID, target string) error {
 	l, dom, ok := b.domainHandle(uuid)
 	if !ok {
 		if l == nil {
@@ -472,9 +459,12 @@ func (b *liveBackend) migrateStorage(uuid, diskID, target string) error {
 		return mapLibvirtErr(err)
 	}
 	// Wait for the mirror to reach READY (cur == end, end > 0).
-	if err := b.waitBlockJobReady(l, dom, dk.target); err != nil {
-		// Best-effort abort the half-done job so we don't leave a dangling mirror.
+	if err := b.waitBlockJobReadyCtx(ctx, l, dom, dk.target); err != nil {
+		// Abort the half-done job so no mirror is left dangling, and drop the copy.
 		_ = l.DomainBlockJobAbort(dom, dk.target, 0)
+		if reuse {
+			_ = b.deleteVolumeByPath(destPath)
+		}
 		return err
 	}
 	// PIVOT: switch the running VM to the new file and finish the job.
@@ -483,29 +473,4 @@ func (b *liveBackend) migrateStorage(uuid, diskID, target string) error {
 		return mapLibvirtErr(err)
 	}
 	return nil
-}
-
-// waitBlockJobReady polls DomainGetBlockJobInfo for the disk until the mirror has
-// copied everything (cur >= end, with end > 0), i.e. the block job is in its READY
-// phase and safe to pivot. Times out after ~120s.
-func (b *liveBackend) waitBlockJobReady(l *libvirt.Libvirt, dom libvirt.Domain, dev string) error {
-	deadline := time.Now().Add(120 * time.Second)
-	for {
-		found, _, _, cur, end, err := l.DomainGetBlockJobInfo(dom, dev, 0)
-		if err != nil {
-			b.fail(err)
-			return mapLibvirtErr(err)
-		}
-		if found == 0 {
-			// No job present: either it finished instantly (tiny disk) or never started.
-			return nil
-		}
-		if end > 0 && cur >= end {
-			return nil
-		}
-		if time.Now().After(deadline) {
-			return fmt.Errorf("%w: block-copy mirror did not reach ready within timeout", vp.ErrConflict)
-		}
-		time.Sleep(300 * time.Millisecond)
-	}
 }

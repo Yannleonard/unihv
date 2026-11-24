@@ -20,9 +20,7 @@
 package kvm
 
 import (
-	"context"
 	"encoding/xml"
-	"fmt"
 	"time"
 
 	libvirt "github.com/digitalocean/go-libvirt"
@@ -312,63 +310,6 @@ func (b *liveBackend) hostMetrics(l *libvirt.Libvirt, entityID string) *vp.Metri
 
 	series.Samples = append(series.Samples, sample)
 	return series
-}
-
-// streamEvents emits REAL libvirt lifecycle events. It polls DomainGetState across
-// all domains and emits a vm.state event whenever a domain's real state changes (a
-// genuine lifecycle transition), plus an initial truthful snapshot of current
-// states so a fresh subscriber immediately learns reality. NO fabricated heartbeat
-// content is ever produced. The goroutine owns `out` and closes it on ctx.Done.
-func (b *liveBackend) streamEvents(ctx context.Context, providerID string, out chan<- vp.Event) {
-	defer close(out)
-
-	last := map[string]libvirtState{}
-
-	emit := func(uuid, name string, st libvirtState) bool {
-		ev := vp.Event{
-			Kind:       vp.EventVMStateChanged,
-			ProviderID: providerID,
-			EntityID:   uuid,
-			Message:    fmt.Sprintf("%s is %s", name, normalizeState(st)),
-			Timestamp:  time.Now().UTC(),
-		}
-		select {
-		case out <- ev:
-			return true
-		case <-ctx.Done():
-			return false
-		}
-	}
-
-	// Initial snapshot: emit each domain's CURRENT real state once.
-	for _, d := range b.listDomains() {
-		last[d.UUID] = d.State
-		if !emit(d.UUID, d.Name, d.State) {
-			return
-		}
-	}
-
-	ticker := time.NewTicker(2 * time.Second)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			for _, d := range b.listDomains() {
-				prev, seen := last[d.UUID]
-				if !seen || prev != d.State {
-					last[d.UUID] = d.State
-					if seen && !emit(d.UUID, d.Name, d.State) {
-						return
-					}
-					// (Newly-appeared domains seed `last` silently to avoid a burst
-					// of duplicate "initial" events on every poll.)
-					last[d.UUID] = d.State
-				}
-			}
-		}
-	}
 }
 
 // compile-time assertions: the live backend serves real metrics + real events.

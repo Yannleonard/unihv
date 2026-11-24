@@ -92,6 +92,11 @@ type VM struct {
 	// Protected marks system/critical VMs the UI must not delete by accident
 	// (defense-in-depth with RBAC), mirroring Castor's Workload.Protected.
 	Protected bool `json:"protected"`
+
+	// Hardware reports the advanced hardware options read back from the hypervisor
+	// (machine type, memory/CPU tuning, devices, boot order). Nil when the provider
+	// does not surface them.
+	Hardware *HardwareSpec `json:"hardware,omitempty"`
 }
 
 // Disk is a normalized virtual disk attached to a VM.
@@ -102,6 +107,18 @@ type Disk struct {
 	CapacityGB float64    `json:"capacityGb"`
 	StorageID  string     `json:"storageId,omitempty"` // owning StoragePool id
 	Path       string     `json:"path,omitempty"`
+
+	// Bus is the guest-visible controller (virtio|scsi|sata|ide|usb|nvme).
+	Bus string `json:"bus,omitempty"`
+	// Cache / IOMode are the host cache and I/O modes (see DiskSpec).
+	Cache  string `json:"cache,omitempty"`
+	IOMode string `json:"ioMode,omitempty"`
+	// SourceType is how the disk is backed: file|block|network|volume.
+	SourceType string `json:"sourceType,omitempty"`
+	// BootOrder is the per-device boot priority (1 = first; 0 = not in the boot order).
+	BootOrder int `json:"bootOrder,omitempty"`
+	// Encrypted reports encryption at rest (LUKS).
+	Encrypted bool `json:"encrypted,omitempty"`
 }
 
 // NIC is a normalized virtual network interface.
@@ -111,6 +128,17 @@ type NIC struct {
 	NetworkID string `json:"networkId,omitempty"` // owning Network id
 	Model     string `json:"model,omitempty"`
 	Connected bool   `json:"connected"`
+
+	// SourceType is network|bridge|direct|hostdev (see NICSpec).
+	SourceType string `json:"sourceType,omitempty"`
+	// VLAN is the access VLAN tag; TrunkVLANs the trunked tags.
+	VLAN       int   `json:"vlan,omitempty"`
+	TrunkVLANs []int `json:"trunkVlans,omitempty"`
+	// Bandwidth is the per-NIC traffic shaping applied by the hypervisor.
+	Bandwidth *NICBandwidth `json:"bandwidth,omitempty"`
+	// FilterRef is the firewall filter / security group bound to the NIC.
+	FilterRef string `json:"filterRef,omitempty"`
+	BootOrder int    `json:"bootOrder,omitempty"`
 }
 
 // Host is a normalized hypervisor host (physical node running VMs).
@@ -152,6 +180,11 @@ type StoragePool struct {
 	FreeGB      float64        `json:"freeGb"`
 	HostIDs     []string       `json:"hostIds,omitempty"`
 	Accessible  bool           `json:"accessible"`
+
+	// TargetPath is where the pool is mounted/exposed on the host (when it has one).
+	TargetPath string `json:"targetPath,omitempty"`
+	// Autostart reports whether the pool is started with the host.
+	Autostart bool `json:"autostart,omitempty"`
 }
 
 // Network is a normalized virtual network / port group.
@@ -162,6 +195,17 @@ type Network struct {
 	ProviderID string         `json:"providerId"`
 	Type       string         `json:"type,omitempty"` // bridge|nat|vlan|portgroup|...
 	VLAN       int            `json:"vlan,omitempty"`
+
+	// Bridge is the host bridge device backing the network.
+	Bridge string `json:"bridge,omitempty"`
+	// CIDR / DHCPStart / DHCPEnd describe the managed subnet and its DHCP range.
+	CIDR      string `json:"cidr,omitempty"`
+	DHCPStart string `json:"dhcpStart,omitempty"`
+	DHCPEnd   string `json:"dhcpEnd,omitempty"`
+	// TrunkVLANs are the VLAN tags trunked by the network (when any).
+	TrunkVLANs []int `json:"trunkVlans,omitempty"`
+	// Active reports whether the network is started.
+	Active bool `json:"active,omitempty"`
 }
 
 // Snapshot is a normalized VM snapshot.
@@ -174,6 +218,11 @@ type Snapshot struct {
 	HasMemory   bool      `json:"hasMemory"`
 	IsCurrent   bool      `json:"isCurrent"`
 	CreatedAt   time.Time `json:"createdAt"`
+
+	// DiskOnly marks a snapshot that captured disks only (no VM state).
+	DiskOnly bool `json:"diskOnly,omitempty"`
+	// External marks a snapshot stored as overlay files (not inside the image).
+	External bool `json:"external,omitempty"`
 }
 
 // --- specs (write operations) ---
@@ -215,6 +264,12 @@ type VMSpec struct {
 	// Sysprep, when non-nil, requests Windows guest customization (autounattend.xml
 	// seed) — the Windows analogue of cloud-init.
 	Sysprep *SysprepSpec `json:"sysprep,omitempty"`
+
+	// Hardware, when non-nil, sets advanced hardware options (machine type, memory
+	// ballooning / hot-add / hugepages, vCPU hot-add / pinning / NUMA, video, graphics,
+	// sound, RNG, watchdog, boot order, autostart, passthrough devices). Nil keeps the
+	// provider defaults.
+	Hardware *HardwareSpec `json:"hardware,omitempty"`
 }
 
 // CPUSpec is the normalized CPU topology + model.
@@ -263,6 +318,18 @@ type DiskSpec struct {
 	Provisioning string `json:"provisioning,omitempty"` // "thin" | "thick"
 	// Discard enables TRIM/UNMAP passthrough (reclaims freed blocks).
 	Discard bool `json:"discard,omitempty"`
+
+	// Bus selects the guest controller: virtio (default) | scsi (virtio-scsi) | sata |
+	// ide | usb | nvme.
+	Bus string `json:"bus,omitempty"`
+	// Cache is the host cache mode: none | writeback | writethrough | directsync | unsafe.
+	Cache string `json:"cache,omitempty"`
+	// IOMode is the host I/O mode: native | threads | io_uring.
+	IOMode string `json:"ioMode,omitempty"`
+	// BootOrder is the per-device boot priority (1 = first). 0 = not bootable by order.
+	BootOrder int `json:"bootOrder,omitempty"`
+	// Encryption, when non-nil, encrypts a NEW disk at rest (LUKS).
+	Encryption *DiskEncryptionSpec `json:"encryption,omitempty"`
 }
 
 // DiskQoS is normalized per-disk throughput/IOPS limits (0 = unlimited).
@@ -280,6 +347,25 @@ type NICSpec struct {
 	NetworkID string `json:"networkId"`
 	Model     string `json:"model,omitempty"`
 	MAC       string `json:"mac,omitempty"`
+
+	// SourceType selects how the NIC is connected: network (default; NetworkID is a
+	// virtual network) | bridge (NetworkID is a host bridge) | direct (macvtap on the
+	// host interface NetworkID) | hostdev (SR-IOV VF passthrough, see HostDevice).
+	SourceType string `json:"sourceType,omitempty"`
+	// DirectMode is the macvtap mode for SourceType direct: bridge (default) | vepa |
+	// private | passthrough.
+	DirectMode string `json:"directMode,omitempty"`
+	// HostDevice is the PCI address (dddd:bb:ss.f) of the VF for SourceType hostdev.
+	HostDevice string `json:"hostDevice,omitempty"`
+	// VLAN is the access VLAN tag (0 = untagged). TrunkVLANs trunks several tags.
+	VLAN       int   `json:"vlan,omitempty"`
+	TrunkVLANs []int `json:"trunkVlans,omitempty"`
+	// Bandwidth, when non-nil, shapes the NIC's traffic.
+	Bandwidth *NICBandwidth `json:"bandwidth,omitempty"`
+	// FilterRef binds a firewall filter / security group (FirewallManager) to the NIC.
+	FilterRef string `json:"filterRef,omitempty"`
+	// BootOrder is the per-device boot priority (PXE). 0 = not in the boot order.
+	BootOrder int `json:"bootOrder,omitempty"`
 }
 
 // VMReconfigureSpec is a partial reconfigure; nil fields are left unchanged.
@@ -293,6 +379,16 @@ type VMReconfigureSpec struct {
 	// Resources, when non-nil, sets vSphere-style CPU/memory reservation, limit and
 	// shares (libvirt <cputune>/<memtune>). Nil leaves them unchanged.
 	Resources *ResourceSpec `json:"resources,omitempty"`
+
+	// RemoveLabels deletes labels by key.
+	RemoveLabels []string `json:"removeLabels,omitempty"`
+	// Firmware / CPU / BootOrder / BootMenu / Autostart change the definition of a
+	// STOPPED VM (Autostart also applies to a running one). Nil/empty = unchanged.
+	Firmware  *Firmware `json:"firmware,omitempty"`
+	CPU       *CPUSpec  `json:"cpu,omitempty"`
+	BootOrder []string  `json:"bootOrder,omitempty"`
+	BootMenu  *bool     `json:"bootMenu,omitempty"`
+	Autostart *bool     `json:"autostart,omitempty"`
 }
 
 // ResourceSpec is normalized CPU/memory resource control (reservation/limit/shares),
@@ -387,4 +483,106 @@ type Event struct {
 	Message    string          `json:"message"`
 	Timestamp  time.Time       `json:"timestamp"`
 	Data       json.RawMessage `json:"data,omitempty"`
+}
+
+// --- advanced hardware options (optional; see VMSpec.Hardware) ---
+
+// DiskEncryptionSpec requests encryption at rest for a new disk.
+type DiskEncryptionSpec struct {
+	// Passphrase unlocks the disk. The provider stores it in the hypervisor's own
+	// secret store; it is never written to the VM definition.
+	Passphrase string `json:"passphrase,omitempty"`
+}
+
+// NICBandwidth is per-NIC traffic shaping. Average/peak are in kilobytes per
+// second, burst in kilobytes (the libvirt <bandwidth> units). 0 = unlimited.
+type NICBandwidth struct {
+	InboundAverageKBps  int64 `json:"inboundAverageKBps,omitempty"`
+	InboundPeakKBps     int64 `json:"inboundPeakKBps,omitempty"`
+	InboundBurstKB      int64 `json:"inboundBurstKB,omitempty"`
+	OutboundAverageKBps int64 `json:"outboundAverageKBps,omitempty"`
+	OutboundPeakKBps    int64 `json:"outboundPeakKBps,omitempty"`
+	OutboundBurstKB     int64 `json:"outboundBurstKB,omitempty"`
+}
+
+// HardwareSpec groups the advanced, optional hardware options of a VM. Every field
+// is optional; a zero value means "provider default".
+type HardwareSpec struct {
+	// MachineType is the chipset: q35 (default) | i440fx.
+	MachineType string `json:"machineType,omitempty"`
+
+	// --- memory ---
+	// MemoryBalloonMB is the balloon target at boot (currentMemory); it must not
+	// exceed the VM's MemoryMB. 0 = no ballooning (current == maximum).
+	MemoryBalloonMB int64 `json:"memoryBalloonMb,omitempty"`
+	// MemoryMaxMB + MemorySlots enable memory hot-add up to MemoryMaxMB.
+	MemoryMaxMB int64 `json:"memoryMaxMb,omitempty"`
+	MemorySlots int   `json:"memorySlots,omitempty"`
+	// HugePages backs guest memory with host huge pages; HugePageSizeKB picks the
+	// page size (0 = host default).
+	HugePages      bool  `json:"hugePages,omitempty"`
+	HugePageSizeKB int64 `json:"hugePageSizeKb,omitempty"`
+
+	// --- CPU ---
+	// MaxVCPUs is the vCPU hot-add ceiling (>= the VM's vCPU count). 0 = no hot-add.
+	MaxVCPUs int `json:"maxVcpus,omitempty"`
+	// CPUPinning pins vCPUs to host CPUs.
+	CPUPinning []VCPUPin `json:"cpuPinning,omitempty"`
+	// NUMA is the guest NUMA topology; NUMANodeset/NUMAMode place guest memory on
+	// host NUMA nodes (mode: strict | preferred | interleave).
+	NUMA        []NUMACell `json:"numa,omitempty"`
+	NUMANodeset string     `json:"numaNodeset,omitempty"`
+	NUMAMode    string     `json:"numaMode,omitempty"`
+
+	// --- devices ---
+	// VideoModel is virtio | qxl | vga | cirrus | bochs | none.
+	VideoModel string `json:"videoModel,omitempty"`
+	// Graphics is the remote display protocol: vnc (default) | spice | none.
+	Graphics string `json:"graphics,omitempty"`
+	// SoundModel is ich9 | ich6 | ac97 | usb ("" = no sound card).
+	SoundModel string `json:"soundModel,omitempty"`
+	// RNG adds a virtio-rng device fed by the host's entropy source.
+	RNG bool `json:"rng,omitempty"`
+	// WatchdogModel (i6300esb | ib700 | itco) + WatchdogAction (reset | poweroff |
+	// shutdown | pause | none) add a hardware watchdog.
+	WatchdogModel  string `json:"watchdogModel,omitempty"`
+	WatchdogAction string `json:"watchdogAction,omitempty"`
+	// USBRedirChannels is the number of SPICE USB redirection channels.
+	USBRedirChannels int `json:"usbRedirChannels,omitempty"`
+	// HostDevices are host devices passed through to the VM.
+	HostDevices []HostDeviceSpec `json:"hostDevices,omitempty"`
+
+	// --- boot ---
+	// BootOrder is the boot device class order: hd | cdrom | network | fd. Per-device
+	// DiskSpec.BootOrder / NICSpec.BootOrder take precedence when any is set.
+	BootOrder []string `json:"bootOrder,omitempty"`
+	// BootMenu shows the firmware boot menu at power-on.
+	BootMenu bool `json:"bootMenu,omitempty"`
+	// Autostart starts the VM when the host boots.
+	Autostart bool `json:"autostart,omitempty"`
+}
+
+// VCPUPin pins one vCPU to a host CPU set ("0-3,8").
+type VCPUPin struct {
+	VCPU   int    `json:"vcpu"`
+	CPUSet string `json:"cpuSet"`
+}
+
+// NUMACell is one guest NUMA node: the vCPUs it holds ("0-1") and its memory.
+type NUMACell struct {
+	CPUs     string `json:"cpus"`
+	MemoryMB int64  `json:"memoryMb"`
+}
+
+// HostDeviceSpec is one host device passed through to a VM.
+type HostDeviceSpec struct {
+	// Type is pci | usb | mdev.
+	Type string `json:"type"`
+	// Address is the PCI address dddd:bb:ss.f (type pci).
+	Address string `json:"address,omitempty"`
+	// VendorID / ProductID identify a USB device (hex, e.g. 0x1d6b).
+	VendorID  string `json:"vendorId,omitempty"`
+	ProductID string `json:"productId,omitempty"`
+	// MdevUUID is the mediated device (vGPU) UUID (type mdev).
+	MdevUUID string `json:"mdevUuid,omitempty"`
 }

@@ -511,47 +511,22 @@ func init() {
 }
 
 // liveExportVM streams the real bytes of the VM's primary virtual disk, or returns a
-// clear error — never a placeholder. The disk is read through the LOCAL filesystem,
-// so a remote connection is refused. A VM that is not stopped or saved keeps its
-// disk open for writing, so it is refused too. The stream is the on-disk VHDX/VHD and
+// clear error — never a placeholder. See openDiskExport (live_transfer_windows.go) for
+// what is streamed in each state of the VM. The stream is a VHDX/VHD image and
 // ExportInfo.Format says so whatever format was requested.
 func liveExportVM(ctx context.Context, p *Provider, vm *hypervVM, requested vp.DiskFormat) (io.ReadCloser, *vp.ExportInfo, error) {
 	be, ok := p.live()
 	if !ok {
 		return nil, nil, fmt.Errorf("%w: hyperv export requires the live WMI backend", vp.ErrUnsupported)
 	}
-	if err := localFileOpError(be.remote, "exporting a VM disk", be.computerName); err != nil {
-		return nil, nil, err
-	}
-	fresh, err := be.getVM(vm.VMID)
-	if err != nil {
-		return nil, nil, err
-	}
-	if fresh.State != enabledStopped && fresh.State != enabledSaved {
-		return nil, nil, fmt.Errorf(
-			"%w: VM %q is not stopped (EnabledState %s); its disk is open for writing — stop the VM before exporting",
-			vp.ErrConflict, fresh.Name, fresh.StateRaw)
-	}
-	if len(fresh.Disks) == 0 {
-		return nil, nil, fmt.Errorf("%w: VM %q has no virtual disk to export", vp.ErrUnsupported, fresh.Name)
-	}
-	diskPath := fresh.Disks[0].Path
-	f, err := os.Open(diskPath)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil, nil, fmt.Errorf("%w: disk %q not found on this host", vp.ErrNotFound, diskPath)
-		}
-		return nil, nil, fmt.Errorf("hyperv: open disk %q for export: %w", diskPath, err)
-	}
-	st, err := f.Stat()
-	if err != nil {
-		_ = f.Close()
-		return nil, nil, fmt.Errorf("hyperv: stat disk %q: %w", diskPath, err)
-	}
 	_ = requested // the stream is the native image; see the function comment
-	return f, &vp.ExportInfo{
-		Format:     fresh.Disks[0].Format,
-		SizeBytes:  st.Size(),
+	rc, fresh, format, size, err := be.openDiskExport(ctx, vm.VMID, 0)
+	if err != nil {
+		return nil, nil, err
+	}
+	return rc, &vp.ExportInfo{
+		Format:     format,
+		SizeBytes:  size,
 		DiskCount:  len(fresh.Disks),
 		SourceVMID: fresh.VMID,
 		GuestOS:    fresh.GuestOS,

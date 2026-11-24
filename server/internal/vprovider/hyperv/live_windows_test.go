@@ -104,9 +104,9 @@ func TestHyperVLiveRO_HealthAndHosts(t *testing.T) {
 		t.Fatalf("HealthCheck = %+v, %v; want healthy with a version", h, err)
 	}
 	t.Logf("health: %s", h.Version)
-	if !p.Capabilities().Has(vp.CapCreateVM) || p.Capabilities().Has(vp.CapMetrics) ||
+	if !p.Capabilities().Has(vp.CapCreateVM|vp.CapMetrics) ||
 		p.Capabilities().Has(vp.CapClone) || p.Capabilities().Has(vp.CapMigrate) {
-		t.Errorf("live caps = %b: want create, without metrics/clone/migrate", p.Capabilities())
+		t.Errorf("live caps = %b: want create and metrics, without clone/migrate", p.Capabilities())
 	}
 	hosts, err := p.ListHosts(ctx)
 	if err != nil || len(hosts) != 1 {
@@ -619,18 +619,24 @@ type proof struct {
 	before map[string]vp.VM
 }
 
-func liveWrite(t *testing.T) *proof {
+func liveWrite(t *testing.T, opts ...Option) *proof {
 	t.Helper()
 	if os.Getenv(envLiveWrite) != "1" {
 		t.Skipf("set %s=1 to run the MUTATING live Hyper-V tests (they create and delete a VM named unihv-proof-<timestamp>)", envLiveWrite)
 	}
 	prefix := fmt.Sprintf("unihv-proof-%d", time.Now().Unix())
-	dir, err := os.MkdirTemp("", prefix+"-")
+	// Test storage goes to D:\ when the host has one (the system drive may be short
+	// of space), else to the temp directory. The directory is removed afterwards.
+	base := ""
+	if st, err := os.Stat(`D:\`); err == nil && st.IsDir() {
+		base = `D:\`
+	}
+	dir, err := os.MkdirTemp(base, prefix+"-")
 	if err != nil {
 		t.Fatalf("temp storage dir: %v", err)
 	}
 	pr := &proof{t: t, prefix: prefix, dir: dir, before: map[string]vp.VM{}}
-	pr.p = liveConnect(t, WithStorageRoots(dir))
+	pr.p = liveConnect(t, append([]Option{WithStorageRoots(dir)}, opts...)...)
 	vms, err := pr.p.ListVMs(context.Background(), vp.ListOptions{})
 	if err != nil {
 		t.Fatalf("ListVMs: %v", err)
@@ -811,7 +817,7 @@ func TestHyperVLiveWRITE_Lifecycle(t *testing.T) {
 
 	// --- create ---
 	task, err := p.CreateVM(ctx, vp.VMSpec{
-		Name: name, VCPUs: 1, MemoryMB: 1024, Firmware: vp.FirmwareUEFI,
+		Name: name, VCPUs: 1, MemoryMB: 256, Firmware: vp.FirmwareUEFI,
 		Disks: []vp.DiskSpec{{CapacityGB: 1, StorageID: pr.dir}},
 		NICs:  []vp.NICSpec{{NetworkID: swID, MAC: "00:15:5d:fe:fe:01"}},
 	})
@@ -830,7 +836,7 @@ func TestHyperVLiveWRITE_Lifecycle(t *testing.T) {
 
 	// --- read back ---
 	vm := pr.own(vmID, "reading back")
-	if vm.Name != name || vm.State != vp.StateStopped || vm.VCPUs != 1 || vm.MemoryMB != 1024 || vm.Firmware != vp.FirmwareUEFI {
+	if vm.Name != name || vm.State != vp.StateStopped || vm.VCPUs != 1 || vm.MemoryMB != 256 || vm.Firmware != vp.FirmwareUEFI {
 		t.Fatalf("created VM read back as %+v", vm)
 	}
 	if len(vm.Disks) != 1 || len(vm.NICs) != 1 {
@@ -888,7 +894,7 @@ func TestHyperVLiveWRITE_Lifecycle(t *testing.T) {
 
 	// --- reconfigure (VM is off) ---
 	pr.own(vmID, "reconfigure")
-	cpus, mem := 2, int64(2048)
+	cpus, mem := 2, int64(512) // the host has little free memory: keep the proof VM small
 	if _, err := p.ReconfigureVM(ctx, vmID, vp.VMReconfigureSpec{
 		VCPUs: &cpus, MemoryMB: &mem,
 		AddDisks: []vp.DiskSpec{{CapacityGB: 1, StorageID: pr.dir}},
@@ -897,8 +903,8 @@ func TestHyperVLiveWRITE_Lifecycle(t *testing.T) {
 		t.Fatalf("ReconfigureVM: %v", err)
 	}
 	vm = pr.own(vmID, "reading back the reconfigure")
-	if vm.VCPUs != 2 || vm.MemoryMB != 2048 || len(vm.Disks) != 2 || len(vm.NICs) != 2 {
-		t.Fatalf("after reconfigure: vcpu=%d mem=%d disks=%d nics=%d, want 2/2048/2/2", vm.VCPUs, vm.MemoryMB, len(vm.Disks), len(vm.NICs))
+	if vm.VCPUs != 2 || vm.MemoryMB != 512 || len(vm.Disks) != 2 || len(vm.NICs) != 2 {
+		t.Fatalf("after reconfigure: vcpu=%d mem=%d disks=%d nics=%d, want 2/512/2/2", vm.VCPUs, vm.MemoryMB, len(vm.Disks), len(vm.NICs))
 	}
 	disk1 := vm.Disks[1].Path
 	if strings.EqualFold(disk1, disk0) || !fileExists(disk1) {
@@ -1137,6 +1143,11 @@ func TestHyperVLiveWRITE_Lifecycle(t *testing.T) {
 	}
 
 	// --- export of the stopped VM streams the real disk ---
+	// Right after the checkpoints were deleted the attached image can still be the
+	// differencing disk being merged; an export is refused until it is one file again.
+	for i := 0; i < 120 && winExt(pr.own(vmID, "waiting for the merge").Disks[0].Path) == ".avhdx"; i++ {
+		time.Sleep(500 * time.Millisecond)
+	}
 	rc, info, err := p.ExportVM(ctx, vmID, vp.DiskVHDX)
 	if err != nil {
 		t.Errorf("ExportVM(stopped): %v", err)

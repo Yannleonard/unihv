@@ -138,6 +138,13 @@ type hypervVM struct {
 	// (SnapshotsKnown); otherwise the Provider asks the backend.
 	Snapshots      int
 	SnapshotsKnown bool
+
+	// Read back by the live backend (zero on the simulator):
+	// Opts are the hardware options as the VM really has them, Meta the labels and
+	// template marker stored in its Notes, Mem its memory configuration.
+	Opts hwOptions
+	Meta vmMeta
+	Mem  memConfig
 }
 
 // hypervDisk subsets a VHDX/VHD virtual hard disk attached via a synthetic SCSI/IDE
@@ -149,6 +156,12 @@ type hypervDisk struct {
 	StorageID string // owning CSV / SMB share id -> StorageID
 	Format    vp.DiskFormat
 	SizeBytes int64 // MaxInternalSize
+
+	// Live backend only: the controller kind ("scsi" | "ide") and the WMI paths of
+	// the drive slot and of the image inserted in it.
+	Bus       string
+	DrivePath string
+	MediaPath string
 }
 
 // hypervNIC subsets a synthetic network adapter (Msvm_SyntheticEthernetPortSettingData)
@@ -158,6 +171,13 @@ type hypervNIC struct {
 	MAC       string // Address
 	SwitchID  string // connected Msvm_VirtualEthernetSwitch -> NetworkID
 	Connected bool
+
+	// Live backend only.
+	VLAN      int    // access VLAN id (0 = untagged)
+	StaticMAC bool   // the address is static rather than assigned by Hyper-V
+	GUID      string // the adapter's own id (last part of its InstanceID)
+	PortPath  string // WMI path of the adapter setting
+	ConnPath  string // WMI path of its switch connection ("" when it has none)
 }
 
 // hypervHost subsets the host role of Msvm_ComputerSystem (the Hyper-V server itself)
@@ -237,6 +257,7 @@ func (p *Provider) normalizeVM(vm *hypervVM) vp.VM {
 			CapacityGB: float64(d.SizeBytes) / bytesPerGB,
 			StorageID:  d.StorageID,
 			Path:       d.Path,
+			Bus:        d.Bus,
 		})
 	}
 	for _, n := range vm.NICs {
@@ -246,6 +267,7 @@ func (p *Provider) normalizeVM(vm *hypervVM) vp.VM {
 			NetworkID: n.SwitchID,
 			Model:     "synthetic", // Hyper-V synthetic network adapter
 			Connected: n.Connected,
+			VLAN:      n.VLAN,
 		})
 	}
 	if vm.StateRaw != "" {

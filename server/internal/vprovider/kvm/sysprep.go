@@ -16,9 +16,6 @@ package kvm
 
 import (
 	"fmt"
-	"os"
-	"os/exec"
-	"path/filepath"
 	"strings"
 
 	vp "github.com/gtek-it/castor/server/internal/vprovider"
@@ -96,62 +93,3 @@ func renderAutounattendXML(s *vp.SysprepSpec) string {
 	return sb.String()
 }
 
-// buildSysprepISO renders autounattend.xml for s and packs it into a 'sysprep'
-// ISO9660 image via `xorriso -as mkisofs`, written into the storage pool's target
-// directory so libvirt can use it as a domain cdrom <source>. Returns the absolute
-// path of the seed ISO. LIVE backend only (writes a file + runs xorriso). Mirrors
-// buildSeedISO (cloudinit.go).
-//
-// poolName selects where the ISO lands (defaults to "default"); the file is named
-// after the domain so it is easy to correlate and clean up.
-func (b *liveBackend) buildSysprepISO(domName, poolName string, s *vp.SysprepSpec) (string, error) {
-	if s == nil {
-		return "", nil
-	}
-	xorriso, err := exec.LookPath("xorriso")
-	if err != nil {
-		return "", fmt.Errorf("kvm: sysprep needs xorriso to build the autounattend seed ISO: %w", err)
-	}
-	if poolName == "" {
-		poolName = "default"
-	}
-	dir, err := b.poolTargetDir(poolName)
-	if err != nil {
-		return "", err
-	}
-
-	base := sanitizeFileToken(domName)
-	answer := renderAutounattendXML(s)
-
-	stage, err := os.MkdirTemp("", "unihv-sysprep-*")
-	if err != nil {
-		return "", err
-	}
-	defer os.RemoveAll(stage)
-
-	// Windows Setup looks for autounattend.xml in the ROOT of removable media.
-	if err := os.WriteFile(filepath.Join(stage, "autounattend.xml"), []byte(answer), 0o600); err != nil {
-		return "", err
-	}
-
-	seedPath := filepath.Join(dir, base+"-sysprep.iso")
-	// The volume id 'sysprep' is a convention so the ISO is easy to identify; Windows
-	// finds autounattend.xml by filename regardless of the label.
-	args := []string{"-as", "mkisofs", "-output", seedPath, "-volid", "sysprep", "-joliet", "-rock", "autounattend.xml"}
-	cmd := exec.Command(xorriso, args...)
-	cmd.Dir = stage
-	if out, err := cmd.CombinedOutput(); err != nil {
-		return "", fmt.Errorf("kvm: xorriso sysprep build failed: %v: %s", err, strings.TrimSpace(string(out)))
-	}
-
-	// Refresh the pool so libvirt sees the new file as a volume (best-effort).
-	if pool, perr := b.poolHandle(poolName); perr == nil {
-		b.mu.RLock()
-		l := b.l
-		b.mu.RUnlock()
-		if l != nil {
-			_ = l.StoragePoolRefresh(pool, 0)
-		}
-	}
-	return seedPath, nil
-}

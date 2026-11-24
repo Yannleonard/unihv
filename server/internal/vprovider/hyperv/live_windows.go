@@ -15,7 +15,12 @@
 //	live_windows.go      connection, the COM worker thread, WMI helpers, inventory
 //	live_ops_windows.go  VM lifecycle, power, reconfigure, checkpoints
 //	live_ext_windows.go  console, virtual switches, storage (VHD/ISO), export
-//	wmi_logic.go         every decision that needs no COM (no build tag, unit-tested)
+//	live_obs_windows.go  metrics, guest information, WMI event stream, maintenance state
+//	live_hw_windows.go   hardware options: read-back and apply (labels, templates)
+//	live_devices_windows.go   hot-plug, disk resize, storage migration, clone (unproven)
+//	live_transfer_windows.go  disk export / import
+//	wmi_logic.go, hw_logic.go, obs_logic.go
+//	                     every decision that needs no COM (no build tag, unit-tested)
 //
 // Rules the code follows:
 //   - Every WMI method is invoked through ExecMethod_ so its ReturnValue and out
@@ -34,6 +39,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	ole "github.com/go-ole/go-ole"
@@ -42,12 +48,21 @@ import (
 	vp "github.com/gtek-it/castor/server/internal/vprovider"
 )
 
-// liveFullCaps is the live (Windows) capability set: the core FullCaps PLUS the
-// extension bits (console / network write / storage write) that only the real WMI
-// backend implements. Metrics, Clone and Migrate are simulator-only today (no WMI
-// collector, no Export+Import clone, no Move-VM), so the live set does not advertise
-// them and the Provider returns ErrUnsupported for them on a live host.
-const liveFullCaps = (FullCaps &^ (vp.CapMetrics | vp.CapClone | vp.CapMigrate)) | vp.CapConsole | vp.CapNetworkWrite | vp.CapStorageWrite
+// liveFullCaps is the live (Windows) capability set: what the real WMI backend
+// implements AND a test has proven against a real Hyper-V host. Beyond the core set
+// that is the console endpoint, virtual-switch and storage writes, real metrics, guest
+// information through the integration services and the recorded maintenance state.
+// Migration to another host is not implemented (CapMigrate is never advertised).
+const liveFullCaps = (FullCaps &^ (vp.CapClone | vp.CapMigrate)) | vp.CapConsole | vp.CapNetworkWrite | vp.CapStorageWrite |
+	vp.CapGuestAgent | vp.CapMaintenance
+
+// liveUnprovenCaps are the capabilities whose code is written and unit-tested but
+// whose on-host test (TestHyperVLiveWRITE_*) has NOT been run on a real host yet.
+// They are not advertised by default: a provider gets them, together with label /
+// hardware-option writes, only when built with WithUnprovenWrites. Move a bit to
+// liveFullCaps once its on-host test has passed.
+const liveUnprovenCaps = vp.CapClone | vp.CapHotPlug | vp.CapDiskResize | vp.CapTemplates | vp.CapResourceControl |
+	vp.CapStorageMigrate | vp.CapDiskImport | vp.CapDiskExport
 
 // virtNamespace is the official Hyper-V management WMI namespace; cimNamespace is the
 // general Windows one (host CPU / memory / disk capacity, file existence checks).
@@ -175,6 +190,12 @@ type liveBackend struct {
 
 	// extraRoots are the additional storage directories configured on the Provider.
 	extraRoots []string
+
+	// unproven enables the write paths whose on-host tests have not been run yet
+	// (see liveUnprovenCaps).
+	unproven bool
+	// maintenance is the recorded maintenance state of the host (see EnterMaintenance).
+	maintenance atomic.Bool
 }
 
 // NewLive constructs a Provider backed by a live Hyper-V host via direct COM/WMI on
@@ -201,6 +222,10 @@ func NewLiveRemote(id, computerName, username, password string, opts ...Option) 
 	opts = append([]Option{WithCaps(liveFullCaps)}, opts...)
 	opts = append(opts, WithBackend(be))
 	p := New(id, opts...)
+	if p.unprovenWrites {
+		p.caps |= liveUnprovenCaps
+		be.unproven = true
+	}
 	be.extraRoots = append(be.extraRoots, p.storageRoots...)
 	for _, d := range strings.Split(os.Getenv("UNIHV_HYPERV_STORAGE_PATHS"), ";") {
 		if strings.TrimSpace(d) != "" {
@@ -526,6 +551,13 @@ func (c *wmiConn) instanceText(spec wmiInstance) (string, error) {
 		}
 		inst = d
 	}
+	if inst == nil && spec.FromDefault {
+		d, err := c.first("SELECT * FROM " + spec.Class + " WHERE InstanceID LIKE '%Default'")
+		if err != nil {
+			return "", err
+		}
+		inst = d
+	}
 	if inst == nil {
 		s, err := c.spawn(spec.Class)
 		if err != nil {
@@ -805,7 +837,7 @@ func (l *liveBackend) hostID() string { return l.hostName }
 // (Win32_ComputerSystem / Win32_OperatingSystem); when that namespace cannot be read
 // they stay 0 rather than being guessed.
 func (l *liveBackend) listHosts() []*hypervHost {
-	h := &hypervHost{HostID: l.hostID(), Name: l.hostName, NodeState: "Up", Version: l.ver}
+	h := &hypervHost{HostID: l.hostID(), Name: l.hostName, NodeState: "Up", Version: l.ver, InMaintenance: l.maintenance.Load()}
 	err := l.run(func(c *wmiConn) error {
 		if c.cim == nil {
 			return nil
@@ -925,62 +957,98 @@ func (c *wmiConn) loadVM(o *ole.IDispatch, hostID string) (*hypervVM, error) {
 	if ct := prop(vssd, "CreationTime"); ct != "" {
 		vm.Created = parseCIMDate(ct)
 	}
+	opts, bootPaths, bootCodes := readSystemOptions(vssd, vm.Generation)
+	notesText, meta := decodeNotes(strings.Join(propStrings(vssd, "Notes"), "\n"))
+	opts.Notes, vm.Meta = &notesText, meta
 	vssd.Release()
 	if vssdPath == "" {
 		return fail(errors.New("settings object has no path"))
 	}
 
-	procs, err := c.children(vssdPath, "Msvm_ProcessorSettingData")
+	// Every component setting of the VM in ONE query (six separate ones cost twice
+	// as much), sorted by class.
+	all, err := c.query(fmt.Sprintf(
+		"ASSOCIATORS OF {%s} WHERE AssocClass=Msvm_VirtualSystemSettingDataComponent", vssdPath))
 	if err != nil {
 		return fail(err)
 	}
+	defer releaseAll(all)
+	var procs, mems, rasds, disks, eps, nics []*ole.IDispatch
+	for _, s := range all {
+		switch objClass(s) {
+		case "Msvm_ProcessorSettingData":
+			procs = append(procs, s)
+		case "Msvm_MemorySettingData":
+			mems = append(mems, s)
+		case classRASD:
+			rasds = append(rasds, s)
+		case classSASD:
+			disks = append(disks, s)
+		case classEPASD:
+			eps = append(eps, s)
+		case classSEPSD:
+			nics = append(nics, s)
+		}
+	}
+	if len(procs) == 0 || len(mems) == 0 {
+		return fail(errors.New("the processor / memory settings were not returned"))
+	}
+
 	for _, p := range procs {
 		vm.VCPUs = int(propInt(p, "VirtualQuantity"))
+		readProcessorOptions(p, &opts)
 	}
-	releaseAll(procs)
 
-	mems, err := c.children(vssdPath, "Msvm_MemorySettingData")
-	if err != nil {
-		return fail(err)
-	}
 	for _, m := range mems {
 		vm.MemoryMB = propInt(m, "VirtualQuantity")
+		vm.Mem = readMemoryOptions(m, &opts)
 	}
-	releaseAll(mems)
 
-	disks, err := c.children(vssdPath, classSASD)
-	if err != nil {
-		return fail(err)
+	// Controllers and drive slots: they give each disk its bus and are what the boot
+	// entries of a generation-2 VM point at.
+	type slot struct{ subType, parent, path string }
+	slots := map[string]slot{}
+	for _, r := range rasds {
+		slots[strings.ToLower(prop(r, "InstanceID"))] = slot{prop(r, "ResourceSubType"), prop(r, "Parent"), objPath(r)}
 	}
+
 	for _, d := range disks {
 		hr := propStrings(d, "HostResource")
 		if len(hr) == 0 || strings.TrimSpace(hr[0]) == "" || !diskExtensions[winExt(hr[0])] {
 			continue // empty drive or ISO media
 		}
 		idx := len(vm.Disks)
-		disk := hypervDisk{Index: idx, Label: fmt.Sprintf("Hard Drive %d", idx), Path: hr[0], Format: vp.DiskVHDX}
+		disk := hypervDisk{Index: idx, Label: fmt.Sprintf("Hard Drive %d", idx), Path: hr[0], Format: vp.DiskVHDX,
+			MediaPath: objPath(d)}
 		if winExt(hr[0]) == ".vhd" {
 			disk.Format = vp.DiskVHD
+		}
+		if drive, ok := slots[strings.ToLower(wmiPathKey(prop(d, "Parent"), "InstanceID"))]; ok {
+			disk.DrivePath = drive.path
+			if ctrl, ok := slots[strings.ToLower(wmiPathKey(drive.parent, "InstanceID"))]; ok {
+				switch ctrl.subType {
+				case subTypeSCSIController:
+					disk.Bus = "scsi"
+				case subTypeIDEController:
+					disk.Bus = "ide"
+				}
+			}
 		}
 		// Virtual size from the image itself; 0 when it cannot be read.
 		disk.SizeBytes, _ = c.vhdMaxSize(hr[0])
 		vm.Disks = append(vm.Disks, disk)
 	}
-	releaseAll(disks)
 
 	// NICs: the adapters, then their connections (which carry the switch).
 	type conn struct {
-		sw string
-		on bool
+		sw   string
+		on   bool
+		path string
 	}
 	conns := map[string]conn{}
-	eps, err := c.children(vssdPath, classEPASD)
-	if err != nil {
-		return fail(err)
-	}
 	for _, e := range eps {
 		port := strings.ToLower(wmiPathKey(prop(e, "Parent"), "InstanceID"))
-		cn := conn{on: propInt(e, "EnabledState") == 2}
+		cn := conn{on: propInt(e, "EnabledState") == 2, path: objPath(e)}
 		if hr := propStrings(e, "HostResource"); len(hr) > 0 {
 			cn.sw = wmiPathKey(hr[0], "Name")
 		}
@@ -988,21 +1056,80 @@ func (c *wmiConn) loadVM(o *ole.IDispatch, hostID string) (*hypervVM, error) {
 			conns[port] = cn
 		}
 	}
-	releaseAll(eps)
-	nics, err := c.children(vssdPath, classSEPSD)
-	if err != nil {
-		return fail(err)
-	}
 	for _, n := range nics {
-		cn := conns[strings.ToLower(prop(n, "InstanceID"))]
+		id := prop(n, "InstanceID")
+		cn := conns[strings.ToLower(id)]
+		guid := id
+		if i := strings.LastIndex(guid, `\`); i >= 0 {
+			guid = guid[i+1:]
+		}
 		vm.NICs = append(vm.NICs, hypervNIC{
 			Index:     len(vm.NICs),
 			MAC:       macFromWMI(prop(n, "Address")),
 			SwitchID:  cn.sw,
 			Connected: cn.sw != "" && cn.on,
+			StaticMAC: propBool(n, "StaticMacAddress"),
+			GUID:      guid,
+			PortPath:  objPath(n),
+			ConnPath:  cn.path,
 		})
 	}
-	releaseAll(nics)
+	if len(vm.NICs) > 0 {
+		if err := c.readNICOptions(vm, &opts); err != nil {
+			return fail(err)
+		}
+	}
+
+	// Boot order.
+	if vm.Generation == 2 {
+		var entries []bootEntry
+		for _, p := range bootPaths {
+			class, dev := bootEntryDevice(wmiPathKey(p, "InstanceID"))
+			e := bootEntry{Path: p, Kind: class}
+			if class == "drive" {
+				e.Kind = "disk"
+				if s, ok := slots[strings.ToLower(dev)]; ok && s.subType == subTypeDVDDrive {
+					e.Kind = "dvd"
+				}
+			}
+			entries = append(entries, e)
+		}
+		opts.BootOrder = bootKindOrder(entries)
+	} else {
+		opts.BootOrder = gen1BootKinds(bootCodes)
+	}
+
+	// vTPM (generation 2 only).
+	if vm.Generation == 2 {
+		sec, err := c.first(fmt.Sprintf("SELECT TpmEnabled FROM Msvm_SecuritySettingData WHERE InstanceID='%s'",
+			wqlEscape("Microsoft:"+vmID+`\`+securitySettingID)))
+		if err != nil {
+			return fail(err)
+		}
+		if sec != nil {
+			tpm := propBool(sec, "TpmEnabled")
+			opts.TPM = &tpm
+			sec.Release()
+		}
+	}
+
+	vm.Opts = opts
+	vm.Labels = surfacedLabels(vm)
+
+	// Guest-reported data (running VMs only): operating system and addresses. Absent
+	// when the guest does not report; never guessed.
+	if vm.State == enabledRunning {
+		if kvp, _, err := c.guestKVP(vmID); err == nil {
+			vm.GuestOS = strings.TrimSpace(kvp["OSName"])
+		}
+		var ports []string
+		for _, n := range vm.NICs {
+			ports = append(ports, n.PortPath)
+		}
+		if ips, err := c.guestAdapterIPs(ports); err == nil {
+			vm.GuestIPs = guestIPs(ips)
+		}
+	}
 
 	snaps, err := c.vmSnapshots(objPath(o))
 	if err != nil {

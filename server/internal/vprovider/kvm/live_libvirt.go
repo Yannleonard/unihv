@@ -36,7 +36,6 @@ import (
 	"io"
 	"net"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -55,6 +54,25 @@ type liveBackend struct {
 	driverURI string
 	// virtType is the <domain type='...'> this driver accepts ("kvm", or "test").
 	virtType string
+	// virtNote is a human-readable caveat about virtType (e.g. no KVM acceleration),
+	// surfaced by HealthCheck / ListHosts / HostDetails.
+	virtNote string
+	// es / cfg are the parsed endpoint and the resolved connection options.
+	es  endpointSpec
+	cfg LiveConfig
+	// vncListen is the listen address rendered into new domains' <graphics>.
+	vncListen string
+
+	// closedCh is closed by close(); kick wakes the connection supervisor; gen counts
+	// connections (it changes on every reconnect).
+	closed   bool
+	closedCh chan struct{}
+	kick     chan struct{}
+	gen      int
+
+	// capsMu guards the cached domain capabilities (per machine type).
+	capsMu    sync.Mutex
+	capsCache map[string]*domCaps
 
 	mu      sync.RWMutex
 	l       *libvirt.Libvirt
@@ -72,7 +90,9 @@ type liveBackend struct {
 
 // NewLive constructs a Provider backed by a REAL libvirt connection at endpoint.
 // endpoint is a unix socket path (default /var/run/libvirt/libvirt-sock when
-// empty) or a "host:port" / "tcp://host:port" for libvirt's TCP transport.
+// empty), "tcp://host:port" for libvirt's plain TCP transport, or
+// "tls://host:16514" for its TLS transport (see LiveConfig / parseEndpointSpec for
+// the options).
 func NewLive(endpoint string) (*Provider, error) {
 	return NewLiveWithID("kvm-live", endpoint)
 }
@@ -81,67 +101,80 @@ func NewLive(endpoint string) (*Provider, error) {
 // management layer can key the registry by the connection id (multiple libvirt
 // endpoints then coexist without colliding on a fixed id).
 func NewLiveWithID(id, endpoint string) (*Provider, error) {
-	be, err := newLiveBackend(endpoint)
+	return NewLiveWithConfig(id, LiveConfig{Endpoint: endpoint})
+}
+
+// NewLiveWithConfig is NewLiveWithID with explicit connection options (TLS
+// material, virt type, console listen address).
+func NewLiveWithConfig(id string, cfg LiveConfig) (*Provider, error) {
+	be, err := newLiveBackendCfg(cfg)
 	if err != nil {
 		return nil, err
 	}
-	// The live backend additionally services the extension contract (console,
-	// network write, storage/ISO write) against the real libvirt API, so the
-	// live provider advertises those capability bits on top of FullCaps. The
-	// sim-backed kvm.New keeps plain FullCaps (no extBackend behind it).
-	return New(id, WithBackend(be), WithCaps(LiveCaps)), nil
+	// The live backend additionally services the extension contracts against the
+	// real libvirt API, so the live provider advertises those capability bits on top
+	// of FullCaps. The sim-backed kvm.New keeps plain FullCaps (no extBackend).
+	caps := LiveCaps
+	// Host-to-host migration is implemented but not validated against a second host:
+	// it is only reachable when the operator opts in explicitly.
+	if v := os.Getenv("UNIHV_KVM_ENABLE_HOST_MIGRATE"); v == "1" || strings.EqualFold(v, "true") {
+		caps |= vp.CapHostMigrate
+	}
+	return New(id, WithBackend(be), WithCaps(caps)), nil
 }
 
 // LiveCaps is FullCaps plus the extension capability bits the REAL libvirt backend
-// fulfils: graphical console (<graphics> in domain XML), virtual-network write
-// (NetworkDefineXML/Create/Destroy/Undefine), storage/ISO write (StorageVol*) and
-// hot-plug device management (DomainAttach/Detach/UpdateDeviceFlags, LIVE|CONFIG).
+// fulfils (each one is exercised by a test against libvirt's test driver and/or a
+// real qemu driver).
 //
 // CapMigrate is REMOVED: a live KVM provider is ONE libvirt connection to ONE
 // host, so there is no second node to migrate to. Advertising it made MigrateVM
-// (and host evacuation) report success while the VM never moved.
+// (and host evacuation) report success while the VM never moved. CapHostMigrate
+// (migration to another libvirt host by URI) is implemented but NOT advertised:
+// it has not been validated end to end against a second host.
 const LiveCaps = (FullCaps &^ vp.CapMigrate) | vp.CapConsole | vp.CapNetworkWrite | vp.CapStorageWrite | vp.CapHotPlug |
 	vp.CapGuestAgent | vp.CapDiskResize | vp.CapResourceControl | vp.CapDiskQoS | vp.CapStorageMigrate |
-	vp.CapDiskImport
+	vp.CapDiskImport | liveExtraCaps
 
-// newLiveBackend dials libvirt and runs the RPC handshake (the official
-// New(conn)+Connect() sequence).
+// newLiveBackend dials libvirt and runs the RPC handshake.
 func newLiveBackend(endpoint string) (*liveBackend, error) {
-	// "<transport>#<driver uri>" opens a specific libvirt driver on the connection,
-	// e.g. "tcp://host:16509#test:///default" for libvirt's test driver.
-	driverURI := ""
-	if i := strings.Index(endpoint, "#"); i >= 0 {
-		driverURI = strings.TrimSpace(endpoint[i+1:])
-		endpoint = endpoint[:i]
-	}
-	network, addr := parseEndpoint(endpoint)
-	conn, err := net.DialTimeout(network, addr, 15*time.Second)
+	return newLiveBackendCfg(LiveConfig{Endpoint: endpoint})
+}
+
+// newLiveBackendCfg dials libvirt, runs the RPC handshake, detects the virt type
+// and starts the connection supervisor (keepalive + automatic reconnect).
+func newLiveBackendCfg(cfg LiveConfig) (*liveBackend, error) {
+	es, err := cfg.resolve()
 	if err != nil {
-		return nil, fmt.Errorf("kvm: dial libvirt %s://%s: %w", network, addr, err)
-	}
-	l := libvirt.New(conn)
-	virtType := "kvm"
-	connect := l.Connect
-	if driverURI != "" {
-		connect = func() error { return l.ConnectToURI(libvirt.ConnectURI(driverURI)) }
-		if strings.HasPrefix(driverURI, "test:") {
-			virtType = "test"
-		}
-	}
-	if err := connect(); err != nil {
-		_ = conn.Close()
-		return nil, fmt.Errorf("kvm: libvirt Connect handshake: %w", err)
+		return nil, err
 	}
 	be := &liveBackend{
-		endpoint:    endpoint,
-		driverURI:   driverURI,
-		virtType:    virtType,
-		l:           l,
-		conn:        conn,
-		healthOK:    true,
+		endpoint:    cfg.Endpoint,
+		driverURI:   es.driverURI,
+		es:          es,
+		cfg:         cfg,
+		closedCh:    make(chan struct{}),
+		kick:        make(chan struct{}, 1),
+		capsCache:   map[string]*domCaps{},
 		domHandles:  map[string]libvirt.Domain{},
 		poolHandles: map[string]libvirt.StoragePool{},
 		netHandles:  map[string]libvirt.Network{},
+	}
+	if err := be.connectOnce(); err != nil {
+		return nil, err
+	}
+	l := be.l
+	be.virtType, be.virtNote = detectVirtType(l, es.driverURI, cfg.VirtType)
+	// Console listen address: explicit, else loopback when libvirt is local to this
+	// process (the console proxy runs next to it), else all interfaces (the proxy
+	// reaches the hypervisor over the network; the console is password protected).
+	be.vncListen = cfg.VNCListen
+	if be.vncListen == "" {
+		if isLoopbackHost(es.host()) {
+			be.vncListen = "127.0.0.1"
+		} else {
+			be.vncListen = "0.0.0.0"
+		}
 	}
 	// Cache version + hostname (the logical node id).
 	if v, err := l.ConnectGetLibVersion(); err == nil {
@@ -153,6 +186,7 @@ func newLiveBackend(endpoint string) (*liveBackend, error) {
 	if be.nodeID == "" {
 		be.nodeID = "kvm-host"
 	}
+	go be.supervise()
 	return be, nil
 }
 
@@ -160,15 +194,11 @@ func newLiveBackend(endpoint string) (*liveBackend, error) {
 // console host (so guacd dials a host it can actually reach). Returns "" for unix
 // sockets / local connections (the caller then uses loopback/nodeID).
 func endpointHost(endpoint string) string {
-	network, addr := parseEndpoint(endpoint)
-	if network != "tcp" {
+	es, err := parseEndpointSpec(endpoint)
+	if err != nil || es.transport == "unix" {
 		return "" // unix socket: VNC is local to the libvirt host
 	}
-	host := addr
-	if i := strings.LastIndex(addr, ":"); i >= 0 {
-		host = addr[:i]
-	}
-	host = strings.TrimSpace(host)
+	host := es.host()
 	if host == "" || host == "127.0.0.1" || host == "localhost" {
 		return ""
 	}
@@ -176,23 +206,13 @@ func endpointHost(endpoint string) string {
 }
 
 // parseEndpoint maps an endpoint string to a net.Dial (network, address) pair.
-// "" or an absolute path -> unix socket; "tcp://h:p" or "h:p" -> tcp.
+// "" or an absolute path -> unix socket; "tcp://h:p", "tls://h:p" or "h:p" -> tcp.
 func parseEndpoint(endpoint string) (network, addr string) {
-	endpoint = strings.TrimSpace(endpoint)
-	switch {
-	case endpoint == "":
-		return "unix", "/var/run/libvirt/libvirt-sock"
-	case strings.HasPrefix(endpoint, "unix://"):
-		return "unix", strings.TrimPrefix(endpoint, "unix://")
-	case strings.HasPrefix(endpoint, "tcp://"):
-		return "tcp", strings.TrimPrefix(endpoint, "tcp://")
-	case strings.HasPrefix(endpoint, "/"):
-		return "unix", endpoint
-	case strings.Contains(endpoint, ":"):
-		return "tcp", endpoint
-	default:
-		return "unix", endpoint
+	es, err := parseEndpointSpec(endpoint)
+	if err != nil || es.transport == "unix" {
+		return "unix", es.addr
 	}
+	return "tcp", es.addr
 }
 
 func formatLibVersion(v uint64) string {
@@ -204,17 +224,22 @@ func formatLibVersion(v uint64) string {
 }
 
 // fail records a transport error. A hard transport failure (connection-level)
-// marks the backend unhealthy; logical libvirt errors (ErrNoDomain, etc.) do not.
+// marks the backend unhealthy and wakes the supervisor, which probes the socket
+// and reconnects if it is dead; logical libvirt errors (ErrNoDomain, etc.) do not.
 func (b *liveBackend) fail(err error) {
 	if err == nil {
 		return
 	}
+	transport := isTransportError(err)
 	b.mu.Lock()
 	b.lastErr = err
-	if isTransportError(err) {
+	if transport {
 		b.healthOK = false
 	}
 	b.mu.Unlock()
+	if transport {
+		b.kickSupervisor()
+	}
 }
 
 // isTransportError reports a connection-level failure (not a logical libvirt
@@ -234,32 +259,45 @@ func (b *liveBackend) version() string {
 
 func (b *liveBackend) healthy() bool {
 	b.mu.RLock()
-	l := b.l
-	ok := b.healthOK
+	l, closed := b.l, b.closed
 	b.mu.RUnlock()
-	if !ok || l == nil {
+	if closed || l == nil || !l.IsConnected() {
+		b.kickSupervisor()
 		return false
 	}
-	// Active probe: a cheap RPC confirms the socket is still alive.
-	if _, err := l.ConnectGetLibVersion(); err != nil {
-		b.fail(err)
-		return false
-	}
-	return true
+	// Active probe: a cheap RPC, bounded in time, confirms the peer still answers
+	// (a dead peer is disconnected so the supervisor reconnects).
+	b.probe(l)
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return b.l == l && b.healthOK
+}
+
+// healthNote is a caveat surfaced next to the version (e.g. no KVM acceleration).
+func (b *liveBackend) healthNote() string {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return b.virtNote
 }
 
 func (b *liveBackend) close() error {
 	b.mu.Lock()
+	if b.closed {
+		b.mu.Unlock()
+		return nil
+	}
+	b.closed = true
+	close(b.closedCh)
 	l, conn := b.l, b.conn
 	b.l, b.conn = nil, nil
 	b.healthOK = false
 	b.mu.Unlock()
-	if l != nil {
+	if l != nil && l.IsConnected() {
 		_ = l.Disconnect()
 	}
 	if conn != nil {
 		// Disconnect already closes the socket; a second close is not an error.
-		if err := conn.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+		if err := conn.Close(); err != nil && !errors.Is(err, net.ErrClosed) && !strings.Contains(err.Error(), "use of closed") {
 			return err
 		}
 	}
@@ -269,21 +307,31 @@ func (b *liveBackend) close() error {
 // --- inventory ---
 
 func (b *liveBackend) listNodes() []*libvirtNode {
+	out, _ := b.listNodesE()
+	return out
+}
+
+// listNodesE is listNodes with the failure reported instead of an empty list.
+func (b *liveBackend) listNodesE() ([]*libvirtNode, error) {
+	l, err := b.lv()
+	if err != nil {
+		return nil, err
+	}
 	b.mu.RLock()
-	l := b.l
 	nodeID := b.nodeID
 	ver := b.ver
+	note := b.virtNote
 	b.mu.RUnlock()
-	if l == nil {
-		return nil
-	}
 	// NodeGetInfo: memory in KiB, cpus, mhz. KVM has one logical host == hostname.
 	_, memKiB, cpus, mhz, _, _, _, _, err := l.NodeGetInfo()
 	if err != nil {
 		b.fail(err)
-		return nil
+		return nil, mapLibvirtErr(err)
 	}
-	return []*libvirtNode{{
+	if note != "" {
+		ver += " (qemu TCG: no KVM acceleration)"
+	}
+	n := &libvirtNode{
 		ID:       nodeID,
 		Name:     nodeID,
 		Online:   true,
@@ -291,7 +339,35 @@ func (b *liveBackend) listNodes() []*libvirtNode {
 		MHz:      int(mhz),
 		MemoryKB: int64(memKiB),
 		Version:  ver,
-	}}
+	}
+	n.UsedKB = b.nodeUsedKiB(l)
+	return []*libvirtNode{n}, nil
+}
+
+// nodeUsedKiB returns the host's used memory (total - free - buffers - cached), 0
+// when the driver does not report it.
+func (b *liveBackend) nodeUsedKiB(l *libvirt.Libvirt) int64 {
+	params, _, err := l.NodeGetMemoryStats(0, int32(libvirt.NodeMemoryStatsAllCells), 0)
+	if err != nil {
+		return 0
+	}
+	var total, free, buffers, cached uint64
+	for _, p := range params {
+		switch p.Field {
+		case "total":
+			total = p.Value
+		case "free":
+			free = p.Value
+		case "buffers":
+			buffers = p.Value
+		case "cached":
+			cached = p.Value
+		}
+	}
+	if used := int64(total) - int64(free) - int64(buffers) - int64(cached); used > 0 {
+		return used
+	}
+	return 0
 }
 
 func (b *liveBackend) getNode(id string) (*libvirtNode, bool) {
@@ -304,24 +380,36 @@ func (b *liveBackend) getNode(id string) (*libvirtNode, bool) {
 }
 
 func (b *liveBackend) listDomains() []*libvirtDomain {
+	out, _ := b.listDomainsE()
+	return out
+}
+
+// listDomainsE lists every domain, or reports why it could not: a broken
+// connection must never look like "this host has no VM".
+func (b *liveBackend) listDomainsE() ([]*libvirtDomain, error) {
+	l, err := b.lv()
+	if err != nil {
+		return nil, err
+	}
 	b.mu.RLock()
-	l := b.l
 	nodeID := b.nodeID
 	b.mu.RUnlock()
-	if l == nil {
-		return nil
-	}
 	// ConnectListAllDomains(NeedResults=1, Flags=0) -> all domains (active+inactive).
 	doms, _, err := l.ConnectListAllDomains(1, 0)
 	if err != nil {
 		b.fail(err)
-		return nil
+		return nil, mapLibvirtErr(err)
 	}
 	out := make([]*libvirtDomain, 0, len(doms))
 	handles := make(map[string]libvirt.Domain, len(doms))
 	for _, d := range doms {
 		ld := b.describeDomain(l, d, nodeID)
 		if ld == nil {
+			// The domain vanished between the listing and its description (deleted
+			// concurrently) — unless the connection itself just died.
+			if !l.IsConnected() {
+				return nil, b.connErr()
+			}
 			continue
 		}
 		handles[ld.UUID] = d
@@ -330,7 +418,7 @@ func (b *liveBackend) listDomains() []*libvirtDomain {
 	b.mu.Lock()
 	b.domHandles = handles
 	b.mu.Unlock()
-	return out
+	return out, nil
 }
 
 // describeDomain fuses DomainGetState + DomainGetInfo + DomainGetXMLDesc into the
@@ -354,12 +442,22 @@ func (b *liveBackend) describeDomain(l *libvirt.Libvirt, d libvirt.Domain, nodeI
 		VCPUs:    int(nVCPU),
 		MemoryKB: int64(maxMem),
 	}
-	// DomainGetXMLDesc gives vCPU/mem/disks/NICs/firmware authoritatively.
+	// DomainGetXMLDesc gives vCPU/mem/disks/NICs/firmware authoritatively. The
+	// INACTIVE (persistent) definition is preferred for a stopped domain; a running
+	// one reports its live XML.
 	if xmlDesc, err := l.DomainGetXMLDesc(d, 0); err == nil {
 		applyDomainXML(ld, xmlDesc)
+		applyDomainHardwareXML(ld, xmlDesc)
 	} else {
 		b.fail(err)
 	}
+	if auto, err := l.DomainGetAutostart(d); err == nil && auto != 0 {
+		if ld.HW == nil {
+			ld.HW = &vp.HardwareSpec{}
+		}
+		ld.HW.Autostart = true
+	}
+	b.fillDiskCapacities(l, ld)
 	// Best-effort guest IPs: prefer the qemu-guest-agent, fall back to the DHCP
 	// lease source, then ARP. ALL of these fail silently when the guest is off or
 	// the agent is absent — they only ENRICH the VM, never block normalization.
@@ -367,6 +465,38 @@ func (b *liveBackend) describeDomain(l *libvirt.Libvirt, d libvirt.Domain, nodeI
 		ld.IPs = b.domainIPs(l, d)
 	}
 	return ld
+}
+
+// fillDiskCapacities reads each disk's virtual size (and owning pool) from its
+// storage volume, so GetVM reports the real capacity rather than 0.
+func (b *liveBackend) fillDiskCapacities(l *libvirt.Libvirt, ld *libvirtDomain) {
+	for i := range ld.Disks {
+		dk := &ld.Disks[i]
+		if dk.Source == "" || dk.SrcType == "network" {
+			continue
+		}
+		var vol libvirt.StorageVol
+		var err error
+		if dk.SrcType == "volume" {
+			// A pool volume has no host path: resolve it by pool + name.
+			pool, perr := l.StoragePoolLookupByName(dk.Pool)
+			if perr != nil {
+				continue
+			}
+			vol, err = l.StorageVolLookupByName(pool, dk.Source)
+		} else {
+			vol, err = l.StorageVolLookupByPath(dk.Source)
+		}
+		if err != nil {
+			continue
+		}
+		if _, capBytes, _, ierr := l.StorageVolGetInfo(vol); ierr == nil {
+			dk.CapBytes = int64(capBytes)
+		}
+		if dk.Pool == "" {
+			dk.Pool = vol.Pool
+		}
+	}
 }
 
 // domainIPs returns the guest IPs (loopback filtered) via, in order:
@@ -406,26 +536,62 @@ func ipsFromInterfaces(ifaces []libvirt.DomainInterface) []string {
 }
 
 func (b *liveBackend) getDomain(uuid string) (*libvirtDomain, bool) {
-	for _, d := range b.listDomains() {
-		if d.UUID == uuid {
-			return d, true
-		}
+	d, err := b.getDomainE(uuid)
+	return d, err == nil && d != nil
+}
+
+// getDomainE resolves ONE domain by UUID with a direct lookup (no full listing).
+// A missing domain is (nil, nil); a transport failure is an error.
+func (b *liveBackend) getDomainE(uuid string) (*libvirtDomain, error) {
+	l, err := b.lv()
+	if err != nil {
+		return nil, err
 	}
-	return nil, false
+	u, perr := parseUUID(uuid)
+	if perr != nil {
+		return nil, nil
+	}
+	dom, err := l.DomainLookupByUUID(u)
+	if err != nil {
+		if isTransportError(err) {
+			b.fail(err)
+			return nil, b.connErr()
+		}
+		return nil, nil
+	}
+	b.mu.RLock()
+	nodeID := b.nodeID
+	b.mu.RUnlock()
+	ld := b.describeDomain(l, dom, nodeID)
+	if ld == nil {
+		if !l.IsConnected() {
+			return nil, b.connErr()
+		}
+		return nil, nil
+	}
+	b.mu.Lock()
+	b.domHandles[uuid] = dom
+	b.mu.Unlock()
+	return ld, nil
 }
 
 func (b *liveBackend) listPools() []*libvirtPool {
+	out, _ := b.listPoolsE()
+	return out
+}
+
+func (b *liveBackend) listPoolsE() ([]*libvirtPool, error) {
+	l, err := b.lv()
+	if err != nil {
+		return nil, err
+	}
 	b.mu.RLock()
-	l := b.l
 	nodeID := b.nodeID
 	b.mu.RUnlock()
-	if l == nil {
-		return nil
-	}
 	pools, _, err := l.ConnectListAllStoragePools(1, 0)
 	if err != nil {
 		b.fail(err)
-		return nil
+		return nil, mapLibvirtErr(err)
 	}
 	out := make([]*libvirtPool, 0, len(pools))
 	handles := make(map[string]libvirt.StoragePool, len(pools))
@@ -436,196 +602,66 @@ func (b *liveBackend) listPools() []*libvirtPool {
 			b.fail(err)
 			continue
 		}
-		ptype := ""
-		if xmlDesc, err := l.StoragePoolGetXMLDesc(p, 0); err == nil {
-			ptype = poolTypeFromXML(xmlDesc)
-		}
-		handles[uuid] = p
-		out = append(out, &libvirtPool{
+		lp := &libvirtPool{
 			UUID:       uuid,
 			Name:       p.Name,
-			Type:       ptype,
 			CapBytes:   int64(cap),
 			AvailBytes: int64(avail),
 			Active:     libvirt.StoragePoolState(st) == libvirt.StoragePoolRunning,
 			Hosts:      []string{nodeID},
-		})
+		}
+		if xmlDesc, err := l.StoragePoolGetXMLDesc(p, 0); err == nil {
+			lp.Type = poolTypeFromXML(xmlDesc)
+			lp.TargetPath = poolTargetPathFromXML(xmlDesc)
+		}
+		if auto, err := l.StoragePoolGetAutostart(p); err == nil {
+			lp.Autostart = auto != 0
+		}
+		handles[uuid] = p
+		out = append(out, lp)
 	}
 	b.mu.Lock()
 	b.poolHandles = handles
 	b.mu.Unlock()
-	return out
+	return out, nil
 }
 
 func (b *liveBackend) listNets() []*libvirtNet {
-	b.mu.RLock()
-	l := b.l
-	b.mu.RUnlock()
-	if l == nil {
-		return nil
+	out, _ := b.listNetsE()
+	return out
+}
+
+func (b *liveBackend) listNetsE() ([]*libvirtNet, error) {
+	l, err := b.lv()
+	if err != nil {
+		return nil, err
 	}
 	nets, _, err := l.ConnectListAllNetworks(1, 0)
 	if err != nil {
 		b.fail(err)
-		return nil
+		return nil, mapLibvirtErr(err)
 	}
 	out := make([]*libvirtNet, 0, len(nets))
 	handles := make(map[string]libvirt.Network, len(nets))
 	for _, n := range nets {
 		uuid := uuidString(n.UUID)
-		mode := ""
+		ln := &libvirtNet{UUID: uuid, Name: n.Name}
 		if xmlDesc, err := l.NetworkGetXMLDesc(n, 0); err == nil {
-			mode = netModeFromXML(xmlDesc)
+			applyNetworkXML(ln, xmlDesc)
+		}
+		if act, err := l.NetworkIsActive(n); err == nil {
+			ln.Active = act != 0
 		}
 		handles[uuid] = n
-		out = append(out, &libvirtNet{UUID: uuid, Name: n.Name, Mode: mode})
+		out = append(out, ln)
 	}
 	b.mu.Lock()
 	b.netHandles = handles
 	b.mu.Unlock()
-	return out
+	return out, nil
 }
 
 // --- lifecycle ---
-
-// defineDomain defines (and optionally starts) a domain from a libvirtDomain. The
-// core builds the struct from a VMSpec; here we render it to libvirt domain XML and
-// call DomainDefineXML (persistent define) then DomainCreate (start) if requested.
-func (b *liveBackend) defineDomain(d *libvirtDomain) error {
-	b.mu.RLock()
-	l := b.l
-	b.mu.RUnlock()
-	if l == nil {
-		return errNoConn
-	}
-	// Provision a backing volume for each disk that was requested by SIZE only (no
-	// explicit Source path). Without this, renderDomainXML drops the disk (it needs
-	// a source file) and the VM boots diskless — which then can't be snapshotted or
-	// booted. We create a qcow2 volume in the disk's pool (default "default") and
-	// point the disk at the real file path libvirt returns.
-	//
-	// created tracks the volumes provisioned here so a later failure (seed ISO,
-	// define, start) removes them instead of leaving orphan images in the pool.
-	var created []string
-	rollback := func() {
-		for _, p := range created {
-			_ = b.deleteVolumeByPath(p)
-		}
-	}
-	for i := range d.Disks {
-		dk := &d.Disks[i]
-		if dk.Source != "" || dk.CapBytes <= 0 {
-			continue
-		}
-		poolName := dk.Pool
-		if poolName == "" {
-			poolName = "default"
-		}
-		format := dk.Driver
-		if format == "" {
-			format = "qcow2"
-		}
-		volName := fmt.Sprintf("%s-%s.%s", safeVolBase(d.Name), dk.Target, format)
-		// thick -> full preallocation; thin (default) -> sparse.
-		thick := strings.EqualFold(dk.Provisioning, "thick")
-		path, err := b.provisionVolumeProv(poolName, volName, dk.CapBytes, format, thick)
-		if err != nil {
-			rollback()
-			return err
-		}
-		created = append(created, path)
-		dk.Source = path
-		dk.Driver = format
-	}
-	// Cloud-init (NoCloud) guest customization: build the 'cidata' seed ISO and
-	// attach it as an extra cdrom (renderDomainXML reads d.SeedISO). The seed lands
-	// in the first disk's pool (or "default") so the qemu process can read it.
-	if d.CloudInit != nil {
-		poolName := "default"
-		if len(d.Disks) > 0 && d.Disks[0].Pool != "" {
-			poolName = d.Disks[0].Pool
-		}
-		seed, err := b.buildSeedISO(d.Name, poolName, d.CloudInit)
-		if err != nil {
-			rollback()
-			return err
-		}
-		d.SeedISO = seed
-	}
-	// Windows sysprep (Lot 4A): build the autounattend.xml seed ISO (volid 'sysprep')
-	// and attach it as an extra cdrom (renderDomainXML reads d.SysprepISO). Mirrors the
-	// cloud-init seed path. Live-only (the sim backend ignores Sysprep).
-	if d.Sysprep != nil {
-		poolName := "default"
-		if len(d.Disks) > 0 && d.Disks[0].Pool != "" {
-			poolName = d.Disks[0].Pool
-		}
-		seed, err := b.buildSysprepISO(d.Name, poolName, d.Sysprep)
-		if err != nil {
-			rollback()
-			return err
-		}
-		d.SysprepISO = seed
-	}
-	d.VirtType = b.virtType
-	xmlDesc := renderDomainXML(d)
-	dom, err := l.DomainDefineXML(xmlDesc)
-	if err != nil {
-		b.fail(err)
-		rollback()
-		return mapLibvirtErr(err)
-	}
-	// Reflect the real libvirt-assigned UUID back into the model.
-	d.UUID = uuidString(dom.UUID)
-	b.mu.Lock()
-	b.domHandles[d.UUID] = dom
-	b.mu.Unlock()
-	if d.State == domRunning {
-		if err := l.DomainCreate(dom); err != nil {
-			b.fail(err)
-			// Roll back the persistent definition so a failed start leaves no orphan.
-			_ = l.DomainUndefineFlags(dom, libvirt.DomainUndefineNvram)
-			b.mu.Lock()
-			delete(b.domHandles, d.UUID)
-			b.mu.Unlock()
-			rollback()
-			return mapLibvirtErr(err)
-		}
-	}
-	return nil
-}
-
-func (b *liveBackend) undefineDomain(uuid string) error {
-	l, dom, ok := b.domainHandle(uuid)
-	if !ok {
-		if l == nil {
-			return errNoConn
-		}
-		return vp.ErrNotFound
-	}
-	// Best-effort destroy if running, then undefine (also drop NVRAM/snapshots).
-	_ = l.DomainDestroy(dom)
-	flags := libvirt.DomainUndefineManagedSave |
-		libvirt.DomainUndefineSnapshotsMetadata |
-		libvirt.DomainUndefineNvram
-	err := l.DomainUndefineFlags(dom, flags)
-	if err != nil {
-		// A driver that does not know some of these flags (older libvirt, the test
-		// driver) rejects the call outright. Retry with the snapshot flag only, then
-		// with a plain undefine, before giving up.
-		if err = l.DomainUndefineFlags(dom, libvirt.DomainUndefineSnapshotsMetadata); err != nil {
-			err = l.DomainUndefine(dom)
-		}
-	}
-	if err != nil {
-		b.fail(err)
-		return mapLibvirtErr(err)
-	}
-	b.mu.Lock()
-	delete(b.domHandles, uuid)
-	b.mu.Unlock()
-	return nil
-}
 
 func (b *liveBackend) setDomainState(uuid string, s libvirtState) error {
 	l, dom, ok := b.domainHandle(uuid)
@@ -821,6 +857,11 @@ func (b *liveBackend) listSnapshots(uuid string) []vp.Snapshot {
 		// <creationTime> and <active> (== current) so the UI can render a TREE.
 		if raw, xerr := l.DomainSnapshotGetXMLDesc(s, 0); xerr == nil {
 			applySnapshotXML(&snap, raw)
+			applySnapshotDetail(&snap, raw)
+		}
+		// The public snapshot XML carries no "current" marker: ask libvirt.
+		if cur, cerr := l.DomainSnapshotIsCurrent(s, 0); cerr == nil {
+			snap.IsCurrent = cur != 0
 		}
 		out = append(out, snap)
 	}
@@ -865,39 +906,6 @@ func applySnapshotXML(s *vp.Snapshot, raw string) {
 	if sx.CreationTime > 0 {
 		s.CreatedAt = time.Unix(sx.CreationTime, 0).UTC()
 	}
-}
-
-func (b *liveBackend) createSnapshot(uuid string, snap vp.Snapshot, opts vp.SnapshotOptions) error {
-	l, dom, ok := b.domainHandle(uuid)
-	if !ok {
-		if l == nil {
-			return errNoConn
-		}
-		return vp.ErrNotFound
-	}
-	xmlDesc := renderSnapshotXML(snap)
-	// App-consistent (quiesced) snapshot: pass VIR_DOMAIN_SNAPSHOT_CREATE_QUIESCE so
-	// libvirt asks the qemu-guest-agent to fsfreeze the guest filesystems first. This
-	// only works when the agent is present + the domain is running; if the agent is
-	// absent libvirt fails the QUIESCE attempt, so we retry WITHOUT the flag (a
-	// crash-consistent snapshot) rather than failing the operation outright.
-	var flags libvirt.DomainSnapshotCreateFlags
-	if opts.Quiesce {
-		flags |= libvirt.DomainSnapshotCreateQuiesce
-	}
-	// DomainSnapshotCreateXML fails (and MUST surface) for e.g. a diskless domain:
-	// "internal and full system snapshots require all disks to be selected".
-	if _, err := l.DomainSnapshotCreateXML(dom, xmlDesc, uint32(flags)); err != nil {
-		if opts.Quiesce {
-			// Fall back to a non-quiesced snapshot (agent not present / not frozen).
-			if _, ferr := l.DomainSnapshotCreateXML(dom, xmlDesc, 0); ferr == nil {
-				return nil
-			}
-		}
-		b.fail(err)
-		return mapLibvirtErr(err)
-	}
-	return nil
 }
 
 // deleteSnapshot removes a SINGLE snapshot (DomainSnapshotDelete with no flags).
@@ -1134,29 +1142,10 @@ func (b *liveBackend) clusterName() string {
 	return "kvm-live"
 }
 
-// migrate performs a real libvirt migration to a destination URI using the
-// official params-based migrate (DomainMigratePerform3Params). Exposed beyond the
-// libvirtBackend seam for completeness; the provider's MigrateVM uses the model.
-func (b *liveBackend) migrate(uuid, destURI string, live bool) error {
-	l, dom, ok := b.domainHandle(uuid)
-	if !ok {
-		return vp.ErrNotFound
-	}
-	var flags libvirt.DomainMigrateFlags = libvirt.MigratePersistDest | libvirt.MigrateUndefineSource
-	if live {
-		flags |= libvirt.MigrateLive
-	}
-	params := []libvirt.TypedParam{
-		{Field: "destination_uri", Value: *libvirt.NewTypedParamValueString(destURI)},
-	}
-	_, err := l.DomainMigratePerform3Params(dom, libvirt.OptString{destURI}, params, nil, flags)
-	return mapLibvirtErr(err)
-}
-
 // --- helpers ---
 
-// domainHandle resolves a cached native domain handle by UUID, refreshing the
-// cache via listDomains if necessary.
+// domainHandle resolves a native domain handle by UUID (cache first, then a direct
+// DomainLookupByUUID — never a full inventory listing).
 func (b *liveBackend) domainHandle(uuid string) (*libvirt.Libvirt, libvirt.Domain, bool) {
 	b.mu.RLock()
 	l := b.l
@@ -1168,11 +1157,21 @@ func (b *liveBackend) domainHandle(uuid string) (*libvirt.Libvirt, libvirt.Domai
 	if ok {
 		return l, dom, true
 	}
-	b.listDomains() // refresh cache
-	b.mu.RLock()
-	dom, ok = b.domHandles[uuid]
-	b.mu.RUnlock()
-	return l, dom, ok
+	u, err := parseUUID(uuid)
+	if err != nil {
+		return l, libvirt.Domain{}, false
+	}
+	dom, err = l.DomainLookupByUUID(u)
+	if err != nil {
+		if isTransportError(err) {
+			b.fail(err)
+		}
+		return l, libvirt.Domain{}, false
+	}
+	b.mu.Lock()
+	b.domHandles[uuid] = dom
+	b.mu.Unlock()
+	return l, dom, true
 }
 
 // uuidString formats a libvirt 16-byte UUID as the canonical 8-4-4-4-12 string.
@@ -1216,7 +1215,7 @@ func mapLibvirtErr(err error) error {
 		// The libvirt message is kept: without it the operator only sees "invalid
 		// specification" with no way to know what to change.
 		return fmt.Errorf("%w: %s", vp.ErrInvalidSpec, le.Message)
-	case libvirt.ErrNoSupport:
+	case libvirt.ErrNoSupport, libvirt.ErrOperationUnsupported, libvirt.ErrArgumentUnsupported:
 		// The hypervisor driver has no implementation of this call.
 		return fmt.Errorf("%w: %s", vp.ErrUnsupported, le.Message)
 	case libvirt.ErrOperationFailed:
@@ -1293,128 +1292,7 @@ var _ extBackend = (*liveBackend)(nil)
 
 // --- console: read <graphics> from DomainGetXMLDesc ---
 
-// graphicsXML is the subset of <domain><devices><graphics> we read.
-type graphicsXML struct {
-	Devices struct {
-		Graphics []struct {
-			Type     string `xml:"type,attr"`     // vnc|spice
-			Port     string `xml:"port,attr"`     // numeric, or -1 if autoport not yet assigned
-			TLSPort  string `xml:"tlsPort,attr"`  // spice TLS port
-			Listen   string `xml:"listen,attr"`   // legacy listen addr attr
-			Passwd   string `xml:"passwd,attr"`   // console password, if set
-			ListenEl []struct {
-				Type    string `xml:"type,attr"`
-				Address string `xml:"address,attr"`
-			} `xml:"listen"`
-		} `xml:"graphics"`
-	} `xml:"devices"`
-}
-
-// console resolves a domain's graphical console endpoint from its live domain XML
-// <graphics> element (the official libvirt console-exposure mechanism). It prefers
-// VNC, then SPICE.
-func (b *liveBackend) console(uuid string) (*vp.ConsoleEndpoint, error) {
-	l, dom, ok := b.domainHandle(uuid)
-	if !ok {
-		return nil, vp.ErrNotFound
-	}
-	// VIR_DOMAIN_XML_SECURE surfaces the (otherwise redacted) <graphics passwd>
-	// console ticket, which is the one-shot Password the contract returns.
-	raw, err := l.DomainGetXMLDesc(dom, libvirt.DomainXMLSecure)
-	if err != nil {
-		// Fall back to the non-secure dump if the connection is unprivileged.
-		raw, err = l.DomainGetXMLDesc(dom, 0)
-		if err != nil {
-			b.fail(err)
-			return nil, mapLibvirtErr(err)
-		}
-	}
-	var gx graphicsXML
-	if err := xml.Unmarshal([]byte(raw), &gx); err != nil {
-		return nil, vp.ErrUnsupported
-	}
-	if len(gx.Devices.Graphics) == 0 {
-		// No <graphics> device -> no graphical console on this domain.
-		return nil, vp.ErrUnsupported
-	}
-	// Prefer a VNC graphics device, else fall back to the first one.
-	g := gx.Devices.Graphics[0]
-	for _, cand := range gx.Devices.Graphics {
-		if strings.EqualFold(cand.Type, "vnc") {
-			g = cand
-			break
-		}
-	}
-	kind := vp.ConsoleVNC
-	if strings.EqualFold(g.Type, "spice") {
-		kind = vp.ConsoleSPICE
-	}
-	host := g.Listen
-	if host == "" {
-		for _, le := range g.ListenEl {
-			if le.Address != "" {
-				host = le.Address
-				break
-			}
-		}
-	}
-	if host == "" || host == "0.0.0.0" || host == "::" {
-		// libvirt listens on all interfaces. Surface a host that is actually
-		// REACHABLE by the console bridge (guacd). The libvirt RPC endpoint we
-		// connected on is the right answer for a TCP endpoint (e.g.
-		// host.docker.internal) because guacd shares that network view; libvirt's
-		// internal hostname (b.nodeID) is often NOT resolvable from the bridge
-		// container. Fall back to nodeID, then loopback.
-		host = endpointHost(b.endpoint)
-		if host == "" {
-			b.mu.RLock()
-			host = b.nodeID
-			b.mu.RUnlock()
-		}
-		if host == "" {
-			host = "127.0.0.1"
-		}
-	}
-	ep := &vp.ConsoleEndpoint{
-		Kind:     kind,
-		Host:     host,
-		Port:     atoiSafe(g.Port),
-		TLSPort:  atoiSafe(g.TLSPort),
-		Password: g.Passwd,
-	}
-	return ep, nil
-}
-
 // --- network write ---
-
-func (b *liveBackend) createNetwork(spec vp.NetworkSpec) error {
-	b.mu.RLock()
-	l := b.l
-	b.mu.RUnlock()
-	if l == nil {
-		return errNoConn
-	}
-	xmlDesc := renderNetworkXML(spec)
-	net, err := l.NetworkDefineXML(xmlDesc)
-	if err != nil {
-		b.fail(err)
-		return mapLibvirtErr(err)
-	}
-	if err := l.NetworkCreate(net); err != nil {
-		// roll back the persistent definition so a failed start leaves no orphan.
-		_ = l.NetworkUndefine(net)
-		b.fail(err)
-		return mapLibvirtErr(err)
-	}
-	if err := l.NetworkSetAutostart(net, 1); err != nil {
-		b.fail(err)
-		// autostart is best-effort; the network is up, do not fail the op.
-	}
-	b.mu.Lock()
-	b.netHandles[uuidString(net.UUID)] = net
-	b.mu.Unlock()
-	return nil
-}
 
 func (b *liveBackend) deleteNetwork(id string) error {
 	net, err := b.networkHandle(id)
@@ -1546,206 +1424,6 @@ func (b *liveBackend) listVolumes(storageID string) ([]vp.Volume, error) {
 		})
 	}
 	return out, nil
-}
-
-func (b *liveBackend) createVolume(spec vp.VolumeSpec) error {
-	pool, err := b.poolHandle(spec.StorageID)
-	if err != nil {
-		return err
-	}
-	b.mu.RLock()
-	l := b.l
-	b.mu.RUnlock()
-	if l == nil {
-		return errNoConn
-	}
-	format := "qcow2"
-	if spec.Format == vp.DiskRaw {
-		format = "raw"
-	}
-	sizeBytes := uint64(spec.CapacityGB * bytesPerGB)
-	xmlDesc := renderVolumeXML(spec.Name, format, sizeBytes)
-	if _, err := l.StorageVolCreateXML(pool, xmlDesc, 0); err != nil {
-		b.fail(err)
-		return mapLibvirtErr(err)
-	}
-	return nil
-}
-
-// exportDisk streams the domain's primary disk image converted to `format` using a
-// real `qemu-img convert`. The source path comes from the live domain XML's first
-// <disk><source file>. Returns a reader of the converted image + its byte size.
-// This is the REAL disk export that powers cross-hypervisor V2V.
-func (b *liveBackend) exportDisk(uuid string, format vp.DiskFormat) (io.ReadCloser, int64, error) {
-	// Resolve the domain's first disk source path from its XML.
-	l, dom, ok := b.domainHandle(uuid)
-	if !ok {
-		return nil, 0, vp.ErrNotFound
-	}
-	raw, err := l.DomainGetXMLDesc(dom, 0)
-	if err != nil {
-		b.fail(err)
-		return nil, 0, mapLibvirtErr(err)
-	}
-	var dx struct {
-		Devices struct {
-			Disks []struct {
-				Device string `xml:"device,attr"`
-				Source struct {
-					File string `xml:"file,attr"`
-				} `xml:"source"`
-			} `xml:"disk"`
-		} `xml:"devices"`
-	}
-	if err := xml.Unmarshal([]byte(raw), &dx); err != nil {
-		return nil, 0, vp.ErrInvalidSpec
-	}
-	srcPath := ""
-	for _, dk := range dx.Devices.Disks {
-		if dk.Device == "disk" && dk.Source.File != "" {
-			srcPath = dk.Source.File
-			break
-		}
-	}
-	if srcPath == "" {
-		// No real backing disk -> let the Provider fall back to the placeholder.
-		return nil, 0, errNoRealDisk
-	}
-	qemuImg, err := exec.LookPath("qemu-img")
-	if err != nil {
-		return nil, 0, fmt.Errorf("qemu-img not available for disk export: %w", err)
-	}
-	tmpDir, err := os.MkdirTemp("", "unihv-export-*")
-	if err != nil {
-		return nil, 0, err
-	}
-	toTok := qemuExportFormat(format)
-	outPath := filepath.Join(tmpDir, "disk."+toTok)
-
-	// Two deployment shapes are supported, transparently:
-	//
-	//  (1) LOCAL fast-path — the app process shares a filesystem with libvirtd
-	//      (e.g. running directly in WSL for kvmprobe, or co-located on the host).
-	//      Detected by os.Stat(srcPath) succeeding. We point qemu-img straight at
-	//      the host path, which is the fastest route (no byte copy over RPC).
-	//
-	//  (2) REMOTE RPC stream — the app runs in a container connected to libvirt
-	//      over tcp:// and CANNOT see the host's images directory. os.Stat fails
-	//      with NotExist. We pull the raw volume bytes over the SAME libvirt TCP
-	//      connection via StorageVolDownload (a virStream), land them in a
-	//      container-writable temp file, then convert that LOCAL copy with qemu-img.
-	//      The host path is used only as a libvirt KEY (StorageVolLookupByPath),
-	//      never opened on the local filesystem.
-	if _, statErr := os.Stat(srcPath); statErr == nil {
-		// (1) LOCAL fast-path.
-		// qemu-img convert -U -O <fmt> <src> <out>
-		//   -U forces a SHARED lock so a RUNNING VM's disk can be exported (otherwise
-		//      libvirt's exclusive write lock makes qemu-img fail "Failed to get lock").
-		//      This is the standard live-export approach; the snapshot is crash-consistent.
-		//   -O selects the target format; the source format is auto-detected.
-		cmd := exec.Command(qemuImg, "convert", "-U", "-O", toTok, srcPath, outPath)
-		if out, err := cmd.CombinedOutput(); err != nil {
-			os.RemoveAll(tmpDir)
-			return nil, 0, fmt.Errorf("qemu-img export convert failed: %v: %s", err, string(out))
-		}
-		return openExport(outPath, tmpDir)
-	}
-
-	// (2) REMOTE RPC stream-download path.
-	srcCopy := filepath.Join(tmpDir, "src.img")
-	if err := b.downloadVolumeRPC(l, srcPath, srcCopy); err != nil {
-		os.RemoveAll(tmpDir)
-		return nil, 0, err
-	}
-	// Convert the locally-downloaded copy to the requested target format. The
-	// source format is auto-detected from the qcow2/raw header in the bytes we
-	// just streamed. No -U needed: this is a private temp copy, not a live image.
-	cmd := exec.Command(qemuImg, "convert", "-O", toTok, srcCopy, outPath)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		os.RemoveAll(tmpDir)
-		return nil, 0, fmt.Errorf("qemu-img export convert (rpc) failed: %v: %s", err, string(out))
-	}
-	// The intermediate downloaded source is no longer needed once converted.
-	_ = os.Remove(srcCopy)
-	return openExport(outPath, tmpDir)
-}
-
-// downloadVolumeRPC streams the bytes of the storage volume identified by its
-// host path (srcPath, used only as a libvirt lookup KEY) over the libvirt RPC
-// connection into dstPath on the LOCAL/container filesystem. This is what makes
-// disk export work when the app runs in a container with no access to the
-// hypervisor's images directory.
-//
-// StorageVolDownload opens the volume read-only and streams it with a SHARED
-// lock, so a RUNNING VM's disk can be downloaded (crash-consistent point-in-time
-// copy, the RPC equivalent of qemu-img's -U). Length 0 == download the whole
-// volume.
-func (b *liveBackend) downloadVolumeRPC(l *libvirt.Libvirt, srcPath, dstPath string) error {
-	vol, err := l.StorageVolLookupByPath(srcPath)
-	if err != nil {
-		b.fail(err)
-		return fmt.Errorf("export: storage volume not found for %q over RPC: %w", srcPath, mapLibvirtErr(err))
-	}
-	dst, err := os.Create(dstPath)
-	if err != nil {
-		return err
-	}
-	// Stream the full volume (offset 0, length 0 = whole volume). go-libvirt
-	// drives the virStream and writes received chunks into dst.
-	if err := l.StorageVolDownload(vol, dst, 0, 0, 0); err != nil {
-		_ = dst.Close()
-		b.fail(err)
-		return fmt.Errorf("export: StorageVolDownload stream failed for %q: %w", srcPath, mapLibvirtErr(err))
-	}
-	if err := dst.Close(); err != nil {
-		return err
-	}
-	return nil
-}
-
-// openExport opens a freshly-produced export file and wraps it so closing the
-// reader also removes the working temp dir.
-func openExport(outPath, tmpDir string) (io.ReadCloser, int64, error) {
-	f, err := os.Open(outPath)
-	if err != nil {
-		os.RemoveAll(tmpDir)
-		return nil, 0, err
-	}
-	fi, _ := f.Stat()
-	size := int64(0)
-	if fi != nil {
-		size = fi.Size()
-	}
-	return &cleanupReadCloser{f: f, dir: tmpDir}, size, nil
-}
-
-// qemuExportFormat maps a DiskFormat to a qemu-img -O token.
-func qemuExportFormat(f vp.DiskFormat) string {
-	switch f {
-	case vp.DiskVMDK:
-		return "vmdk"
-	case vp.DiskRaw:
-		return "raw"
-	case vp.DiskVHDX:
-		return "vhdx"
-	case vp.DiskVHD:
-		return "vpc"
-	default:
-		return "qcow2"
-	}
-}
-
-// cleanupReadCloser removes a temp dir when the underlying file is closed.
-type cleanupReadCloser struct {
-	f   *os.File
-	dir string
-}
-
-func (c *cleanupReadCloser) Read(p []byte) (int, error) { return c.f.Read(p) }
-func (c *cleanupReadCloser) Close() error {
-	err := c.f.Close()
-	_ = os.RemoveAll(c.dir)
-	return err
 }
 
 // provisionVolume creates a backing volume in poolName and returns its on-disk
@@ -1894,163 +1572,7 @@ func (b *liveBackend) uploadISO(storageID, name string, size int64, r io.Reader)
 //              rather than adding/removing the cdrom device itself.
 // =============================================================================
 
-// hotPlugFlags is the LIVE|CONFIG flag pair used for every hot-plug op so the
-// change hits the running instance and the persistent config. Attach/Detach take a
-// raw uint32; UpdateDevice takes the typed DomainDeviceModifyFlags.
-const hotPlugFlags = uint32(libvirt.DomainDeviceModifyLive | libvirt.DomainDeviceModifyConfig)
-
-func (b *liveBackend) attachDisk(uuid string, spec vp.DiskSpec) error {
-	l, dom, ok := b.domainHandle(uuid)
-	if !ok {
-		if l == nil {
-			return errNoConn
-		}
-		return vp.ErrNotFound
-	}
-	// Resolve a backing source: an explicit SourcePath, else provision a fresh
-	// qcow2/raw volume of the requested size (reusing provisionVolume).
-	source := spec.SourcePath
-	format := string(normalizeDiskFormat(string(spec.Format)))
-	if source == "" {
-		poolName := spec.StorageID
-		if poolName == "" {
-			poolName = "default"
-		}
-		volName := fmt.Sprintf("%s-hotdisk-%d.%s", sanitizeBridge(uuid), time.Now().UnixNano(), format)
-		thick := strings.EqualFold(spec.Provisioning, "thick")
-		path, err := b.provisionVolumeProv(poolName, volName, int64(spec.CapacityGB*bytesPerGB), format, thick)
-		if err != nil {
-			return err
-		}
-		source = path
-	}
-	// Pick the next free virtio target (vdb, vdc, ...) from the live domain XML.
-	target := b.nextDiskTarget(l, dom)
-	xmlDesc := renderHotDiskDeviceXML(target, format, source, spec.Discard, spec.QoS)
-	if err := l.DomainAttachDeviceFlags(dom, xmlDesc, hotPlugFlags); err != nil {
-		b.fail(err)
-		return mapLibvirtErr(err)
-	}
-	return nil
-}
-
-func (b *liveBackend) detachDisk(uuid, diskID string) error {
-	l, dom, ok := b.domainHandle(uuid)
-	if !ok {
-		if l == nil {
-			return errNoConn
-		}
-		return vp.ErrNotFound
-	}
-	dk, found := b.findDisk(l, dom, diskID)
-	if !found {
-		return vp.ErrNotFound
-	}
-	xmlDesc := renderDiskDeviceXML(dk.target, dk.driver, dk.source)
-	if err := l.DomainDetachDeviceFlags(dom, xmlDesc, hotPlugFlags); err != nil {
-		b.fail(err)
-		return mapLibvirtErr(err)
-	}
-	return nil
-}
-
-func (b *liveBackend) attachNIC(uuid string, spec vp.NICSpec) error {
-	l, dom, ok := b.domainHandle(uuid)
-	if !ok {
-		if l == nil {
-			return errNoConn
-		}
-		return vp.ErrNotFound
-	}
-	model := spec.Model
-	if model == "" {
-		model = "virtio"
-	}
-	xmlDesc := renderNICDeviceXML(spec.NetworkID, model, spec.MAC)
-	if err := l.DomainAttachDeviceFlags(dom, xmlDesc, hotPlugFlags); err != nil {
-		b.fail(err)
-		return mapLibvirtErr(err)
-	}
-	return nil
-}
-
-func (b *liveBackend) detachNIC(uuid, nicID string) error {
-	l, dom, ok := b.domainHandle(uuid)
-	if !ok {
-		if l == nil {
-			return errNoConn
-		}
-		return vp.ErrNotFound
-	}
-	nic, found := b.findNIC(l, dom, nicID)
-	if !found {
-		return vp.ErrNotFound
-	}
-	xmlDesc := renderNICDeviceXML(nic.network, nic.model, nic.mac)
-	if err := l.DomainDetachDeviceFlags(dom, xmlDesc, hotPlugFlags); err != nil {
-		b.fail(err)
-		return mapLibvirtErr(err)
-	}
-	return nil
-}
-
-// mountISO inserts media into the domain's EXISTING cdrom via update-device. If the
-// domain has no cdrom yet, one is hot-attached carrying the media.
-func (b *liveBackend) mountISO(uuid, isoPath string) error {
-	l, dom, ok := b.domainHandle(uuid)
-	if !ok {
-		if l == nil {
-			return errNoConn
-		}
-		return vp.ErrNotFound
-	}
-	target, exists := b.cdromTarget(l, dom)
-	if !exists {
-		// No cdrom present -> hot-attach a fresh sata cdrom carrying the media.
-		xmlDesc := renderCDROMDeviceXML(target, isoPath)
-		if err := l.DomainAttachDeviceFlags(dom, xmlDesc, hotPlugFlags); err != nil {
-			b.fail(err)
-			return mapLibvirtErr(err)
-		}
-		return nil
-	}
-	// Update-device swaps the media inside the existing cdrom (no reboot).
-	xmlDesc := renderCDROMDeviceXML(target, isoPath)
-	if err := l.DomainUpdateDeviceFlags(dom, xmlDesc, libvirt.DomainDeviceModifyLive|libvirt.DomainDeviceModifyConfig); err != nil {
-		b.fail(err)
-		return mapLibvirtErr(err)
-	}
-	return nil
-}
-
-// unmountISO ejects the media from the domain's cdrom (update-device with an empty
-// <source>), leaving the empty cdrom in place.
-func (b *liveBackend) unmountISO(uuid string) error {
-	l, dom, ok := b.domainHandle(uuid)
-	if !ok {
-		if l == nil {
-			return errNoConn
-		}
-		return vp.ErrNotFound
-	}
-	target, exists := b.cdromTarget(l, dom)
-	if !exists {
-		return vp.ErrNotFound
-	}
-	xmlDesc := renderCDROMDeviceXML(target, "") // empty source -> eject
-	if err := l.DomainUpdateDeviceFlags(dom, xmlDesc, libvirt.DomainDeviceModifyLive|libvirt.DomainDeviceModifyConfig); err != nil {
-		b.fail(err)
-		return mapLibvirtErr(err)
-	}
-	return nil
-}
-
 // --- hot-plug helpers: resolve targets / locate devices from the live XML ---
-
-// liveDisk / liveNIC are the resolved device coordinates needed to render a detach
-// XML that libvirt can match against the running domain.
-type liveDisk struct{ target, driver, source string }
-type liveNIC struct{ network, model, mac string }
 
 // domXMLDevices parses the live domain XML into the disk/NIC subset.
 func (b *liveBackend) domXMLDevices(l *libvirt.Libvirt, dom libvirt.Domain) (domainXML, bool) {
@@ -2066,191 +1588,7 @@ func (b *liveBackend) domXMLDevices(l *libvirt.Libvirt, dom libvirt.Domain) (dom
 	return dx, true
 }
 
-// nextDiskTarget returns the next free virtio disk target (vdb, vdc, ...) for the
-// domain, skipping targets already in use.
-func (b *liveBackend) nextDiskTarget(l *libvirt.Libvirt, dom libvirt.Domain) string {
-	dx, _ := b.domXMLDevices(l, dom)
-	used := map[string]bool{}
-	for _, dk := range dx.Devices.Disks {
-		used[dk.Target.Dev] = true
-	}
-	for c := 'a'; c <= 'z'; c++ {
-		t := "vd" + string(c)
-		if !used[t] {
-			return t
-		}
-	}
-	return "vdz"
-}
-
-// findDisk locates a disk on the domain by the normalized device id (uuid-target,
-// as surfaced by GetVM/normalizeDomain), or by bare target dev, or by source path.
-func (b *liveBackend) findDisk(l *libvirt.Libvirt, dom libvirt.Domain, diskID string) (liveDisk, bool) {
-	dx, ok := b.domXMLDevices(l, dom)
-	if !ok {
-		return liveDisk{}, false
-	}
-	uuid := uuidString(dom.UUID)
-	for _, dk := range dx.Devices.Disks {
-		if dk.Device == "cdrom" {
-			continue
-		}
-		src := dk.Source.File
-		if src == "" {
-			src = dk.Source.Dev
-		}
-		driver := dk.Driver.Type
-		if driver == "" {
-			driver = "qcow2"
-		}
-		normID := uuid + "-" + dk.Target.Dev
-		if diskID == normID || diskID == dk.Target.Dev || (src != "" && diskID == src) {
-			return liveDisk{target: dk.Target.Dev, driver: driver, source: src}, true
-		}
-	}
-	return liveDisk{}, false
-}
-
-// findNIC locates a NIC by normalized id (uuid-nic<index>), by MAC, or by network.
-func (b *liveBackend) findNIC(l *libvirt.Libvirt, dom libvirt.Domain, nicID string) (liveNIC, bool) {
-	dx, ok := b.domXMLDevices(l, dom)
-	if !ok {
-		return liveNIC{}, false
-	}
-	uuid := uuidString(dom.UUID)
-	for i, n := range dx.Devices.Interfaces {
-		net := n.Source.Network
-		if net == "" {
-			net = n.Source.Bridge
-		}
-		normID := fmt.Sprintf("%s-nic%d", uuid, i)
-		if nicID == normID || (n.MAC.Address != "" && nicID == n.MAC.Address) || nicID == net {
-			return liveNIC{network: net, model: n.Model.Type, mac: n.MAC.Address}, true
-		}
-	}
-	return liveNIC{}, false
-}
-
-// cdromTarget returns the target dev of the domain's first cdrom (and whether one
-// exists). When absent it proposes a free sata target so a fresh cdrom can be added.
-func (b *liveBackend) cdromTarget(l *libvirt.Libvirt, dom libvirt.Domain) (string, bool) {
-	dx, _ := b.domXMLDevices(l, dom)
-	used := map[string]bool{}
-	for _, dk := range dx.Devices.Disks {
-		if dk.Device == "cdrom" {
-			return dk.Target.Dev, true
-		}
-		used[dk.Target.Dev] = true
-	}
-	for c := 'a'; c <= 'z'; c++ {
-		t := "sd" + string(c)
-		if !used[t] {
-			return t, false
-		}
-	}
-	return "sdz", false
-}
-
-// renderDiskDeviceXML builds a single <disk device='disk'> element for attach/detach.
-func renderDiskDeviceXML(target, format, source string) string {
-	if format == "" {
-		format = "qcow2"
-	}
-	if target == "" {
-		target = "vdb"
-	}
-	var sb strings.Builder
-	fmt.Fprintf(&sb, "<disk type='file' device='disk'>\n")
-	fmt.Fprintf(&sb, "  <driver name='qemu' type='%s'/>\n", xmlEscape(format))
-	fmt.Fprintf(&sb, "  <source file='%s'/>\n", xmlEscape(source))
-	fmt.Fprintf(&sb, "  <target dev='%s' bus='virtio'/>\n", xmlEscape(target))
-	fmt.Fprintf(&sb, "</disk>\n")
-	return sb.String()
-}
-
-// renderNICDeviceXML builds a single <interface type='network'> element.
-func renderNICDeviceXML(network, model, mac string) string {
-	if model == "" {
-		model = "virtio"
-	}
-	var sb strings.Builder
-	fmt.Fprintf(&sb, "<interface type='network'>\n")
-	fmt.Fprintf(&sb, "  <source network='%s'/>\n", xmlEscape(network))
-	if mac != "" {
-		fmt.Fprintf(&sb, "  <mac address='%s'/>\n", xmlEscape(mac))
-	}
-	fmt.Fprintf(&sb, "  <model type='%s'/>\n", xmlEscape(model))
-	fmt.Fprintf(&sb, "</interface>\n")
-	return sb.String()
-}
-
-// renderCDROMDeviceXML builds a <disk device='cdrom'> element. An empty isoPath
-// renders an EMPTY cdrom (no <source>), which is exactly an eject when used with
-// update-device.
-func renderCDROMDeviceXML(target, isoPath string) string {
-	if target == "" {
-		target = "sda"
-	}
-	var sb strings.Builder
-	fmt.Fprintf(&sb, "<disk type='file' device='cdrom'>\n")
-	fmt.Fprintf(&sb, "  <driver name='qemu' type='raw'/>\n")
-	if isoPath != "" {
-		fmt.Fprintf(&sb, "  <source file='%s'/>\n", xmlEscape(isoPath))
-	}
-	fmt.Fprintf(&sb, "  <target dev='%s' bus='sata'/>\n", xmlEscape(target))
-	fmt.Fprintf(&sb, "  <readonly/>\n")
-	fmt.Fprintf(&sb, "</disk>\n")
-	return sb.String()
-}
-
 // --- extension XML rendering / parsing helpers ---
-
-// renderNetworkXML builds libvirt <network> XML from a NetworkSpec. Supports nat
-// (with optional managed IP range + DHCP), bridge (host bridge passthrough), and
-// isolated networks.
-func renderNetworkXML(spec vp.NetworkSpec) string {
-	var sb strings.Builder
-	fmt.Fprintf(&sb, "<network>\n")
-	fmt.Fprintf(&sb, "  <name>%s</name>\n", xmlEscape(spec.Name))
-	switch strings.ToLower(spec.Type) {
-	case "bridge":
-		// Bridged to an existing host bridge: forward mode='bridge', no managed IP.
-		fmt.Fprintf(&sb, "  <forward mode='bridge'/>\n")
-		if spec.Bridge != "" {
-			fmt.Fprintf(&sb, "  <bridge name='%s'/>\n", xmlEscape(spec.Bridge))
-		}
-	case "isolated", "":
-		// No <forward>: a host-private isolated network.
-		bridge := spec.Bridge
-		if bridge == "" {
-			bridge = "virbr-" + sanitizeBridge(spec.Name)
-		}
-		fmt.Fprintf(&sb, "  <bridge name='%s' stp='on' delay='0'/>\n", xmlEscape(bridge))
-		appendNetworkIP(&sb, spec.CIDR)
-	default: // nat / route / managed
-		mode := strings.ToLower(spec.Type)
-		if mode != "route" {
-			mode = "nat"
-		}
-		fmt.Fprintf(&sb, "  <forward mode='%s'/>\n", mode)
-		bridge := spec.Bridge
-		if bridge == "" {
-			bridge = "virbr-" + sanitizeBridge(spec.Name)
-		}
-		fmt.Fprintf(&sb, "  <bridge name='%s' stp='on' delay='0'/>\n", xmlEscape(bridge))
-		// libvirt REQUIRES an IP for nat/route forwarding ("nat forwarding requested,
-		// but no IP address provided"). When the caller did not supply a CIDR, default
-		// to a deterministic per-name managed subnet so the common "create a NAT
-		// network" path just works (192.168.<h>.0/24, h derived from the name).
-		cidr := spec.CIDR
-		if cidr == "" {
-			cidr = defaultNATCIDR(spec.Name)
-		}
-		appendNetworkIP(&sb, cidr)
-	}
-	fmt.Fprintf(&sb, "</network>\n")
-	return sb.String()
-}
 
 // defaultNATCIDR returns a deterministic private /24 for a managed NAT/route network
 // when the caller gives no CIDR. The third octet is derived from the name hash to
@@ -2263,38 +1601,6 @@ func defaultNATCIDR(name string) string {
 	}
 	octet := 100 + int(h%100) // 100..199
 	return fmt.Sprintf("192.168.%d.0/24", octet)
-}
-
-// appendNetworkIP renders an <ip>/<dhcp> block for a managed network if a CIDR is
-// given (e.g. 192.168.50.0/24 -> address 192.168.50.1, /24, DHCP .2-.254).
-func appendNetworkIP(sb *strings.Builder, cidr string) {
-	if cidr == "" {
-		return
-	}
-	ip, ipnet, err := net.ParseCIDR(cidr)
-	if err != nil {
-		return
-	}
-	ip4 := ipnet.IP.To4()
-	if ip4 == nil {
-		return
-	}
-	_ = ip
-	prefix, _ := ipnet.Mask.Size()
-	gw := make(net.IP, len(ip4))
-	copy(gw, ip4)
-	gw[3]++ // .1 as the gateway
-	dhcpStart := make(net.IP, len(ip4))
-	copy(dhcpStart, ip4)
-	dhcpStart[3] += 2
-	dhcpEnd := make(net.IP, len(ip4))
-	copy(dhcpEnd, ip4)
-	dhcpEnd[3] = 254
-	fmt.Fprintf(sb, "  <ip address='%s' prefix='%d'>\n", gw.String(), prefix)
-	fmt.Fprintf(sb, "    <dhcp>\n")
-	fmt.Fprintf(sb, "      <range start='%s' end='%s'/>\n", dhcpStart.String(), dhcpEnd.String())
-	fmt.Fprintf(sb, "    </dhcp>\n")
-	fmt.Fprintf(sb, "  </ip>\n")
 }
 
 // renderVolumeXML builds a libvirt <volume> for StorageVolCreateXML (thin/sparse).
@@ -2685,22 +1991,6 @@ func poolTypeFromXML(raw string) string {
 	return px.Type
 }
 
-// netModeFromXML extracts the forward mode from <network><forward mode='...'>.
-func netModeFromXML(raw string) string {
-	var nx struct {
-		Forward struct {
-			Mode string `xml:"mode,attr"`
-		} `xml:"forward"`
-	}
-	if err := xml.Unmarshal([]byte(raw), &nx); err != nil {
-		return ""
-	}
-	if nx.Forward.Mode == "" {
-		return "isolated"
-	}
-	return nx.Forward.Mode
-}
-
 // renderDomainXML builds a minimal-but-valid libvirt domain XML for define/create.
 // Secure-boot OVMF firmware paths (confirmed present on the WSL libvirt host).
 //   - secureBootCodePath    : the read-only OVMF CODE built with secure-boot support.
@@ -2719,7 +2009,8 @@ const (
 // The path is derived from the (libvirt-unique) domain name, sanitized to a safe
 // filename — NOT truncated, so distinct VMs never collide on the same nvram file.
 func secureBootNVRAMPath(name string) string {
-	return filepath.Join(secureBootNVRAMDir, sanitizeFilename(name)+"_VARS.fd")
+	// A path on the HYPERVISOR (always POSIX), whatever OS UniHV itself runs on.
+	return secureBootNVRAMDir + "/" + sanitizeFilename(name) + "_VARS.fd"
 }
 
 // sanitizeFilename keeps [A-Za-z0-9._-] from name (replacing other runes with '-')
@@ -2738,217 +2029,6 @@ func sanitizeFilename(name string) string {
 	if sb.Len() == 0 {
 		return "vm"
 	}
-	return sb.String()
-}
-
-func renderDomainXML(d *libvirtDomain) string {
-	memKiB := d.MemoryKB
-	if memKiB <= 0 {
-		memKiB = 512 * 1024
-	}
-	vcpu := d.VCPUs
-	if vcpu <= 0 {
-		vcpu = 1
-	}
-	// CPU topology (Lot 4A): when an explicit topology is set, <vcpu> MUST equal
-	// sockets*cores*threads or libvirt rejects the domain. Override the flat count.
-	if n := cpuTopologyVCPUs(d.CPU); n > 0 {
-		vcpu = n
-	}
-	var sb strings.Builder
-	virtType := d.VirtType
-	if virtType == "" {
-		virtType = "kvm"
-	}
-	fmt.Fprintf(&sb, "<domain type='%s'>\n", xmlEscape(virtType))
-	fmt.Fprintf(&sb, "  <name>%s</name>\n", xmlEscape(d.Name))
-	// Template metadata (Lot 4A): UniHV marks golden-image domains with a custom
-	// <unihv:template> element. Emitted at create time when IsTemplate is set; the
-	// MarkTemplate path uses DomainSetMetadata to toggle it later.
-	if d.IsTemplate {
-		fmt.Fprintf(&sb, "  <metadata>\n")
-		fmt.Fprintf(&sb, "    <unihv:template xmlns:unihv='%s'>true</unihv:template>\n", xmlEscape(unihvMetadataNS))
-		fmt.Fprintf(&sb, "  </metadata>\n")
-	}
-	fmt.Fprintf(&sb, "  <memory unit='KiB'>%d</memory>\n", memKiB)
-	fmt.Fprintf(&sb, "  <currentMemory unit='KiB'>%d</currentMemory>\n", memKiB)
-	fmt.Fprintf(&sb, "  <vcpu placement='static'>%d</vcpu>\n", vcpu)
-	// CPU topology + model (Lot 4A): emit a <cpu> element when a topology/model is
-	// requested. Mode 'host-passthrough' (the default / empty model) exposes the host
-	// CPU verbatim; a named model uses mode 'custom'. A <topology> pins sockets/cores/
-	// threads so the guest sees the intended core layout (licensing/NUMA/perf).
-	if c := d.CPU; c != nil {
-		model := strings.TrimSpace(c.Model)
-		mode := "host-passthrough"
-		switch strings.ToLower(model) {
-		case "", "host-passthrough":
-			mode = "host-passthrough"
-			model = ""
-		case "host-model":
-			mode = "host-model"
-			model = ""
-		default:
-			mode = "custom"
-		}
-		hasTopo := c.Sockets > 0 && c.CoresPerSocket > 0 && c.ThreadsPerCore > 0
-		if mode == "custom" {
-			fmt.Fprintf(&sb, "  <cpu mode='custom' match='exact' check='partial'>\n")
-			fmt.Fprintf(&sb, "    <model fallback='allow'>%s</model>\n", xmlEscape(model))
-			if hasTopo {
-				fmt.Fprintf(&sb, "    <topology sockets='%d' cores='%d' threads='%d'/>\n", c.Sockets, c.CoresPerSocket, c.ThreadsPerCore)
-			}
-			fmt.Fprintf(&sb, "  </cpu>\n")
-		} else if hasTopo {
-			fmt.Fprintf(&sb, "  <cpu mode='%s'>\n", mode)
-			fmt.Fprintf(&sb, "    <topology sockets='%d' cores='%d' threads='%d'/>\n", c.Sockets, c.CoresPerSocket, c.ThreadsPerCore)
-			fmt.Fprintf(&sb, "  </cpu>\n")
-		} else {
-			fmt.Fprintf(&sb, "  <cpu mode='%s'/>\n", mode)
-		}
-	}
-	// CPU/memory resource control (Lot 5A): <cputune> (shares/period/quota) +
-	// <memtune> (hard_limit/soft_limit/min_guarantee). Both are top-level <domain>
-	// children, emitted only when a ResourceSpec requests them.
-	if r := d.Resources; r != nil {
-		fmt.Fprintf(&sb, "%s", renderCputuneEl(r, hostCPUMHzForTune))
-		fmt.Fprintf(&sb, "%s", renderMemtuneEl(r))
-	}
-	// Always use the modern q35 machine type so EVERY UniHV-created VM supports PCIe
-	// hot-plug (live add/remove of disks & NICs). i440fx's pci.0 bus cannot hotplug,
-	// so we no longer emit it. UEFI adds the efi firmware loader.
-	switch {
-	case d.SecureBoot:
-		// Secure Boot: pin the SECURE-BOOT OVMF firmware explicitly. The loader is
-		// the secboot CODE image (secure='yes' arms the SMM-protected boot path); the
-		// nvram is a PER-VM copy of the Microsoft-keys-enrolled VARS template so the
-		// guest's secure-boot db/KEK/PK chain validates Windows' signed bootloader.
-		// libvirt copies <nvram template=...> -> the per-VM path automatically on
-		// first define. SMM (emitted in <features> below) is REQUIRED for secure boot.
-		nvram := secureBootNVRAMPath(d.Name)
-		// NOTE: do NOT set firmware='efi' on <os> here. firmware='efi' asks libvirt to
-		// AUTOSELECT a firmware from its descriptors, which conflicts with an explicit
-		// <loader> path ("Unable to find 'efi' firmware compatible with the current
-		// configuration"). We pin the loader+nvram MANUALLY instead — the canonical way
-		// to force a specific secure-boot OVMF build.
-		fmt.Fprintf(&sb, "  <os>\n")
-		fmt.Fprintf(&sb, "    <type arch='x86_64' machine='q35'>hvm</type>\n")
-		fmt.Fprintf(&sb, "    <loader readonly='yes' secure='yes' type='pflash'>%s</loader>\n", xmlEscape(secureBootCodePath))
-		fmt.Fprintf(&sb, "    <nvram template='%s'>%s</nvram>\n", xmlEscape(secureBootVarsTemplate), xmlEscape(nvram))
-		fmt.Fprintf(&sb, "  </os>\n")
-	case d.Firmware == vp.FirmwareUEFI:
-		fmt.Fprintf(&sb, "  <os firmware='efi'><type arch='x86_64' machine='q35'>hvm</type></os>\n")
-	default:
-		fmt.Fprintf(&sb, "  <os><type arch='x86_64' machine='q35'>hvm</type></os>\n")
-	}
-	// ACPI is required by q35/UEFI on x86_64 and expected by every modern guest;
-	// APIC enables SMP/IO interrupt routing. Secure Boot additionally REQUIRES SMM
-	// (System Management Mode) so the firmware can protect the secure-boot variables.
-	if d.SecureBoot {
-		fmt.Fprintf(&sb, "  <features><acpi/><apic/><smm state='on'/></features>\n")
-	} else {
-		fmt.Fprintf(&sb, "  <features><acpi/><apic/></features>\n")
-	}
-	fmt.Fprintf(&sb, "  <devices>\n")
-	// Pre-provision ample spare pcie-root-ports so devices can be HOT-PLUGGED later
-	// (CapHotPlug) AND so the VM's own boot disk/NIC/cdrom have slots. Too few ports
-	// causes "No more available PCI slots" on a later live attach. 14 gives generous
-	// headroom (libvirt assigns the addresses automatically; unused ports are cheap).
-	for i := 1; i <= 14; i++ {
-		fmt.Fprintf(&sb, "    <controller type='pci' index='%d' model='pcie-root-port'/>\n", i)
-	}
-	// vTPM 2.0: an emulated TPM (swtpm) backing a tpm-crb device — Windows 11 requires
-	// a TPM 2.0. tpm-crb is the modern CRB interface (preferred over tpm-tis for
-	// UEFI/Win11). Independent of Secure Boot; Win11 needs BOTH (TPM + Secure Boot).
-	if d.TPM {
-		fmt.Fprintf(&sb, "    <tpm model='tpm-crb'>\n")
-		fmt.Fprintf(&sb, "      <backend type='emulator' version='2.0'/>\n")
-		fmt.Fprintf(&sb, "    </tpm>\n")
-	}
-	for _, dk := range d.Disks {
-		driver := dk.Driver
-		if driver == "" {
-			driver = "qcow2"
-		}
-		target := dk.Target
-		if target == "" {
-			target = "vda"
-		}
-		if dk.Source != "" {
-			fmt.Fprintf(&sb, "    <disk type='file' device='disk'>\n")
-			// <driver> carries discard='unmap' (TRIM passthrough, Lot 5A) when requested.
-			fmt.Fprintf(&sb, "      %s\n", renderDiskDriverEl(driver, dk.Discard))
-			fmt.Fprintf(&sb, "      <source file='%s'/>\n", xmlEscape(dk.Source))
-			fmt.Fprintf(&sb, "      <target dev='%s' bus='virtio'/>\n", xmlEscape(target))
-			// <iotune> per-disk QoS (IOPS/bandwidth throttling, Lot 5A).
-			if iot := renderIotuneEl(dk.QoS); iot != "" {
-				fmt.Fprintf(&sb, "%s", indentLines(iot, "      "))
-			}
-			fmt.Fprintf(&sb, "    </disk>\n")
-		}
-	}
-	// CD-ROM: always present so media can be MOUNTED LATER via update-device
-	// (CapHotPlug MountISO/UnmountISO). A sata cdrom cannot be hot-ADDED, so it must
-	// exist from creation. When BootISO is set it carries that ISO and is bootable;
-	// otherwise it is an empty (no <source>) cdrom ready to receive media.
-	fmt.Fprintf(&sb, "    <disk type='file' device='cdrom'>\n")
-	fmt.Fprintf(&sb, "      <driver name='qemu' type='raw'/>\n")
-	if d.BootISO != "" {
-		fmt.Fprintf(&sb, "      <source file='%s'/>\n", xmlEscape(d.BootISO))
-	}
-	fmt.Fprintf(&sb, "      <target dev='sda' bus='sata'/>\n")
-	fmt.Fprintf(&sb, "      <readonly/>\n")
-	if d.BootISO != "" {
-		fmt.Fprintf(&sb, "      <boot order='1'/>\n")
-	}
-	fmt.Fprintf(&sb, "    </disk>\n")
-	// Cloud-init NoCloud seed: a SECOND read-only cdrom carrying the 'cidata' ISO so a
-	// cloud-init-enabled guest reads its datasource (user-data + meta-data) on first
-	// boot. Uses a distinct sata target (sdb) so it coexists with the boot/media cdrom.
-	if d.SeedISO != "" {
-		fmt.Fprintf(&sb, "    <disk type='file' device='cdrom'>\n")
-		fmt.Fprintf(&sb, "      <driver name='qemu' type='raw'/>\n")
-		fmt.Fprintf(&sb, "      <source file='%s'/>\n", xmlEscape(d.SeedISO))
-		fmt.Fprintf(&sb, "      <target dev='sdb' bus='sata'/>\n")
-		fmt.Fprintf(&sb, "      <readonly/>\n")
-		fmt.Fprintf(&sb, "    </disk>\n")
-	}
-	// Windows sysprep seed (Lot 4A): a read-only cdrom carrying the autounattend.xml
-	// ISO (volid 'sysprep'). Windows Setup auto-discovers an autounattend.xml on any
-	// attached removable media, so this drives an unattended specialize/OOBE pass —
-	// the Windows analogue of the cloud-init NoCloud seed. Distinct sata target (sdc).
-	if d.SysprepISO != "" {
-		fmt.Fprintf(&sb, "    <disk type='file' device='cdrom'>\n")
-		fmt.Fprintf(&sb, "      <driver name='qemu' type='raw'/>\n")
-		fmt.Fprintf(&sb, "      <source file='%s'/>\n", xmlEscape(d.SysprepISO))
-		fmt.Fprintf(&sb, "      <target dev='sdc' bus='sata'/>\n")
-		fmt.Fprintf(&sb, "      <readonly/>\n")
-		fmt.Fprintf(&sb, "    </disk>\n")
-	}
-	for _, nic := range d.NICs {
-		if nic.Network == "" {
-			continue
-		}
-		model := nic.Model
-		if model == "" {
-			model = "virtio"
-		}
-		fmt.Fprintf(&sb, "    <interface type='network'>\n")
-		fmt.Fprintf(&sb, "      <source network='%s'/>\n", xmlEscape(nic.Network))
-		if nic.MAC != "" {
-			fmt.Fprintf(&sb, "      <mac address='%s'/>\n", xmlEscape(nic.MAC))
-		}
-		fmt.Fprintf(&sb, "      <model type='%s'/>\n", xmlEscape(model))
-		fmt.Fprintf(&sb, "    </interface>\n")
-	}
-	fmt.Fprintf(&sb, "    <console type='pty'/>\n")
-	// Always attach a VNC graphical console + a video adapter so every VM created
-	// through UniHV has a usable console (the Console feature reads this <graphics>).
-	// autoport='yes' lets libvirt pick a free port; listen 0.0.0.0 so the console
-	// proxy can reach it. (See ConsoleProvider.Console.)
-	fmt.Fprintf(&sb, "    <graphics type='vnc' port='-1' autoport='yes' listen='0.0.0.0'/>\n")
-	fmt.Fprintf(&sb, "    <video><model type='cirrus'/></video>\n")
-	fmt.Fprintf(&sb, "  </devices>\n")
-	fmt.Fprintf(&sb, "</domain>\n")
 	return sb.String()
 }
 

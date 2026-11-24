@@ -769,7 +769,7 @@ func TestValidateLiveCreateSpec(t *testing.T) {
 		return vp.VMSpec{Name: "web01", VCPUs: 2, MemoryMB: 2048,
 			Disks: []vp.DiskSpec{{CapacityGB: 20}}, NICs: []vp.NICSpec{{NetworkID: "sw", MAC: "00:15:5d:00:00:01"}}}
 	}
-	if err := validateLiveCreateSpec(base()); err != nil {
+	if err := validateLiveCreateSpec(base(), false); err != nil {
 		t.Fatalf("a plain spec must be accepted: %v", err)
 	}
 	cases := []struct {
@@ -795,14 +795,14 @@ func TestValidateLiveCreateSpec(t *testing.T) {
 	for _, c := range cases {
 		s := base()
 		c.mut(&s)
-		if err := validateLiveCreateSpec(s); !errors.Is(err, c.want) {
+		if err := validateLiveCreateSpec(s, false); !errors.Is(err, c.want) {
 			t.Errorf("%s: err=%v, want %v", c.name, err, c.want)
 		}
 	}
 	ok := base()
 	ok.CPU = &vp.CPUSpec{Sockets: 1, CoresPerSocket: 2}
 	ok.Disks[0] = vp.DiskSpec{SourcePath: `D:\Hyper-V\golden.vhdx`}
-	if err := validateLiveCreateSpec(ok); err != nil {
+	if err := validateLiveCreateSpec(ok, false); err != nil {
 		t.Errorf("matching topology + absolute source disk must be accepted: %v", err)
 	}
 }

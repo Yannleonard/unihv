@@ -1,6 +1,7 @@
 package kvm
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"path/filepath"
@@ -218,4 +219,34 @@ func (b *liveBackend) cloneDiskVolume(srcPath, baseName, format string, linked b
 		return "", mapLibvirtErr(err)
 	}
 	return path, nil
+}
+
+// cloneDiskVolumeCtx is cloneDiskVolume honouring ctx. libvirt offers no way to
+// interrupt a volume copy, so on cancellation the call returns at once and the
+// copy is deleted as soon as libvirt finishes it — the caller never keeps (or
+// leaks) a volume it was told failed.
+func (b *liveBackend) cloneDiskVolumeCtx(ctx context.Context, srcPath, baseName, format string, linked bool) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	type result struct {
+		path string
+		err  error
+	}
+	done := make(chan result, 1)
+	go func() {
+		path, err := b.cloneDiskVolume(srcPath, baseName, format, linked)
+		done <- result{path, err}
+	}()
+	select {
+	case r := <-done:
+		return r.path, r.err
+	case <-ctx.Done():
+		go func() {
+			if r := <-done; r.err == nil {
+				_ = b.deleteVolumeByPath(r.path)
+			}
+		}()
+		return "", ctx.Err()
+	}
 }

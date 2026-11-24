@@ -31,6 +31,7 @@ func TestTestDriver_Extensions(t *testing.T) {
 		// accepts ("unsupported flags … in function test…", "mutually exclusive").
 		return strings.Contains(s, "not supported by the connection driver") ||
 			strings.Contains(s, "this function is not supported") ||
+			strings.Contains(s, "live attach of device") ||
 			(strings.Contains(s, "unsupported flags") && strings.Contains(s, "in function test")) ||
 			strings.Contains(s, "are mutually exclusive")
 	}

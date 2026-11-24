@@ -4,6 +4,7 @@ package kvm
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"strconv"
@@ -230,8 +231,13 @@ func (p *Provider) HealthCheck(ctx context.Context) (vp.HealthStatus, error) {
 		return vp.HealthStatus{Healthy: false, Message: "libvirt connection unavailable",
 			CheckedAt: time.Now().UTC()}, nil
 	}
-	return vp.HealthStatus{Healthy: true, Version: p.backend.version(),
-		CheckedAt: time.Now().UTC()}, nil
+	hs := vp.HealthStatus{Healthy: true, Version: p.backend.version(), CheckedAt: time.Now().UTC()}
+	// A caveat that does not make the connection unhealthy but that the operator
+	// must see (e.g. no KVM acceleration: VMs run in software emulation).
+	if nb, ok := p.backend.(interface{ healthNote() string }); ok {
+		hs.Message = nb.healthNote()
+	}
+	return hs, nil
 }
 
 func (p *Provider) Close() error {
@@ -251,6 +257,12 @@ func (p *Provider) ListHosts(ctx context.Context) ([]vp.Host, error) {
 		return nil, vp.ErrUnsupported
 	}
 	nodes := p.backend.listNodes()
+	if e, ok := p.backend.(errInventory); ok {
+		var err error
+		if nodes, err = e.listNodesE(); err != nil {
+			return nil, err
+		}
+	}
 	out := make([]vp.Host, 0, len(nodes))
 	for _, n := range nodes {
 		out = append(out, p.normalizeNode(n))
@@ -262,7 +274,11 @@ func (p *Provider) ListVMs(ctx context.Context, opts vp.ListOptions) ([]vp.VM, e
 	if !p.caps.Has(vp.CapListVMs) {
 		return nil, vp.ErrUnsupported
 	}
-	doms := p.backend.listDomains()
+	// A failed listing is an ERROR, never an empty inventory.
+	doms, err := p.listDomainsE()
+	if err != nil {
+		return nil, err
+	}
 	out := make([]vp.VM, 0, len(doms))
 	for _, d := range doms {
 		v := p.normalizeDomain(d)
@@ -287,8 +303,11 @@ func (p *Provider) GetVM(ctx context.Context, id string) (*vp.VMDetail, error) {
 	if !p.caps.Has(vp.CapGetVM) {
 		return nil, vp.ErrUnsupported
 	}
-	d, ok := p.backend.getDomain(id)
-	if !ok {
+	d, err := p.getDomainE(id)
+	if err != nil {
+		return nil, err
+	}
+	if d == nil {
 		return nil, vp.ErrNotFound
 	}
 	v := p.normalizeDomain(d)
@@ -327,6 +346,12 @@ func (p *Provider) ListStorage(ctx context.Context) ([]vp.StoragePool, error) {
 		return nil, vp.ErrUnsupported
 	}
 	pools := p.backend.listPools()
+	if e, ok := p.backend.(errInventory); ok {
+		var err error
+		if pools, err = e.listPoolsE(); err != nil {
+			return nil, err
+		}
+	}
 	out := make([]vp.StoragePool, 0, len(pools))
 	for _, pl := range pools {
 		out = append(out, p.normalizePool(pl))
@@ -339,6 +364,12 @@ func (p *Provider) ListNetworks(ctx context.Context) ([]vp.Network, error) {
 		return nil, vp.ErrUnsupported
 	}
 	nets := p.backend.listNets()
+	if e, ok := p.backend.(errInventory); ok {
+		var err error
+		if nets, err = e.listNetsE(); err != nil {
+			return nil, err
+		}
+	}
 	out := make([]vp.Network, 0, len(nets))
 	for _, n := range nets {
 		out = append(out, p.normalizeNet(n))
@@ -357,6 +388,28 @@ func (p *Provider) CreateVM(ctx context.Context, spec vp.VMSpec) (*vp.Task, erro
 	if strings.TrimSpace(spec.Name) == "" || spec.MemoryMB <= 0 ||
 		(spec.VCPUs <= 0 && cpuTopologyVCPUs(spec.CPU) <= 0) {
 		return nil, vp.ErrInvalidSpec
+	}
+	// Enumerated options are checked up front: a typo is a clear 422, not a libvirt
+	// XML error (and never a silently ignored option).
+	for _, dk := range spec.Disks {
+		if err := validateDiskSpec(dk); err != nil {
+			return nil, err
+		}
+	}
+	for _, n := range spec.NICs {
+		if err := validateNICSpec(n); err != nil {
+			return nil, err
+		}
+	}
+	effVCPUs := spec.VCPUs
+	if n := cpuTopologyVCPUs(spec.CPU); n > 0 && (spec.Hardware == nil || spec.Hardware.MaxVCPUs == 0) {
+		effVCPUs = n
+	}
+	if err := validateHardware(spec.Hardware, effVCPUs, spec.MemoryMB, spec.CPU); err != nil {
+		return nil, err
+	}
+	if spec.Hardware != nil && spec.Hardware.MaxVCPUs > 0 && spec.VCPUs <= 0 {
+		return nil, invalid("with a vCPU hot-add maximum, give the number of vCPUs to start with")
 	}
 	uuid := p.nextID("dom")
 	// Secure Boot requires UEFI firmware (signed OVMF + SMM); force it on when the
@@ -408,28 +461,23 @@ func (p *Provider) CreateVM(ctx context.Context, spec vp.VMSpec) (*vp.Task, erro
 	}
 	// When a CPU topology is given, derive the effective vCPU count so the rest of the
 	// model (and the sim) stays consistent with sockets*cores*threads.
-	if n := cpuTopologyVCPUs(spec.CPU); n > 0 {
+	if n := cpuTopologyVCPUs(spec.CPU); n > 0 && (spec.Hardware == nil || spec.Hardware.MaxVCPUs == 0) {
 		d.VCPUs = n
 	}
-	for i, dk := range spec.Disks {
-		d.Disks = append(d.Disks, libvirtDisk{
-			Target:       "vd" + string(rune('a'+i)),
-			Driver:       string(normalizeDiskFormat(string(dk.Format))),
-			Source:       dk.SourcePath,
-			Pool:         dk.StorageID,
-			CapBytes:     int64(dk.CapacityGB * bytesPerGB),
-			QoS:          dk.QoS,
-			Provisioning: dk.Provisioning,
-			Discard:      dk.Discard,
-		})
+	if spec.Hardware != nil {
+		hw := *spec.Hardware
+		d.HW = &hw
+	}
+	for _, dk := range spec.Disks {
+		d.Disks = append(d.Disks, diskFromSpec(dk))
 	}
 	for _, n := range spec.NICs {
-		d.NICs = append(d.NICs, libvirtNIC{
-			MAC:     n.MAC,
-			Network: n.NetworkID,
-			Model:   n.Model,
-			Link:    true,
-		})
+		d.NICs = append(d.NICs, nicFromSpec(n))
+	}
+	// Disk targets follow the bus (vdX / sdX / hdX / nvmeXn1), clear of the CD-ROMs.
+	assignDiskTargets(d)
+	if err := validateDomain(d); err != nil {
+		return nil, err
 	}
 	if err := p.backend.defineDomain(d); err != nil {
 		return nil, err
@@ -500,21 +548,58 @@ func (p *Provider) DeleteVM(ctx context.Context, vmID string, opts vp.DeleteOpti
 	}
 	// DeleteDisks (live backend): remember the VM's disk images before the domain
 	// goes away. An image still referenced by ANOTHER domain is never deleted.
-	var diskPaths []string
+	var diskPaths, secrets []string
+	type poolVol struct{ pool, name string }
+	var poolVols []poolVol
 	e, live := p.ext()
+	lb, _ := p.live()
 	if live && opts.DeleteDisks {
-		inUse := map[string]bool{}
-		for _, other := range p.backend.listDomains() {
+		others, err := p.listDomainsE()
+		if err != nil {
+			return nil, err
+		}
+		inUse, secretInUse := map[string]bool{}, map[string]bool{}
+		for _, other := range others {
 			if other.UUID == vmID {
 				continue
 			}
 			for _, dk := range other.Disks {
+				inUse[dk.Pool+"\x00"+dk.Source] = true
 				inUse[dk.Source] = true
+				if dk.SecretUUID != "" {
+					secretInUse[dk.SecretUUID] = true
+				}
 			}
 		}
+		seen := map[string]bool{}
 		for _, dk := range d.Disks {
-			if dk.Source != "" && !inUse[dk.Source] {
+			switch {
+			case dk.Source == "" || dk.SrcType == "network" || dk.SrcType == "block":
+				// A network volume / raw host device is not ours to destroy by path.
+				if dk.SrcType == "block" && !inUse[dk.Source] && !seen[dk.Source] && lb != nil && lb.isVolumePath(dk.Source) {
+					seen[dk.Source] = true
+					diskPaths = append(diskPaths, dk.Source) // an LVM / iSCSI pool volume
+				}
+			case dk.SrcType == "volume":
+				if !inUse[dk.Pool+"\x00"+dk.Source] {
+					poolVols = append(poolVols, poolVol{dk.Pool, dk.Source})
+				}
+			case !inUse[dk.Source] && !seen[dk.Source]:
+				seen[dk.Source] = true
 				diskPaths = append(diskPaths, dk.Source)
+			}
+			if dk.SecretUUID != "" && !secretInUse[dk.SecretUUID] {
+				secrets = append(secrets, dk.SecretUUID)
+			}
+		}
+		// External snapshots leave overlay files and base layers behind the active
+		// image: they belong to this VM too.
+		if lb != nil {
+			for _, f := range lb.snapshotFiles(vmID) {
+				if !inUse[f] && !seen[f] {
+					seen[f] = true
+					diskPaths = append(diskPaths, f)
+				}
 			}
 		}
 	}
@@ -526,6 +611,18 @@ func (p *Provider) DeleteVM(ctx context.Context, vmID string, opts vp.DeleteOpti
 	for _, path := range diskPaths {
 		if err := e.deleteVolumeByPath(path); err != nil {
 			leftover = append(leftover, path)
+		}
+	}
+	for _, pv := range poolVols {
+		if err := e.deleteVolume(pv.pool, pv.name); err != nil {
+			leftover = append(leftover, pv.pool+"/"+pv.name)
+		}
+	}
+	if lb != nil && len(leftover) == 0 {
+		for _, s := range secrets {
+			if err := lb.deleteSecret(s); err != nil {
+				return nil, fmt.Errorf("VM and disks deleted, but the disk encryption key %s could not be removed: %w", s, err)
+			}
 		}
 	}
 	if len(leftover) > 0 {
@@ -565,20 +662,54 @@ func (p *Provider) ReconfigureVM(ctx context.Context, vmID string, spec vp.VMRec
 			d.MemoryKB = *spec.MemoryMB * 1024
 		}
 	}
-	for i, dk := range spec.AddDisks {
-		d.Disks = append(d.Disks, libvirtDisk{
-			Target:       "vd" + string(rune('a'+len(d.Disks)+i)),
-			Driver:       string(normalizeDiskFormat(string(dk.Format))),
-			Source:       dk.SourcePath,
-			Pool:         dk.StorageID,
-			CapBytes:     int64(dk.CapacityGB * bytesPerGB),
-			QoS:          dk.QoS,
-			Provisioning: dk.Provisioning,
-			Discard:      dk.Discard,
-		})
+	// LIVE backend: disks, NICs, labels, firmware, CPU, boot order and autostart are
+	// applied to libvirt for real (attach-device, <metadata>, re-define) or the call
+	// fails. Nothing below this block runs for a live provider.
+	if lb, live := p.live(); live {
+		if spec.Resources != nil {
+			if !p.caps.Has(vp.CapResourceControl) {
+				return nil, fmt.Errorf("%w: resource control is not enabled on this connection", vp.ErrUnsupported)
+			}
+			if err := lb.setResources(vmID, *spec.Resources); err != nil {
+				return nil, err
+			}
+		}
+		if err := lb.reconfigureEx(vmID, spec); err != nil {
+			return nil, err
+		}
+		return p.finishTask("reconfigureVM", vmID), nil
 	}
+	// SIM backend (hardware-free tests only): mutate the in-memory model.
+	for _, dk := range spec.AddDisks {
+		d.Disks = append(d.Disks, diskFromSpec(dk))
+	}
+	assignDiskTargets(d)
 	for _, n := range spec.AddNICs {
-		d.NICs = append(d.NICs, libvirtNIC{MAC: n.MAC, Network: n.NetworkID, Model: n.Model, Link: true})
+		d.NICs = append(d.NICs, nicFromSpec(n))
+	}
+	if spec.Firmware != nil {
+		d.Firmware = *spec.Firmware
+	}
+	if spec.CPU != nil {
+		c := *spec.CPU
+		d.CPU = &c
+		if n := cpuTopologyVCPUs(&c); n > 0 {
+			d.VCPUs = n
+		}
+	}
+	if len(spec.BootOrder) > 0 || spec.BootMenu != nil || spec.Autostart != nil {
+		if d.HW == nil {
+			d.HW = &vp.HardwareSpec{}
+		}
+		if len(spec.BootOrder) > 0 {
+			d.HW.BootOrder = append([]string(nil), spec.BootOrder...)
+		}
+		if spec.BootMenu != nil {
+			d.HW.BootMenu = *spec.BootMenu
+		}
+		if spec.Autostart != nil {
+			d.HW.Autostart = *spec.Autostart
+		}
 	}
 	// Resource control (Lot 5A): apply CPU/memory reservation/limit/shares via the
 	// live backend's <cputune>/<memtune>. CONFIG (+LIVE cgroup where libvirt allows).
@@ -599,6 +730,9 @@ func (p *Provider) ReconfigureVM(ctx context.Context, vmID string, spec vp.VMRec
 		for k, val := range spec.Labels {
 			d.Labels[k] = val
 		}
+	}
+	for _, k := range spec.RemoveLabels {
+		delete(d.Labels, k)
 	}
 	return p.finishTask("reconfigureVM", vmID), nil
 }
@@ -704,8 +838,28 @@ func (p *Provider) Clone(ctx context.Context, vmID string, spec vp.CloneSpec) (*
 			if dk.Source == "" {
 				continue
 			}
+			// Refuse what cannot be copied faithfully rather than produce a broken clone.
+			undo := func() {
+				for _, c := range copied {
+					_ = e.deleteVolumeByPath(c)
+				}
+			}
+			if dk.Encrypted {
+				undo()
+				return nil, fmt.Errorf("%w: disk %s of %q is encrypted; cloning would have to duplicate its key, which is not supported", vp.ErrUnsupported, dk.Target, src.Name)
+			}
+			if dk.SrcType == "network" || dk.SrcType == "block" || dk.SrcType == "volume" {
+				undo()
+				return nil, fmt.Errorf("%w: disk %s of %q is a %s disk; only image files in a storage pool can be cloned", vp.ErrUnsupported, dk.Target, src.Name, dk.SrcType)
+			}
 			linked := spec.Linked && src.IsTemplate && (dk.Driver == "qcow2" || dk.Driver == "raw")
-			path, err := e.cloneDiskVolume(dk.Source, fmt.Sprintf("%s-%s", spec.Name, dk.Target), dk.Driver, linked)
+			var path string
+			var err error
+			if lb, isLive := p.live(); isLive {
+				path, err = lb.cloneDiskVolumeCtx(ctx, dk.Source, fmt.Sprintf("%s-%s", spec.Name, dk.Target), dk.Driver, linked)
+			} else {
+				path, err = e.cloneDiskVolume(dk.Source, fmt.Sprintf("%s-%s", spec.Name, dk.Target), dk.Driver, linked)
+			}
 			if err != nil {
 				for _, c := range copied {
 					_ = e.deleteVolumeByPath(c)
@@ -740,6 +894,9 @@ func (p *Provider) ImportDisk(ctx context.Context, spec vp.DiskImportSpec, r io.
 	e, ok := p.ext()
 	if !ok {
 		return nil, vp.ErrUnsupported
+	}
+	if lb, isLive := p.live(); isLive {
+		return lb.importDiskCtx(ctx, spec, r)
 	}
 	return e.importDisk(spec, r)
 }
@@ -840,13 +997,26 @@ func (p *Provider) ExportVM(ctx context.Context, vmID string, format vp.DiskForm
 	// returns errNoRealDisk and we surface a clear ErrUnsupported instead of
 	// streaming a worthless stub (which would record backup/V2V as false-success).
 	if eb, ok := p.backend.(extBackend); ok {
-		rc, size, err := eb.exportDisk(vmID, format)
+		var rc io.ReadCloser
+		var size int64
+		var err error
+		if lb, isLive := p.live(); isLive {
+			rc, size, err = lb.exportDiskCtx(ctx, vmID, "", format)
+		} else {
+			rc, size, err = eb.exportDisk(vmID, format)
+		}
 		if err == nil {
 			info.SizeBytes = size
 			return rc, info, nil
 		}
 		if err == errNoRealDisk {
-			return nil, nil, fmt.Errorf("%w: disk source type not supported for export; only file-backed disks can be exported", vp.ErrUnsupported)
+			return nil, nil, fmt.Errorf("%w: this VM has no disk with storage that can be exported", vp.ErrUnsupported)
+		}
+		// A refusal already expressed as a contract sentinel is passed through.
+		for _, sentinel := range []error{vp.ErrUnsupported, vp.ErrNotFound, vp.ErrConflict, vp.ErrInvalidSpec} {
+			if errors.Is(err, sentinel) {
+				return nil, nil, err
+			}
 		}
 		return nil, nil, mapExportErr(err)
 	}
@@ -1439,7 +1609,11 @@ func (p *Provider) MigrateStorage(ctx context.Context, vmID, diskID, targetStora
 	if strings.TrimSpace(diskID) == "" || strings.TrimSpace(targetStorageID) == "" {
 		return nil, vp.ErrInvalidSpec
 	}
-	if err := e.migrateStorage(vmID, diskID, targetStorageID); err != nil {
+	if lb, isLive := p.live(); isLive {
+		if err := lb.migrateStorageCtx(ctx, vmID, diskID, targetStorageID); err != nil {
+			return nil, err
+		}
+	} else if err := e.migrateStorage(vmID, diskID, targetStorageID); err != nil {
 		return nil, err
 	}
 	return p.finishTask("migrateStorage", vmID), nil
