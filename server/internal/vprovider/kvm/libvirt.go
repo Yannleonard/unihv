@@ -96,6 +96,9 @@ func normalizeState(s libvirtState) vp.VMState {
 // enough to normalize faithfully without depending on a libvirt SDK. A real
 // backend would populate this from <domain> XML + virDomainGetInfo.
 type libvirtDomain struct {
+	// VirtType is the <domain type> to render ("" = "kvm"). Set by the live backend
+	// from the libvirt driver in use (the test driver only accepts "test").
+	VirtType string
 	UUID     string // libvirt domain UUID -> vp.VM.ID
 	Name     string
 	State    libvirtState

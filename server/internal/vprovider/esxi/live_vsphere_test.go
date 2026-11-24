@@ -37,7 +37,7 @@ func startVCSim(t *testing.T) (*Provider, *simulator.Server) {
 		server.Close()
 		t.Fatalf("newLiveBackend against vcsim: %v", err)
 	}
-	p := New("esxi-vcsim", WithBackend(be))
+	p := New("esxi-vcsim", WithCaps(LiveCaps), WithBackend(be)) // same wiring as NewLive
 	t.Cleanup(func() {
 		_ = p.Close()
 		server.Close()
@@ -176,9 +176,8 @@ func TestLiveVSphere_RealClientPath_VCSim(t *testing.T) {
 		t.Fatalf("CreateVM task not succeeded: %+v", ct)
 	}
 
-	// The frozen vprovider core returns a placeholder EntityID for create (it cannot
-	// know the vCenter-assigned moRef before the task runs) — same as the KVM live
-	// reference. So locate the really-created VM by its (real) name via the API.
+	// The create task carries the REAL moRef vCenter assigned (CreateVM_Task result);
+	// the VM listed under the requested name must be that very object.
 	all, _ := p.ListVMs(ctx, vp.ListOptions{})
 	newID := ""
 	for _, v := range all {
@@ -192,15 +191,18 @@ func TestLiveVSphere_RealClientPath_VCSim(t *testing.T) {
 	if newID == "" {
 		t.Fatal("created VM 'vcsim-created' not present in ListVMs from the real API (CreateVM_Task did not persist)")
 	}
+	if ct.EntityID != newID {
+		t.Fatalf("CreateVM task entity=%q, but the created VM's moRef is %q", ct.EntityID, newID)
+	}
 
-	// ReconfigureVM exercises the real client path. Note the frozen vprovider core
-	// mutates the struct returned by backend.getVM (no dedicated reconfigure seam
-	// method), so against a live snapshot-backed backend it does not round-trip to
-	// vCenter — same behavior as the KVM live reference. We only assert it does not
-	// error through the real path.
+	// ReconfigureVM is a real ReconfigVM_Task: the new vCPU count is read back from
+	// the API (the detailed assertions live in TestLive_ReconfigureVM).
 	four := 4
 	if _, err := p.ReconfigureVM(ctx, newID, vp.VMReconfigureSpec{VCPUs: &four}); err != nil {
 		t.Fatalf("ReconfigureVM: %v", err)
+	}
+	if rd, err := p.GetVM(ctx, newID); err != nil || rd.VCPUs != 4 {
+		t.Fatalf("after ReconfigureVM: vcpus=%v err=%v, want 4 read back from vSphere", rd, err)
 	}
 
 	if _, err := p.DeleteVM(ctx, newID, vp.DeleteOptions{Force: true, DeleteDisks: true}); err != nil {
@@ -259,9 +261,15 @@ func TestLiveVSphere_RealClientPath_VCSim(t *testing.T) {
 	}
 
 	// --- vMotion / relocate to another host (RelocateVM_Task), if >1 host ---
+	// A failure is FATAL: the relocate must really happen (detailed assertions against
+	// vcsim's own state are in TestLive_MigrateVM).
 	if len(hosts) > 1 {
-		if _, err := p.MigrateVM(ctx, target.ID, hosts[len(hosts)-1].ID, vp.MigrateOptions{Live: true}); err != nil {
-			t.Logf("MigrateVM (vMotion) returned: %v", err) // vcsim relocate may be constrained; log not fatal
+		dest := hosts[len(hosts)-1].ID
+		if _, err := p.MigrateVM(ctx, target.ID, dest, vp.MigrateOptions{Live: true}); err != nil {
+			t.Fatalf("MigrateVM (vMotion): %v", err)
+		}
+		if md, err := p.GetVM(ctx, target.ID); err != nil || md.HostID != dest {
+			t.Fatalf("after MigrateVM: host=%v err=%v, want %s", md, err, dest)
 		}
 	}
 }

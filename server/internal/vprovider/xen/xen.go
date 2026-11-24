@@ -4,6 +4,7 @@ package xen
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"strconv"
@@ -31,11 +32,14 @@ const FullCaps = vp.CapListHosts | vp.CapListVMs | vp.CapGetVM | vp.CapListClust
 	vp.CapMigrate | vp.CapExport | vp.CapClusterTopology | vp.CapNodeState |
 	vp.CapMetrics | vp.CapEvents
 
-// xapiBackend is the seam between the pure-Go normalization core and a concrete
-// XAPI transport. The default build wires it to an in-memory XAPI fake
-// (simBackend, sim_backend.go). A live XML-RPC/JSON-RPC HTTP client can be wired
-// behind //go:build xen_live (live.go) without touching this core and without any
-// go.mod dependency.
+// xapiBackend is the seam to the in-memory XAPI SIMULATOR (simBackend,
+// sim_backend.go), used by tests and the conformance suite only. Its mutators
+// return nothing because they mutate a local model that cannot fail.
+//
+// The REAL XAPI backend (*liveBackend) deliberately does NOT implement this
+// interface: every live operation returns an error, and the Provider serves a live
+// connection exclusively through xen_live.go (p.live != nil), so a live operation
+// can never be "performed" by a method that is unable to report failure.
 //
 // Methods operate in XAPI-native terms (opaque refs, power_state tokens, byte
 // sizes, a pool grouping hosts); the Provider does all contract normalization and
@@ -55,7 +59,7 @@ type xapiBackend interface {
 	listNetworks() []*xapiNetwork
 
 	// lifecycle
-	createVM(v *xapiVM) // VM.create
+	createVM(v *xapiVM)   // VM.create
 	destroyVM(ref string) // VM.destroy
 	setPowerState(ref string, s xapiPowerState)
 	vmsOnHost(hostRef string) int
@@ -77,7 +81,8 @@ type Provider struct {
 	caps      vp.CapabilityMatrix
 	clusterID string // XAPI pool opaque ref (cached from the backend pool record)
 
-	backend xapiBackend
+	backend xapiBackend  // in-memory simulator seam (nil when live is set)
+	live    *liveBackend // real XAPI session; when set, EVERY method is served by it (xen_live.go)
 	tracker *vp.TaskTracker
 
 	mu     sync.Mutex
@@ -96,8 +101,8 @@ func WithCaps(c vp.CapabilityMatrix) Option { return func(p *Provider) { p.caps 
 // to confirm the normalized Kind is wired through every entity.
 func WithKind(k vp.HypervisorKind) Option { return func(p *Provider) { p.kind = k } }
 
-// WithBackend injects an xapiBackend (default in the default build: a seeded
-// in-memory XAPI fake). Live transport is injected via the xen_live build.
+// WithBackend injects a simulator xapiBackend (default: a seeded in-memory XAPI
+// fake). A real XAPI connection is attached by NewLive, never through this option.
 func WithBackend(b xapiBackend) Option { return func(p *Provider) { p.backend = b } }
 
 // New constructs a Xen provider. With no WithBackend option it uses the seeded
@@ -111,6 +116,15 @@ func New(id string, opts ...Option) *Provider {
 	}
 	for _, o := range opts {
 		o(p)
+	}
+	if p.live != nil {
+		// LIVE: never fall back to the simulator. The pool ref is resolved lazily
+		// (liveCluster) if this first, best-effort read fails.
+		p.backend = nil
+		ctx, cancel := context.WithTimeout(context.Background(), rpcTimeout)
+		defer cancel()
+		_, _ = p.liveCluster(ctx)
+		return p
 	}
 	if p.backend == nil {
 		p.backend = newSimBackend()
@@ -146,6 +160,9 @@ func (p *Provider) ID() string                        { return p.id }
 func (p *Provider) Capabilities() vp.CapabilityMatrix { return p.caps }
 
 func (p *Provider) HealthCheck(ctx context.Context) (vp.HealthStatus, error) {
+	if p.live != nil {
+		return p.liveHealth(ctx)
+	}
 	p.mu.Lock()
 	closed := p.closed
 	p.mu.Unlock()
@@ -164,6 +181,9 @@ func (p *Provider) Close() error {
 		return nil
 	}
 	p.closed = true
+	if p.live != nil {
+		return p.live.close()
+	}
 	return p.backend.close()
 }
 
@@ -172,6 +192,9 @@ func (p *Provider) Close() error {
 func (p *Provider) ListHosts(ctx context.Context) ([]vp.Host, error) {
 	if !p.caps.Has(vp.CapListHosts) {
 		return nil, vp.ErrUnsupported
+	}
+	if p.live != nil {
+		return p.liveListHosts(ctx)
 	}
 	hosts := p.backend.listHosts()
 	out := make([]vp.Host, 0, len(hosts))
@@ -184,6 +207,9 @@ func (p *Provider) ListHosts(ctx context.Context) ([]vp.Host, error) {
 func (p *Provider) ListVMs(ctx context.Context, opts vp.ListOptions) ([]vp.VM, error) {
 	if !p.caps.Has(vp.CapListVMs) {
 		return nil, vp.ErrUnsupported
+	}
+	if p.live != nil {
+		return p.liveListVMs(ctx, opts)
 	}
 	vms := p.backend.listVMs()
 	out := make([]vp.VM, 0, len(vms))
@@ -210,6 +236,9 @@ func (p *Provider) GetVM(ctx context.Context, id string) (*vp.VMDetail, error) {
 	if !p.caps.Has(vp.CapGetVM) {
 		return nil, vp.ErrUnsupported
 	}
+	if p.live != nil {
+		return p.liveGetVM(ctx, id)
+	}
 	raw, ok := p.backend.getVM(id)
 	if !ok {
 		return nil, vp.ErrNotFound
@@ -234,6 +263,9 @@ func (p *Provider) ListClusters(ctx context.Context) ([]vp.Cluster, error) {
 	if !p.caps.Has(vp.CapListClusters) {
 		return nil, vp.ErrUnsupported
 	}
+	if p.live != nil {
+		return p.liveListClusters(ctx)
+	}
 	// XAPI has a NATIVE pool object; model exactly that pool as the contract
 	// cluster grouping every host in the pool (prompt item 3).
 	pl := p.backend.pool()
@@ -254,6 +286,9 @@ func (p *Provider) ListStorage(ctx context.Context) ([]vp.StoragePool, error) {
 	if !p.caps.Has(vp.CapListStorage) {
 		return nil, vp.ErrUnsupported
 	}
+	if p.live != nil {
+		return p.liveListStorage(ctx)
+	}
 	srs := p.backend.listSRs()
 	out := make([]vp.StoragePool, 0, len(srs))
 	for _, s := range srs {
@@ -265,6 +300,9 @@ func (p *Provider) ListStorage(ctx context.Context) ([]vp.StoragePool, error) {
 func (p *Provider) ListNetworks(ctx context.Context) ([]vp.Network, error) {
 	if !p.caps.Has(vp.CapListNetworks) {
 		return nil, vp.ErrUnsupported
+	}
+	if p.live != nil {
+		return p.liveListNetworks(ctx)
 	}
 	nets := p.backend.listNetworks()
 	out := make([]vp.Network, 0, len(nets))
@@ -282,6 +320,9 @@ func (p *Provider) CreateVM(ctx context.Context, spec vp.VMSpec) (*vp.Task, erro
 	}
 	if strings.TrimSpace(spec.Name) == "" || spec.VCPUs <= 0 || spec.MemoryMB <= 0 {
 		return nil, vp.ErrInvalidSpec
+	}
+	if p.live != nil {
+		return p.liveCreateVM(ctx, spec)
 	}
 	ref := p.newRef("VM")
 	v := &xapiVM{
@@ -328,6 +369,9 @@ func (p *Provider) PowerOp(ctx context.Context, vmID string, op vp.PowerOp) (*vp
 	if !p.caps.Has(vp.PowerOpCapability(op)) {
 		return nil, vp.ErrUnsupported
 	}
+	if p.live != nil {
+		return p.livePowerOp(ctx, vmID, op)
+	}
 	if _, ok := p.backend.getVM(vmID); !ok {
 		return nil, vp.ErrNotFound
 	}
@@ -349,6 +393,9 @@ func (p *Provider) PowerOp(ctx context.Context, vmID string, op vp.PowerOp) (*vp
 func (p *Provider) DeleteVM(ctx context.Context, vmID string, opts vp.DeleteOptions) (*vp.Task, error) {
 	if !p.caps.Has(vp.CapDeleteVM) {
 		return nil, vp.ErrUnsupported
+	}
+	if p.live != nil {
+		return p.liveDeleteVM(ctx, vmID, opts)
 	}
 	v, ok := p.backend.getVM(vmID)
 	if !ok {
@@ -372,6 +419,9 @@ func (p *Provider) DeleteVM(ctx context.Context, vmID string, opts vp.DeleteOpti
 func (p *Provider) ReconfigureVM(ctx context.Context, vmID string, spec vp.VMReconfigureSpec) (*vp.Task, error) {
 	if !p.caps.Has(vp.CapReconfigureVM) {
 		return nil, vp.ErrUnsupported
+	}
+	if p.live != nil {
+		return p.liveReconfigureVM(ctx, vmID, spec)
 	}
 	v, ok := p.backend.getVM(vmID)
 	if !ok {
@@ -425,6 +475,9 @@ func (p *Provider) Snapshot(ctx context.Context, vmID string, opts vp.SnapshotOp
 	if !p.caps.Has(vp.CapSnapshot) {
 		return nil, vp.ErrUnsupported
 	}
+	if p.live != nil {
+		return p.liveSnapshot(ctx, vmID, opts)
+	}
 	if _, ok := p.backend.getVM(vmID); !ok {
 		return nil, vp.ErrNotFound
 	}
@@ -445,6 +498,9 @@ func (p *Provider) RevertSnapshot(ctx context.Context, vmID, snapID string) (*vp
 	if !p.caps.Has(vp.CapRevertSnapshot) {
 		return nil, vp.ErrUnsupported
 	}
+	if p.live != nil {
+		return p.liveRevertSnapshot(ctx, vmID, snapID)
+	}
 	if _, ok := p.backend.getVM(vmID); !ok {
 		return nil, vp.ErrNotFound
 	}
@@ -458,6 +514,9 @@ func (p *Provider) ListSnapshots(ctx context.Context, vmID string) ([]vp.Snapsho
 	if !p.caps.Has(vp.CapSnapshot) {
 		return nil, vp.ErrUnsupported
 	}
+	if p.live != nil {
+		return p.live.listSnapshots(ctx, vmID)
+	}
 	if _, ok := p.backend.getVM(vmID); !ok {
 		return nil, vp.ErrNotFound
 	}
@@ -468,17 +527,15 @@ func (p *Provider) Clone(ctx context.Context, vmID string, spec vp.CloneSpec) (*
 	if !p.caps.Has(vp.CapClone) {
 		return nil, vp.ErrUnsupported
 	}
+	if p.live != nil {
+		return p.liveClone(ctx, vmID, spec)
+	}
 	src, ok := p.backend.getVM(vmID)
 	if !ok {
 		return nil, vp.ErrNotFound
 	}
 	if strings.TrimSpace(spec.Name) == "" {
 		return nil, vp.ErrInvalidSpec
-	}
-	// LIVE XAPI: a real clone is VM.clone / VM.copy, which is not implemented; the
-	// model copy below would create an EMPTY VM and report it as a clone.
-	if _, live := p.backend.(*liveBackend); live {
-		return nil, fmt.Errorf("%w: cloning is not implemented for live XAPI hosts yet", vp.ErrUnsupported)
 	}
 	// SIMULATOR: linked clone -> VM.clone (CoW); full clone -> VM.copy. Either way
 	// a new VM object with a fresh opaque ref.
@@ -509,20 +566,15 @@ func (p *Provider) MigrateVM(ctx context.Context, vmID, targetHost string, opts 
 	if !p.caps.Has(vp.CapMigrate) {
 		return nil, vp.ErrUnsupported
 	}
+	if p.live != nil {
+		return p.liveMigrateVM(ctx, vmID, targetHost, opts)
+	}
 	v, ok := p.backend.getVM(vmID)
 	if !ok {
 		return nil, vp.ErrNotFound
 	}
 	if _, ok := p.backend.getHost(targetHost); !ok {
 		return nil, vp.ErrInvalidSpec
-	}
-	// LIVE XAPI: perform the real VM.pool_migrate (XenMotion) and surface its
-	// error. Only the in-memory simulator moves the VM by mutating the model.
-	if lb, live := p.backend.(*liveBackend); live {
-		if err := lb.migrate(vmID, targetHost); err != nil {
-			return nil, err
-		}
-		return p.finishTask("migrate", vmID), nil
 	}
 	v.ResidentOn = targetHost
 	return p.finishTask("migrate", vmID), nil
@@ -535,34 +587,12 @@ func (p *Provider) ExportVM(ctx context.Context, vmID string, format vp.DiskForm
 	if !format.Valid() {
 		return nil, nil, vp.ErrInvalidSpec
 	}
+	if p.live != nil {
+		return p.liveExportVM(ctx, vmID, format)
+	}
 	v, ok := p.backend.getVM(vmID)
 	if !ok {
 		return nil, nil, vp.ErrNotFound
-	}
-	// LIVE path: a REAL XAPI connection is attached. Export the VM as an XVA via the
-	// XAPI HTTP export handler (GET /export?session_id=...&uuid=...), authenticated by
-	// the already-established XML-RPC session, and stream the response body straight to
-	// the caller. NO placeholder, NO buffering: a real stream or a CLEAR error.
-	if live, isLive := p.backend.(*liveBackend); isLive {
-		body, size, err := live.exportStream(ctx, v.UUID)
-		if err != nil {
-			return nil, nil, err
-		}
-		// The XAPI export artifact is an XVA archive (a tar of VM metadata + VHD disk
-		// images), not a single bare disk image. The contract's DiskFormat has no "xva"
-		// member, so we echo the caller's requested (already-validated) format as the
-		// logical target and surface the raw XVA stream; the caller treats it as an
-		// opaque V2V/backup blob. SizeBytes is the HTTP Content-Length when XAPI sends
-		// one (often -1/unknown for the chunked XVA stream).
-		info := &vp.ExportInfo{
-			Format:     format,
-			SizeBytes:  size,
-			DiskCount:  len(v.VBDs),
-			SourceVMID: vmID,
-			GuestOS:    v.OSDistro,
-			Firmware:   normalizeFirmware(v),
-		}
-		return body, info, nil
 	}
 	// Stand in for the XAPI export HTTP handler streaming the VM's xva / disk(s).
 	payload := fmt.Sprintf("XENEXPORT\x00provider=%s\x00vm=%s\x00format=%s\n", p.id, vmID, format)
@@ -582,6 +612,9 @@ func (p *Provider) ExportVM(ctx context.Context, vmID string, format vp.DiskForm
 func (p *Provider) GetClusterTopology(ctx context.Context, clusterID string) (*vp.Topology, error) {
 	if !p.caps.Has(vp.CapClusterTopology) {
 		return nil, vp.ErrUnsupported
+	}
+	if p.live != nil {
+		return p.liveTopology(ctx, clusterID)
 	}
 	pl := p.backend.pool()
 	if pl == nil || clusterID != pl.Ref {
@@ -604,6 +637,9 @@ func (p *Provider) NodeState(ctx context.Context, nodeID string) (*vp.NodeState,
 	if !p.caps.Has(vp.CapNodeState) {
 		return nil, vp.ErrUnsupported
 	}
+	if p.live != nil {
+		return p.liveNodeState(ctx, nodeID)
+	}
 	h, ok := p.backend.getHost(nodeID)
 	if !ok {
 		return nil, vp.ErrNotFound
@@ -620,15 +656,13 @@ func (p *Provider) GetMetrics(ctx context.Context, entityID string, window vp.Me
 	if !p.caps.Has(vp.CapMetrics) {
 		return nil, vp.ErrUnsupported
 	}
+	if p.live != nil {
+		return p.liveGetMetrics(ctx, entityID, window)
+	}
 	_, vmOK := p.backend.getVM(entityID)
 	_, hostOK := p.backend.getHost(entityID)
 	if !vmOK && !hostOK {
 		return nil, vp.ErrNotFound
-	}
-	// LIVE XAPI: there is no RRD collector yet. The ramp below is simulator data;
-	// serving it for a real VM would show invented figures. Report "no metrics".
-	if _, live := p.backend.(*liveBackend); live {
-		return nil, fmt.Errorf("%w: performance metrics are not collected from live XAPI hosts yet", vp.ErrUnsupported)
 	}
 	base := window.Since
 	if base.IsZero() {
@@ -657,6 +691,9 @@ func (p *Provider) GetMetrics(ctx context.Context, entityID string, window vp.Me
 func (p *Provider) StreamEvents(ctx context.Context) (<-chan vp.Event, error) {
 	if !p.caps.Has(vp.CapEvents) {
 		return nil, vp.ErrUnsupported
+	}
+	if p.live != nil {
+		return p.liveStreamEvents(ctx)
 	}
 	// REAL content only: emit one truthful vm.state event per VM reflecting its
 	// CURRENT state, then close. No fabricated heartbeat content. (xen is a
@@ -720,3 +757,5 @@ func unixUTC(s int64) time.Time { return time.Unix(s, 0).UTC() }
 
 // compile-time assertion: *Provider satisfies the contract.
 var _ vp.HypervisorProvider = (*Provider)(nil)
+
+func isNotFound(err error) bool { return errors.Is(err, vp.ErrNotFound) }

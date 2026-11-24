@@ -3,15 +3,15 @@
 // live_xmlrpc.go is a tiny, dependency-free XML-RPC codec for the XAPI wire protocol
 // (stdlib encoding/xml only). It encodes <methodCall> requests and decodes
 // <methodResponse> bodies into a generic xmlrpcValue tree, then unwraps the XAPI
-// envelope ({"Status": "Success"|"Failure", "Value"|"ErrorDescription": ...}). This
-// is the REAL XAPI client wire format spoken by XenServer / XCP-ng; the live_xapi
-// tests drive it against recorded REAL XAPI responses.
+// envelope ({"Status": "Success"|"Failure", "Value"|"ErrorDescription": ...}).
 package xen
 
 import (
 	"bytes"
 	"encoding/xml"
+	"errors"
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -39,9 +39,17 @@ const (
 	kindArray
 )
 
+// nullRef is XAPI's null object reference.
+const nullRef = "OpaqueRef:NULL"
+
 // --- value constructors (for request params) ---
 
 func xmlrpcString(s string) xmlrpcValue { return xmlrpcValue{kind: kindString, str: s} }
+
+// xmlrpcInt64 encodes a XAPI "int" parameter. XAPI ints are 64-bit and travel as
+// XML-RPC STRINGS (the XML-RPC <int> is only 32-bit), per the XenAPI wire protocol.
+func xmlrpcInt64(n int64) xmlrpcValue { return xmlrpcString(strconv.FormatInt(n, 10)) }
+
 func xmlrpcBool(v bool) xmlrpcValue {
 	s := "0"
 	if v {
@@ -49,6 +57,12 @@ func xmlrpcBool(v bool) xmlrpcValue {
 	}
 	return xmlrpcValue{kind: kindBool, str: s}
 }
+
+// xmlrpcDouble encodes a XAPI "float" parameter.
+func xmlrpcDouble(f float64) xmlrpcValue {
+	return xmlrpcValue{kind: kindDouble, str: strconv.FormatFloat(f, 'f', -1, 64)}
+}
+
 func xmlrpcStruct(m map[string]xmlrpcValue) xmlrpcValue {
 	fields := make(map[string]*xmlrpcValue, len(m))
 	for k, v := range m {
@@ -56,6 +70,26 @@ func xmlrpcStruct(m map[string]xmlrpcValue) xmlrpcValue {
 		fields[k] = &vc
 	}
 	return xmlrpcValue{kind: kindStruct, fields: fields}
+}
+
+// xmlrpcStringMap encodes a XAPI (string -> string) map.
+func xmlrpcStringMap(m map[string]string) xmlrpcValue {
+	fields := make(map[string]*xmlrpcValue, len(m))
+	for k, v := range m {
+		vc := xmlrpcString(v)
+		fields[k] = &vc
+	}
+	return xmlrpcValue{kind: kindStruct, fields: fields}
+}
+
+// xmlrpcStringSet encodes a XAPI string set (an XML-RPC array of strings).
+func xmlrpcStringSet(items ...string) xmlrpcValue {
+	out := xmlrpcValue{kind: kindArray, items: make([]*xmlrpcValue, 0, len(items))}
+	for _, s := range items {
+		vc := xmlrpcString(s)
+		out.items = append(out.items, &vc)
+	}
+	return out
 }
 
 // --- accessors (for decoded responses) ---
@@ -81,9 +115,8 @@ func (v *xmlrpcValue) structMap() map[string]*xmlrpcValue {
 	return v.fields
 }
 
-// structMapFlat flattens a record struct to a string map (scalar fields only). Used
-// for one-off record parsing (e.g. snapshot detail).
-func (v *xmlrpcValue) structMapFlat() map[string]string {
+// stringMap flattens a (string -> string) map value.
+func (v *xmlrpcValue) stringMap() map[string]string {
 	out := map[string]string{}
 	if v == nil || v.kind != kindStruct {
 		return out
@@ -148,13 +181,18 @@ func encodeValue(b *bytes.Buffer, v *xmlrpcValue) error {
 		b.WriteString("<double>" + v.str + "</double>")
 	case kindStruct:
 		b.WriteString("<struct>")
-		for name, fv := range v.fields {
+		names := make([]string, 0, len(v.fields))
+		for name := range v.fields {
+			names = append(names, name)
+		}
+		sort.Strings(names) // deterministic wire bytes
+		for _, name := range names {
 			b.WriteString("<member><name>")
 			if err := xml.EscapeText(b, []byte(name)); err != nil {
 				return err
 			}
 			b.WriteString("</name>")
-			if err := encodeValue(b, fv); err != nil {
+			if err := encodeValue(b, v.fields[name]); err != nil {
 				return err
 			}
 			b.WriteString("</member>")
@@ -177,9 +215,9 @@ func encodeValue(b *bytes.Buffer, v *xmlrpcValue) error {
 
 // xMethodResponse mirrors an XML-RPC <methodResponse> for decoding.
 type xMethodResponse struct {
-	XMLName xml.Name  `xml:"methodResponse"`
-	Params  []xParam  `xml:"params>param"`
-	Fault   *xRawVal  `xml:"fault>value"`
+	XMLName xml.Name `xml:"methodResponse"`
+	Params  []xParam `xml:"params>param"`
+	Fault   *xRawVal `xml:"fault>value"`
 }
 
 type xParam struct {
@@ -188,16 +226,19 @@ type xParam struct {
 
 // xRawVal is a raw XML-RPC <value> decoded into typed sub-elements. Exactly one of
 // the scalar/struct/array fields is populated. CharData captures the untyped-string
-// case (<value>text</value> with no type tag, valid in XML-RPC).
+// case (<value>text</value> with no type tag, valid in XML-RPC and what XAPI emits
+// for strings). DateTime is the <dateTime.iso8601> element XAPI uses for every
+// datetime field (snapshot_time, last_updated, ...).
 type xRawVal struct {
-	Str      *string     `xml:"string"`
-	Int      *string     `xml:"int"`
-	I4       *string     `xml:"i4"`
-	Bool     *string     `xml:"boolean"`
-	Double   *string     `xml:"double"`
-	Struct   *xStruct    `xml:"struct"`
-	Array    *xArray     `xml:"array"`
-	CharData string      `xml:",chardata"`
+	Str      *string  `xml:"string"`
+	Int      *string  `xml:"int"`
+	I4       *string  `xml:"i4"`
+	Bool     *string  `xml:"boolean"`
+	Double   *string  `xml:"double"`
+	DateTime *string  `xml:"dateTime.iso8601"`
+	Struct   *xStruct `xml:"struct"`
+	Array    *xArray  `xml:"array"`
+	CharData string   `xml:",chardata"`
 }
 
 type xStruct struct {
@@ -235,8 +276,8 @@ func decodeMethodResponse(raw []byte) (*xmlrpcValue, error) {
 	// XAPI wraps the real result in a struct {"Status": ..., "Value"/"ErrorDescription"}.
 	status := top.field("Status")
 	if status == nil {
-		// Not an XAPI envelope (rare) — return the value verbatim.
-		return top, nil
+		// Not an XAPI envelope: refuse it rather than guess what it means.
+		return nil, fmt.Errorf("xen: XML-RPC response is not a XAPI {Status,Value} envelope")
 	}
 	if status.text() == "Success" {
 		if val := top.field("Value"); val != nil {
@@ -274,6 +315,8 @@ func convertRawVal(r *xRawVal) *xmlrpcValue {
 		return &xmlrpcValue{kind: kindBool, str: strings.TrimSpace(*r.Bool)}
 	case r.Double != nil:
 		return &xmlrpcValue{kind: kindDouble, str: strings.TrimSpace(*r.Double)}
+	case r.DateTime != nil:
+		return &xmlrpcValue{kind: kindString, str: strings.TrimSpace(*r.DateTime)}
 	case r.Struct != nil:
 		fields := make(map[string]*xmlrpcValue, len(r.Struct.Members))
 		for i := range r.Struct.Members {
@@ -308,27 +351,56 @@ func (e *xapiFault) Error() string {
 	return "xapi: " + e.code
 }
 
-// mapXapiErr maps an XAPI error code to the contract sentinel. Codes per the XenAPI
-// error reference (xapi/ocaml/xapi-consts/api_errors.ml).
-func mapXapiErr(err error) error {
-	f, ok := err.(*xapiFault)
-	if !ok {
-		return err
+// faultCode returns the XAPI error code carried by err ("" when err is not a XAPI
+// Failure).
+func faultCode(err error) string {
+	var f *xapiFault
+	if errors.As(err, &f) {
+		return f.code
 	}
-	switch f.code {
+	return ""
+}
+
+// xapiSentinel maps a XAPI error code to the contract sentinel (nil = no mapping).
+// Codes per the XenAPI error reference (xapi/ocaml/xapi-consts/api_errors.ml).
+func xapiSentinel(code string) error {
+	switch code {
 	case "HANDLE_INVALID", "UUID_INVALID", "VM_SNAPSHOT_WITH_QUIESCE_NOT_FOUND",
 		"HOST_OFFLINE":
 		return vp.ErrNotFound
 	case "VM_BAD_POWER_STATE", "OPERATION_NOT_ALLOWED", "OTHER_OPERATION_IN_PROGRESS",
 		"VM_IS_TEMPLATE", "HOST_NOT_ENOUGH_FREE_MEMORY", "VM_REQUIRES_SR",
-		"OBJECT_NOLONGER_EXISTS", "VM_MISSING_PV_DRIVERS":
+		"OBJECT_NOLONGER_EXISTS", "VM_MISSING_PV_DRIVERS", "VM_LACKS_FEATURE",
+		"VM_LACKS_FEATURE_SHUTDOWN", "VM_LACKS_FEATURE_SUSPEND", "VDI_IN_USE",
+		"VBD_NOT_EMPTY", "VBD_IS_EMPTY", "DEVICE_ALREADY_ATTACHED",
+		"DEVICE_ALREADY_DETACHED", "DEVICE_ALREADY_EXISTS", "NO_HOSTS_AVAILABLE",
+		"HOST_DISABLED", "SR_FULL", "MAP_DUPLICATE_KEY":
 		return vp.ErrConflict
 	case "INVALID_VALUE", "FIELD_TYPE_ERROR", "VALUE_NOT_SUPPORTED",
-		"MESSAGE_PARAMETER_COUNT_MISMATCH", "INVALID_DEVICE":
+		"MESSAGE_PARAMETER_COUNT_MISMATCH", "INVALID_DEVICE", "MAC_INVALID",
+		"MAC_DUPLICATE", "MEMORY_CONSTRAINT_VIOLATION", "VBD_NOT_REMOVABLE_MEDIA":
 		return vp.ErrInvalidSpec
-	default:
+	case "MESSAGE_METHOD_UNKNOWN", "MESSAGE_REMOVED", "NOT_IMPLEMENTED",
+		"FEATURE_RESTRICTED", "LICENCE_RESTRICTION",
+		"VM_SNAPSHOT_WITH_QUIESCE_NOT_SUPPORTED", "SR_OPERATION_NOT_SUPPORTED":
+		return vp.ErrUnsupported
+	}
+	return nil
+}
+
+// mapXapiErr wraps a XAPI Failure with the matching contract sentinel while keeping
+// the XAPI code + parameters in the message (errors.Is finds the sentinel,
+// errors.As finds the *xapiFault). Transport errors and unmapped codes are returned
+// unchanged: they are still errors, never a success.
+func mapXapiErr(err error) error {
+	var f *xapiFault
+	if err == nil || !errors.As(err, &f) {
 		return err
 	}
+	if s := xapiSentinel(f.code); s != nil && !errors.Is(err, s) {
+		return fmt.Errorf("%w: %w", s, err)
+	}
+	return err
 }
 
 // parseXapiTime parses an XAPI dateTime.iso8601 ("20240115T13:45:00Z" or RFC3339).

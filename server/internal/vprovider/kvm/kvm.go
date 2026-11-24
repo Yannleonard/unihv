@@ -448,6 +448,14 @@ func (p *Provider) PowerOp(ctx context.Context, vmID string, op vp.PowerOp) (*vp
 	if _, ok := p.backend.getDomain(vmID); !ok {
 		return nil, vp.ErrNotFound
 	}
+	// LIVE backend: the backend treats "set running" on an already-running domain
+	// as a hard RESET. That is right for PowerReset only — a Start (or Resume) on a
+	// VM that is already running must not reboot it under the user's feet.
+	if _, live := p.ext(); live && (op == vp.PowerStart || op == vp.PowerResume) {
+		if d, ok := p.backend.getDomain(vmID); ok && normalizeState(d.State) == vp.StateRunning {
+			return nil, fmt.Errorf("%w: the VM is already running", vp.ErrConflict)
+		}
+	}
 	var err error
 	switch op {
 	case vp.PowerStart, vp.PowerResume, vp.PowerReset:

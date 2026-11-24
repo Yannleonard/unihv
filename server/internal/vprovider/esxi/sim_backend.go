@@ -200,16 +200,17 @@ func (b *simBackend) listNetworks() []*vsphereNetwork {
 	return append([]*vsphereNetwork(nil), b.networks...)
 }
 
-func (b *simBackend) createVM(vm *vsphereVM) {
+func (b *simBackend) createVM(vm *vsphereVM) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if _, exists := b.vms[vm.MoRef]; !exists {
 		b.order = append(b.order, vm.MoRef)
 	}
 	b.vms[vm.MoRef] = vm
+	return nil
 }
 
-func (b *simBackend) destroyVM(moRef string) {
+func (b *simBackend) destroyVM(moRef string) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	delete(b.vms, moRef)
@@ -220,14 +221,18 @@ func (b *simBackend) destroyVM(moRef string) {
 			break
 		}
 	}
+	return nil
 }
 
-func (b *simBackend) setPower(moRef string, s powerState) {
+func (b *simBackend) setPower(moRef string, s powerState) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if vm, ok := b.vms[moRef]; ok {
-		vm.Power = s
+	vm, ok := b.vms[moRef]
+	if !ok {
+		return vp.ErrNotFound
 	}
+	vm.Power = s
+	return nil
 }
 
 func (b *simBackend) vmsOnHost(hostRef string) int {
@@ -251,13 +256,14 @@ func (b *simBackend) listSnapshots(moRef string) []vp.Snapshot {
 	return out
 }
 
-func (b *simBackend) createSnapshot(moRef string, snap vp.Snapshot) {
+func (b *simBackend) createSnapshot(moRef string, snap vp.Snapshot) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	for i := range b.snapshots[moRef] {
 		b.snapshots[moRef][i].IsCurrent = false
 	}
 	b.snapshots[moRef] = append(b.snapshots[moRef], snap)
+	return nil
 }
 
 func (b *simBackend) setCurrentSnapshot(moRef, snapID string) bool {

@@ -129,6 +129,15 @@ type hypervVM struct {
 	Labels    map[string]string
 	Protected bool  // e.g. a system/critical VM the UI must not delete
 	Created   int64 // unix seconds (Msvm_VirtualSystemSettingData.CreationTime)
+
+	// StateRaw, when set, is the EnabledState number exactly as the hypervisor
+	// reported it (a live root\virtualization\v2 host uses other numbers than the
+	// model's enabledState for some states); it is surfaced verbatim as VM.StateRaw.
+	StateRaw string
+	// Snapshots is the checkpoint count when the backend already read it with the VM
+	// (SnapshotsKnown); otherwise the Provider asks the backend.
+	Snapshots      int
+	SnapshotsKnown bool
 }
 
 // hypervDisk subsets a VHDX/VHD virtual hard disk attached via a synthetic SCSI/IDE
@@ -239,7 +248,14 @@ func (p *Provider) normalizeVM(vm *hypervVM) vp.VM {
 			Connected: n.Connected,
 		})
 	}
-	v.SnapshotCount = len(p.backend.listSnapshots(vm.VMID))
+	if vm.StateRaw != "" {
+		v.StateRaw = vm.StateRaw
+	}
+	if vm.SnapshotsKnown {
+		v.SnapshotCount = vm.Snapshots
+	} else if snaps, err := p.backend.listSnapshots(vm.VMID); err == nil {
+		v.SnapshotCount = len(snaps)
+	}
 	return v
 }
 

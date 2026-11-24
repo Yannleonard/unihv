@@ -676,8 +676,11 @@ func nativeFormat(k vp.HypervisorKind) vp.DiskFormat {
 		return vp.DiskVMDK
 	case vp.KindHyperV:
 		return vp.DiskVHDX
-	case vp.KindKVM, vp.KindXen:
+	case vp.KindKVM:
 		return vp.DiskQcow2
+	case vp.KindXen:
+		// XAPI exports and imports VHD (export_raw_vdi), not qcow2.
+		return vp.DiskVHD
 	default:
 		return vp.DiskRaw
 	}

@@ -266,3 +266,24 @@ func (b *simBackend) pool() *xapiPool {
 
 // compile-time assertion: *simBackend satisfies xapiBackend.
 var _ xapiBackend = (*simBackend)(nil)
+
+// deleteSnapshot removes one snapshot from the model, re-parenting its children.
+func (b *simBackend) deleteSnapshot(ref, snapID string) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	snaps := b.snapshots[ref]
+	for i := range snaps {
+		if snaps[i].ID != snapID {
+			continue
+		}
+		parent := snaps[i].ParentID
+		for j := range snaps {
+			if snaps[j].ParentID == snapID {
+				snaps[j].ParentID = parent
+			}
+		}
+		b.snapshots[ref] = append(snaps[:i], snaps[i+1:]...)
+		return true
+	}
+	return false
+}

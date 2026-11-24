@@ -4,6 +4,7 @@ package esxi
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"strconv"
@@ -55,15 +56,15 @@ type vsphereBackend interface {
 	listDatastores() []*vsphereDatastore
 	listNetworks() []*vsphereNetwork
 
-	// lifecycle
-	createVM(vm *vsphereVM) // create/register a new VM
-	destroyVM(moRef string) // delete a VM
-	setPower(moRef string, s powerState)
+	// lifecycle (a failed write is RETURNED, never swallowed)
+	createVM(vm *vsphereVM) error // create/register a new VM
+	destroyVM(moRef string) error // delete a VM
+	setPower(moRef string, s powerState) error
 	vmsOnHost(hostRef string) int
 
 	// snapshots
 	listSnapshots(moRef string) []vp.Snapshot
-	createSnapshot(moRef string, snap vp.Snapshot)
+	createSnapshot(moRef string, snap vp.Snapshot) error
 	setCurrentSnapshot(moRef, snapID string) bool
 }
 
@@ -132,6 +133,15 @@ func (p *Provider) HealthCheck(ctx context.Context) (vp.HealthStatus, error) {
 	p.mu.Lock()
 	closed := p.closed
 	p.mu.Unlock()
+	if lb, live := p.live(); live && !closed {
+		// LIVE: a real round-trip on the caller's context; the reason is reported.
+		if err := lb.probe(ctx); err != nil {
+			return vp.HealthStatus{Healthy: false, Message: err.Error(),
+				CheckedAt: time.Now().UTC()}, nil
+		}
+		return vp.HealthStatus{Healthy: true, Version: lb.version(),
+			CheckedAt: time.Now().UTC()}, nil
+	}
 	if closed || !p.backend.healthy() {
 		return vp.HealthStatus{Healthy: false, Message: "vSphere connection unavailable",
 			CheckedAt: time.Now().UTC()}, nil
@@ -156,7 +166,10 @@ func (p *Provider) ListHosts(ctx context.Context) ([]vp.Host, error) {
 	if !p.caps.Has(vp.CapListHosts) {
 		return nil, vp.ErrUnsupported
 	}
-	hosts := p.backend.listHosts()
+	hosts, err := p.hostModels(ctx)
+	if err != nil {
+		return nil, err
+	}
 	out := make([]vp.Host, 0, len(hosts))
 	for _, h := range hosts {
 		out = append(out, p.normalizeHost(h))
@@ -168,7 +181,10 @@ func (p *Provider) ListVMs(ctx context.Context, opts vp.ListOptions) ([]vp.VM, e
 	if !p.caps.Has(vp.CapListVMs) {
 		return nil, vp.ErrUnsupported
 	}
-	vms := p.backend.listVMs()
+	vms, err := p.vmModels(ctx)
+	if err != nil {
+		return nil, err
+	}
 	out := make([]vp.VM, 0, len(vms))
 	for _, vm := range vms {
 		v := p.normalizeVM(vm)
@@ -193,9 +209,9 @@ func (p *Provider) GetVM(ctx context.Context, id string) (*vp.VMDetail, error) {
 	if !p.caps.Has(vp.CapGetVM) {
 		return nil, vp.ErrUnsupported
 	}
-	vm, ok := p.backend.getVM(id)
-	if !ok {
-		return nil, vp.ErrNotFound
+	vm, err := p.vmModel(ctx, id)
+	if err != nil {
+		return nil, err
 	}
 	v := p.normalizeVM(vm)
 	// Raw mirrors what a vSphere inspect would surface (managed-object view).
@@ -217,7 +233,10 @@ func (p *Provider) ListClusters(ctx context.Context) ([]vp.Cluster, error) {
 	if !p.caps.Has(vp.CapListClusters) {
 		return nil, vp.ErrUnsupported
 	}
-	cls := p.backend.listClusters()
+	cls, err := p.clusterModels(ctx)
+	if err != nil {
+		return nil, err
+	}
 	out := make([]vp.Cluster, 0, len(cls))
 	for _, c := range cls {
 		out = append(out, p.normalizeCluster(c))
@@ -229,7 +248,10 @@ func (p *Provider) ListStorage(ctx context.Context) ([]vp.StoragePool, error) {
 	if !p.caps.Has(vp.CapListStorage) {
 		return nil, vp.ErrUnsupported
 	}
-	dss := p.backend.listDatastores()
+	dss, err := p.datastoreModels(ctx)
+	if err != nil {
+		return nil, err
+	}
 	out := make([]vp.StoragePool, 0, len(dss))
 	for _, d := range dss {
 		out = append(out, p.normalizeDatastore(d))
@@ -241,7 +263,10 @@ func (p *Provider) ListNetworks(ctx context.Context) ([]vp.Network, error) {
 	if !p.caps.Has(vp.CapListNetworks) {
 		return nil, vp.ErrUnsupported
 	}
-	nets := p.backend.listNetworks()
+	nets, err := p.networkModels(ctx)
+	if err != nil {
+		return nil, err
+	}
 	out := make([]vp.Network, 0, len(nets))
 	for _, n := range nets {
 		out = append(out, p.normalizeNetwork(n))
@@ -257,6 +282,14 @@ func (p *Provider) CreateVM(ctx context.Context, spec vp.VMSpec) (*vp.Task, erro
 	}
 	if strings.TrimSpace(spec.Name) == "" || spec.VCPUs <= 0 || spec.MemoryMB <= 0 {
 		return nil, vp.ErrInvalidSpec
+	}
+	// LIVE vSphere: a real CreateVM_Task; the task carries the moRef vCenter assigned.
+	if lb, live := p.live(); live {
+		id, err := lb.vmCreate(ctx, spec)
+		if err != nil {
+			return nil, err
+		}
+		return p.finishTask("createVM", id), nil
 	}
 	moRef := p.nextID("vm")
 	vm := &vsphereVM{
@@ -290,7 +323,9 @@ func (p *Provider) CreateVM(ctx context.Context, spec vp.VMSpec) (*vp.Task, erro
 			Connected:   true,
 		})
 	}
-	p.backend.createVM(vm)
+	if err := p.backend.createVM(vm); err != nil {
+		return nil, err
+	}
 	return p.finishTask("createVM", moRef), nil
 }
 
@@ -301,19 +336,28 @@ func (p *Provider) PowerOp(ctx context.Context, vmID string, op vp.PowerOp) (*vp
 	if !p.caps.Has(vp.PowerOpCapability(op)) {
 		return nil, vp.ErrUnsupported
 	}
-	if _, ok := p.backend.getVM(vmID); !ok {
-		return nil, vp.ErrNotFound
+	vm, err := p.vmModel(ctx, vmID)
+	if err != nil {
+		return nil, err
 	}
+	// LIVE vSphere: the real power task; its fault (e.g. InvalidPowerState when the
+	// VM is already in the requested state) is returned as ErrConflict.
+	if lb, live := p.live(); live {
+		return p.livePowerOp(ctx, lb, vm, op)
+	}
+	target := powerOn
 	switch op {
 	case vp.PowerStart, vp.PowerResume, vp.PowerReset:
 		// PowerOnVM_Task / reset / resume from suspend -> poweredOn.
-		p.backend.setPower(vmID, powerOn)
 	case vp.PowerStop:
 		// ShutdownGuest / PowerOffVM_Task -> poweredOff.
-		p.backend.setPower(vmID, powerOff)
+		target = powerOff
 	case vp.PowerSuspend:
 		// SuspendVM_Task -> suspended (memory state saved).
-		p.backend.setPower(vmID, powerSuspended)
+		target = powerSuspended
+	}
+	if err := p.backend.setPower(vmID, target); err != nil {
+		return nil, err
 	}
 	return p.finishTask("powerOp", vmID), nil
 }
@@ -322,9 +366,9 @@ func (p *Provider) DeleteVM(ctx context.Context, vmID string, opts vp.DeleteOpti
 	if !p.caps.Has(vp.CapDeleteVM) {
 		return nil, vp.ErrUnsupported
 	}
-	vm, ok := p.backend.getVM(vmID)
-	if !ok {
-		return nil, vp.ErrNotFound
+	vm, err := p.vmModel(ctx, vmID)
+	if err != nil {
+		return nil, err
 	}
 	if vm.Protected {
 		return nil, vp.ErrConflict
@@ -332,11 +376,27 @@ func (p *Provider) DeleteVM(ctx context.Context, vmID string, opts vp.DeleteOpti
 	if normalizeState(vm.Power) == vp.StateRunning && !opts.Force {
 		return nil, vp.ErrConflict
 	}
+	// LIVE vSphere: PowerOffVM_Task (when forced) then Destroy_Task / UnregisterVM.
+	if lb, live := p.live(); live {
+		if vm.Power != powerOff && opts.Force {
+			if err := lb.powerOff(ctx, vmID); err != nil {
+				return nil, fmt.Errorf("power off before delete: %w", err)
+			}
+		}
+		if err := lb.vmDestroy(ctx, vmID, opts.DeleteDisks); err != nil {
+			return nil, err
+		}
+		return p.finishTask("deleteVM", vmID), nil
+	}
 	// Force on a running VM powers it off first (PowerOffVM_Task).
 	if normalizeState(vm.Power) == vp.StateRunning && opts.Force {
-		p.backend.setPower(vmID, powerOff)
+		if err := p.backend.setPower(vmID, powerOff); err != nil {
+			return nil, err
+		}
 	}
-	p.backend.destroyVM(vmID)
+	if err := p.backend.destroyVM(vmID); err != nil {
+		return nil, err
+	}
 	return p.finishTask("deleteVM", vmID), nil
 }
 
@@ -344,14 +404,21 @@ func (p *Provider) ReconfigureVM(ctx context.Context, vmID string, spec vp.VMRec
 	if !p.caps.Has(vp.CapReconfigureVM) {
 		return nil, vp.ErrUnsupported
 	}
-	vm, ok := p.backend.getVM(vmID)
-	if !ok {
-		return nil, vp.ErrNotFound
+	vm, err := p.vmModel(ctx, vmID)
+	if err != nil {
+		return nil, err
+	}
+	if (spec.VCPUs != nil && *spec.VCPUs <= 0) || (spec.MemoryMB != nil && *spec.MemoryMB <= 0) {
+		return nil, vp.ErrInvalidSpec
+	}
+	// LIVE vSphere: a real ReconfigVM_Task (the model below is simulator-only).
+	if lb, live := p.live(); live {
+		if err := lb.reconfigure(ctx, vmID, spec); err != nil {
+			return nil, err
+		}
+		return p.finishTask("reconfigureVM", vmID), nil
 	}
 	if spec.VCPUs != nil {
-		if *spec.VCPUs <= 0 {
-			return nil, vp.ErrInvalidSpec
-		}
 		vm.NumCPU = *spec.VCPUs
 	}
 	if spec.MemoryMB != nil {
@@ -395,8 +462,15 @@ func (p *Provider) Snapshot(ctx context.Context, vmID string, opts vp.SnapshotOp
 	if !p.caps.Has(vp.CapSnapshot) {
 		return nil, vp.ErrUnsupported
 	}
-	if _, ok := p.backend.getVM(vmID); !ok {
-		return nil, vp.ErrNotFound
+	if _, err := p.vmModel(ctx, vmID); err != nil {
+		return nil, err
+	}
+	// LIVE vSphere: CreateSnapshot_Task honouring the memory / quiesce options.
+	if lb, live := p.live(); live {
+		if _, err := lb.snapshotCreate(ctx, vmID, opts); err != nil {
+			return nil, err
+		}
+		return p.finishTask("snapshot", vmID), nil
 	}
 	snap := vp.Snapshot{
 		ID:          p.nextID("snapshot"),
@@ -407,7 +481,9 @@ func (p *Provider) Snapshot(ctx context.Context, vmID string, opts vp.SnapshotOp
 		IsCurrent:   true,
 		CreatedAt:   time.Now().UTC(),
 	}
-	p.backend.createSnapshot(vmID, snap)
+	if err := p.backend.createSnapshot(vmID, snap); err != nil {
+		return nil, err
+	}
 	return p.finishTask("snapshot", vmID), nil
 }
 
@@ -415,8 +491,15 @@ func (p *Provider) RevertSnapshot(ctx context.Context, vmID, snapID string) (*vp
 	if !p.caps.Has(vp.CapRevertSnapshot) {
 		return nil, vp.ErrUnsupported
 	}
-	if _, ok := p.backend.getVM(vmID); !ok {
-		return nil, vp.ErrNotFound
+	if _, err := p.vmModel(ctx, vmID); err != nil {
+		return nil, err
+	}
+	// LIVE vSphere: RevertToSnapshot_Task (unknown snapshot -> ErrNotFound).
+	if lb, live := p.live(); live {
+		if err := lb.revertSnapshot(ctx, vmID, snapID); err != nil {
+			return nil, err
+		}
+		return p.finishTask("revertSnapshot", vmID), nil
 	}
 	if !p.backend.setCurrentSnapshot(vmID, snapID) {
 		return nil, vp.ErrNotFound
@@ -428,6 +511,9 @@ func (p *Provider) ListSnapshots(ctx context.Context, vmID string) ([]vp.Snapsho
 	if !p.caps.Has(vp.CapSnapshot) {
 		return nil, vp.ErrUnsupported
 	}
+	if lb, live := p.live(); live {
+		return lb.snapshots(ctx, vmID)
+	}
 	if _, ok := p.backend.getVM(vmID); !ok {
 		return nil, vp.ErrNotFound
 	}
@@ -438,18 +524,21 @@ func (p *Provider) Clone(ctx context.Context, vmID string, spec vp.CloneSpec) (*
 	if !p.caps.Has(vp.CapClone) {
 		return nil, vp.ErrUnsupported
 	}
-	src, ok := p.backend.getVM(vmID)
-	if !ok {
-		return nil, vp.ErrNotFound
+	src, err := p.vmModel(ctx, vmID)
+	if err != nil {
+		return nil, err
 	}
 	if strings.TrimSpace(spec.Name) == "" {
 		return nil, vp.ErrInvalidSpec
 	}
-	// LIVE vSphere: a real clone is a CloneVM_Task that copies the disks. That is
-	// not implemented; the model copy below would create an EMPTY VM and report it
-	// as a clone, so refuse instead.
-	if _, live := p.backend.(*liveBackend); live {
-		return nil, fmt.Errorf("%w: cloning is not implemented for live vSphere hosts yet", vp.ErrUnsupported)
+	// LIVE vSphere: a real CloneVM_Task (full copy; linked when requested and the
+	// source has a snapshot). The task carries the clone's real moRef.
+	if lb, live := p.live(); live {
+		id, err := lb.clone(ctx, vmID, spec)
+		if err != nil {
+			return nil, err
+		}
+		return p.finishTask("clone", id), nil
 	}
 	moRef := p.nextID("vm")
 	clone := *src
@@ -468,7 +557,9 @@ func (p *Provider) Clone(ctx context.Context, vmID string, spec vp.CloneSpec) (*
 	clone.Disks = append([]vsphereDisk(nil), src.Disks...)
 	clone.NICs = append([]vsphereNIC(nil), src.NICs...)
 	clone.GuestIPs = append([]string(nil), src.GuestIPs...)
-	p.backend.createVM(&clone)
+	if err := p.backend.createVM(&clone); err != nil {
+		return nil, err
+	}
 	return p.finishTask("clone", moRef), nil
 }
 
@@ -478,17 +569,20 @@ func (p *Provider) MigrateVM(ctx context.Context, vmID, targetHost string, opts 
 	if !p.caps.Has(vp.CapMigrate) {
 		return nil, vp.ErrUnsupported
 	}
-	vm, ok := p.backend.getVM(vmID)
-	if !ok {
-		return nil, vp.ErrNotFound
+	vm, err := p.vmModel(ctx, vmID)
+	if err != nil {
+		return nil, err
 	}
-	if _, ok := p.backend.getHost(targetHost); !ok {
-		return nil, vp.ErrInvalidSpec
+	if _, err := p.hostModel(ctx, targetHost); err != nil {
+		if errors.Is(err, vp.ErrNotFound) {
+			return nil, vp.ErrInvalidSpec
+		}
+		return nil, err
 	}
 	// LIVE vSphere: perform the real vMotion / relocate and surface its error. Only
 	// the in-memory simulator re-places the VM by mutating the model.
-	if lb, live := p.backend.(*liveBackend); live {
-		if err := lb.migrate(vmID, targetHost, opts.Live); err != nil {
+	if lb, live := p.live(); live {
+		if err := lb.migrate(ctx, vmID, targetHost, opts.TargetStorage); err != nil {
 			return nil, err
 		}
 		return p.finishTask("migrate", vmID), nil
@@ -504,9 +598,9 @@ func (p *Provider) ExportVM(ctx context.Context, vmID string, format vp.DiskForm
 	if !format.Valid() {
 		return nil, nil, vp.ErrInvalidSpec
 	}
-	vm, ok := p.backend.getVM(vmID)
-	if !ok {
-		return nil, nil, vp.ErrNotFound
+	vm, err := p.vmModel(ctx, vmID)
+	if err != nil {
+		return nil, nil, err
 	}
 	// LIVE path: a real vSphere connection is attached. Perform a REAL OVF/VMDK
 	// export over an HttpNfcLease (VirtualMachine.ExportVm -> device-URL download).
@@ -549,17 +643,29 @@ func (p *Provider) GetClusterTopology(ctx context.Context, clusterID string) (*v
 	if !p.caps.Has(vp.CapClusterTopology) {
 		return nil, vp.ErrUnsupported
 	}
-	cl, ok := p.backend.getCluster(clusterID)
-	if !ok {
-		return nil, vp.ErrNotFound
+	cl, err := p.clusterModel(ctx, clusterID)
+	if err != nil {
+		return nil, err
+	}
+	hosts, err := p.hostModels(ctx)
+	if err != nil {
+		return nil, err
+	}
+	vms, err := p.vmModels(ctx)
+	if err != nil {
+		return nil, err
+	}
+	byID := make(map[string]*vsphereHost, len(hosts))
+	for _, h := range hosts {
+		byID[h.MoRef] = h
 	}
 	top := &vp.Topology{ClusterID: clusterID, Placement: map[string]string{}}
 	for _, hid := range cl.HostIDs {
-		if h, ok := p.backend.getHost(hid); ok {
+		if h, ok := byID[hid]; ok {
 			top.Nodes = append(top.Nodes, p.hostNodeState(h))
 		}
 	}
-	for _, vm := range p.backend.listVMs() {
+	for _, vm := range vms {
 		if vm.ClusterID == clusterID {
 			top.Placement[vm.MoRef] = vm.HostRef
 		}
@@ -571,9 +677,9 @@ func (p *Provider) NodeState(ctx context.Context, nodeID string) (*vp.NodeState,
 	if !p.caps.Has(vp.CapNodeState) {
 		return nil, vp.ErrUnsupported
 	}
-	h, ok := p.backend.getHost(nodeID)
-	if !ok {
-		return nil, vp.ErrNotFound
+	h, err := p.hostModel(ctx, nodeID)
+	if err != nil {
+		return nil, err
 	}
 	ns := p.hostNodeState(h)
 	return &ns, nil
@@ -585,16 +691,15 @@ func (p *Provider) GetMetrics(ctx context.Context, entityID string, window vp.Me
 	if !p.caps.Has(vp.CapMetrics) {
 		return nil, vp.ErrUnsupported
 	}
+	// LIVE vSphere: real PerformanceManager statistics (QueryPerf). The ramp below is
+	// simulator data and is never served for a real VM or host.
+	if lb, live := p.live(); live {
+		return p.liveMetrics(ctx, lb, entityID, window)
+	}
 	_, vmOK := p.backend.getVM(entityID)
 	_, hostOK := p.backend.getHost(entityID)
 	if !vmOK && !hostOK {
 		return nil, vp.ErrNotFound
-	}
-	// LIVE vSphere: there is no PerformanceManager collector yet. The ramp below
-	// is simulator data; serving it for a real VM would show invented CPU/memory
-	// figures (and feed them to alarms and rightsizing). Report "no metrics".
-	if _, live := p.backend.(*liveBackend); live {
-		return nil, fmt.Errorf("%w: performance metrics are not collected from live vSphere hosts yet", vp.ErrUnsupported)
 	}
 	base := window.Since
 	if base.IsZero() {
@@ -623,6 +728,10 @@ func (p *Provider) GetMetrics(ctx context.Context, entityID string, window vp.Me
 func (p *Provider) StreamEvents(ctx context.Context) (<-chan vp.Event, error) {
 	if !p.caps.Has(vp.CapEvents) {
 		return nil, vp.ErrUnsupported
+	}
+	// LIVE vSphere: a real EventManager subscription (see liveEvents).
+	if lb, live := p.live(); live {
+		return p.liveEvents(ctx, lb), nil
 	}
 	// REAL content only: emit one truthful vm.state event per VM reflecting its
 	// CURRENT state, then close. No fabricated heartbeat content. (esxi is a

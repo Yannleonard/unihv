@@ -1,44 +1,34 @@
 // modeled on server/internal/vprovider/kvm/live_libvirt.go (see CASTOR-REUSE.md)
 //
-// live_xapi.go is the REAL Xen/XAPI backend. It speaks the OFFICIAL XenAPI (XAPI)
-// over its XML-RPC wire protocol using ONLY the Go standard library
-// (net/http + encoding/xml) — NO external XAPI SDK — so it is CGO-free, carries NO
-// build tag, and keeps go.mod lean (D-005 / D-007). It satisfies the existing
-// xapiBackend seam (xen.go) so the pure-Go normalization core in xen.go / xapi.go is
-// reused verbatim against a real XenServer / XCP-ng pool master (or, in tests,
-// against recorded REAL XAPI XML-RPC responses served over httptest — proving the
-// real XML-RPC request-encode / response-decode client code, exercised against the
-// real wire protocol).
+// live_xapi.go is the transport + session layer of the REAL Xen/XAPI backend. It
+// speaks the XenAPI (XAPI) XML-RPC wire protocol using ONLY the Go standard library
+// (net/http + encoding/xml), so it is CGO-free and adds nothing to go.mod.
 //
-// Official XAPI methods used (XML-RPC, POST to https://<master>/ , path "/"):
-//   session  : session.login_with_password(user, pass, "", "") -> session ref;
-//              session.logout
-//   inventory: VM.get_all_records / host.get_all_records / pool.get_all_records /
-//              SR.get_all_records / network.get_all_records
-//   lifecycle: VM.start / VM.clean_shutdown / VM.hard_shutdown / VM.hard_reboot /
-//              VM.suspend / VM.resume ; VM.destroy
-//   snapshots: VM.snapshot / VM.revert (snapshots are themselves VM objects)
-//   clone    : VM.clone (CoW) / VM.copy (full)
-//   migrate  : VM.pool_migrate (XenMotion)
-//   events   : event.next (long-poll; surfaced via the provider event stream)
+// Design rules (owner rule #1: no fabricated data, no false success):
+//   - every operation returns an error; nothing is swallowed. liveBackend
+//     deliberately does NOT implement the void xapiBackend seam used by the
+//     in-memory simulator, so the compiler guarantees the live path can never go
+//     through a method that cannot report failure.
+//   - the caller's context is propagated to every HTTP request.
+//   - an expired session (XAPI Failure SESSION_INVALID) triggers ONE re-login and
+//     ONE retry of the call (the failed call was not executed, so this is safe for
+//     mutating calls too).
+//   - XAPI Failures are mapped to the contract sentinels by mapXapiErr.
 //
-// XAPI replies are XML-RPC structs with Status="Success"|"Failure"; a Failure
-// carries an ErrorDescription string array whose first element is the error code
-// (e.g. HANDLE_INVALID, VM_BAD_POWER_STATE). mapXapiErr maps those to the contract
-// sentinels. The seam methods are synchronous and DO NOT return errors (they mirror
-// an in-memory model), so the live backend performs the RPC eagerly, records the last
-// transport error, and flips healthy()->false on a hard transport failure.
+// The operations themselves live in live_inventory.go, live_ops.go,
+// live_metrics.go, live_events.go and live_export.go.
 package xen
 
 import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -46,23 +36,63 @@ import (
 	vp "github.com/gtek-it/castor/server/internal/vprovider"
 )
 
-// liveBackend is the real, pure-Go XAPI XML-RPC backend.
-type liveBackend struct {
-	url    string
-	client *http.Client
+// LiveCaps is what a LIVE XAPI provider advertises: every operation below is
+// implemented against XAPI and exercised by the wire-protocol tests
+// (live_*_test.go). Bits for optional interfaces that are NOT implemented for XAPI
+// (console, network write, storage write, guest agent, resource control, disk QoS,
+// storage migration, disk import) are deliberately absent.
+const LiveCaps = FullCaps | vp.CapMaintenance | vp.CapTemplates | vp.CapDiskResize | vp.CapHotPlug
 
-	mu       sync.RWMutex
-	session  string
-	ver      string
-	healthOK bool
-	lastErr  error
+const (
+	// rpcTimeout bounds an ordinary XML-RPC call.
+	rpcTimeout = 60 * time.Second
+	// rpcLongTimeout bounds XAPI calls that are synchronous for the whole duration
+	// of the operation (a full VM.copy, an evacuation, a clean shutdown...). The
+	// caller's context still cuts them earlier.
+	rpcLongTimeout = 6 * time.Hour
+	// eventPollSeconds is the event.from long-poll window.
+	eventPollSeconds = 30.0
+)
+
+// longRunning lists the XAPI messages that block until the operation completes.
+var longRunning = map[string]bool{
+	"VM.start": true, "VM.start_on": true, "VM.clean_shutdown": true, "VM.hard_shutdown": true,
+	"VM.clean_reboot": true, "VM.hard_reboot": true, "VM.suspend": true, "VM.resume": true,
+	"VM.snapshot": true, "VM.snapshot_with_quiesce": true, "VM.checkpoint": true,
+	"VM.revert": true, "VM.clone": true, "VM.copy": true, "VM.provision": true,
+	"VM.pool_migrate": true, "VM.destroy": true, "host.evacuate": true,
+	"VDI.create": true, "VDI.destroy": true, "VDI.resize": true,
+	"VBD.plug": true, "VBD.unplug": true, "VIF.plug": true, "VIF.unplug": true,
 }
 
-// LiveCaps is what a LIVE XAPI provider advertises: FullCaps minus the operations
-// that only exist in the simulator. Metrics (no RRD collector) and Clone (no
-// VM.clone/VM.copy call) are not implemented against a real host, so the UI greys
-// them out instead of showing invented data or a fake clone.
-const LiveCaps = FullCaps &^ (vp.CapMetrics | vp.CapClone)
+func callTimeout(method string) time.Duration {
+	if longRunning[method] {
+		return rpcLongTimeout
+	}
+	if method == "event.from" {
+		return time.Duration(eventPollSeconds*float64(time.Second)) + rpcTimeout
+	}
+	return rpcTimeout
+}
+
+// liveBackend is the real, pure-Go XAPI XML-RPC backend.
+type liveBackend struct {
+	url  string // XML-RPC endpoint: "<base>/"
+	base string // scheme://host[:port]
+
+	rpc    *http.Client // XML-RPC calls (per-call deadline via context)
+	stream *http.Client // HTTP handlers (/export_raw_vdi, /rrd_updates): no total timeout
+
+	user, pass string
+
+	loginMu sync.Mutex // serializes re-login
+
+	mu             sync.RWMutex
+	session        string
+	ver            string
+	closed         bool
+	sessionInQuery bool // HTTP handlers refused the session cookie: use ?session_id=
+}
 
 // NewLive constructs a Provider backed by a REAL XAPI session. endpoint is the pool
 // master URL ("https://xcp-master.example.com" or with a trailing "/"); user/pass are
@@ -74,7 +104,7 @@ func NewLive(id, endpoint, user, pass string, insecure bool, opts ...Option) (*P
 	}
 	// Advertise only what the live backend really does (see LiveCaps).
 	opts = append([]Option{WithCaps(LiveCaps)}, opts...)
-	opts = append(opts, WithBackend(be))
+	opts = append(opts, withLive(be))
 	return New(id, opts...), nil
 }
 
@@ -85,78 +115,100 @@ func newLiveBackend(endpoint, user, pass string, insecure bool) (*liveBackend, e
 	if endpoint == "" {
 		return nil, fmt.Errorf("xen: empty XAPI endpoint")
 	}
-	tr := &http.Transport{}
-	if insecure {
-		tr.TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
+	newTransport := func() *http.Transport {
+		tr := &http.Transport{
+			Proxy:               http.ProxyFromEnvironment,
+			DialContext:         (&net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+			TLSHandshakeTimeout: 15 * time.Second,
+			IdleConnTimeout:     90 * time.Second,
+		}
+		if insecure {
+			tr.TLSClientConfig = &tls.Config{InsecureSkipVerify: true} //nolint:gosec // operator opt-in for lab/self-signed pools
+		}
+		return tr
 	}
+	// The streaming client has NO total timeout (a disk export runs for as long as
+	// the disk is large); it is bounded by dial/TLS/response-header timeouts and by
+	// the caller's context.
+	streamTr := newTransport()
+	streamTr.ResponseHeaderTimeout = 2 * time.Minute
 	be := &liveBackend{
 		url:    endpoint + "/",
-		client: &http.Client{Timeout: 60 * time.Second, Transport: tr},
+		base:   endpoint,
+		rpc:    &http.Client{Transport: newTransport()},
+		stream: &http.Client{Transport: streamTr},
+		user:   user,
+		pass:   pass,
 	}
-	sess, err := be.login(user, pass)
+	ctx, cancel := context.WithTimeout(context.Background(), rpcTimeout)
+	defer cancel()
+	sess, err := be.login(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("xen: XAPI session.login_with_password: %w", err)
 	}
 	be.mu.Lock()
 	be.session = sess
-	be.healthOK = true
 	be.mu.Unlock()
-	// Best-effort: cache the pool master software version.
-	if v := be.poolMasterVersion(); v != "" {
-		be.mu.Lock()
-		be.ver = v
-		be.mu.Unlock()
+	// Best-effort: cache the pool master software version (HealthStatus.Version).
+	if hosts, herr := be.fetchHosts(ctx); herr == nil {
+		for _, h := range hosts {
+			if h.Version != "" {
+				be.mu.Lock()
+				be.ver = h.Version
+				be.mu.Unlock()
+				break
+			}
+		}
 	}
 	return be, nil
 }
 
-// login performs session.login_with_password(user, pass, "", "") and returns the
-// session opaque ref.
-func (b *liveBackend) login(user, pass string) (string, error) {
-	val, err := b.call("session.login_with_password",
-		xmlrpcString(user), xmlrpcString(pass), xmlrpcString(""), xmlrpcString(""))
+// login performs session.login_with_password(user, pass, version, originator) and
+// returns the session opaque ref.
+func (b *liveBackend) login(ctx context.Context) (string, error) {
+	val, err := b.call(ctx, "session.login_with_password",
+		xmlrpcString(b.user), xmlrpcString(b.pass), xmlrpcString("1.0"), xmlrpcString("unihv"))
 	if err != nil {
 		return "", err
 	}
-	return val.text(), nil
-}
-
-// poolMasterVersion fetches host.get_all_records and returns the first host's
-// product version (best-effort, used for HealthStatus.Version).
-func (b *liveBackend) poolMasterVersion() string {
-	for _, h := range b.listHosts() {
-		if h.Version != "" {
-			return h.Version
-		}
+	sess := val.text()
+	if sess == "" || sess == nullRef {
+		return "", fmt.Errorf("xen: XAPI returned an empty session reference")
 	}
-	return ""
+	return sess, nil
 }
 
-// fail records a transport error; a hard transport failure marks the backend
-// unhealthy. Logical XAPI failures (mapped via mapXapiErr) do not.
-func (b *liveBackend) fail(err error) {
-	if err == nil {
-		return
+var errNoSession = errors.New("xen: no active XAPI session (provider closed)")
+
+func (b *liveBackend) currentSession() string {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return b.session
+}
+
+// relogin replaces a stale session. If another goroutine already replaced it, the
+// fresh one is reused.
+func (b *liveBackend) relogin(ctx context.Context, stale string) (string, error) {
+	b.loginMu.Lock()
+	defer b.loginMu.Unlock()
+	b.mu.RLock()
+	cur, closed := b.session, b.closed
+	b.mu.RUnlock()
+	if closed {
+		return "", errNoSession
+	}
+	if cur != "" && cur != stale {
+		return cur, nil
+	}
+	sess, err := b.login(ctx)
+	if err != nil {
+		return "", err
 	}
 	b.mu.Lock()
-	b.lastErr = err
-	if isTransportError(err) {
-		b.healthOK = false
-	}
+	b.session = sess
 	b.mu.Unlock()
+	return sess, nil
 }
-
-// isTransportError reports a connection/HTTP-level failure (not a logical XAPI
-// Failure, which is an *xapiFault).
-func isTransportError(err error) bool {
-	if err == nil {
-		return false
-	}
-	_, isFault := err.(*xapiFault)
-	return !isFault
-}
-
-// --- connection / session ---
 
 func (b *liveBackend) version() string {
 	b.mu.RLock()
@@ -164,360 +216,87 @@ func (b *liveBackend) version() string {
 	return b.ver
 }
 
-func (b *liveBackend) healthy() bool {
-	b.mu.RLock()
-	sess := b.session
-	ok := b.healthOK
-	b.mu.RUnlock()
-	if !ok || sess == "" {
-		return false
-	}
-	// Active probe: session.get_uuid round-trips and validates the session.
-	if _, err := b.callSession("session.get_uuid", xmlrpcString(sess)); err != nil {
-		b.fail(err)
-		return false
-	}
-	return true
+// ping round-trips an authenticated call (pool.get_all) to prove the session works.
+func (b *liveBackend) ping(ctx context.Context) error {
+	_, err := b.callSession(ctx, "pool.get_all")
+	return err
 }
 
 func (b *liveBackend) close() error {
 	b.mu.Lock()
 	sess := b.session
 	b.session = ""
-	b.healthOK = false
+	b.closed = true
 	b.mu.Unlock()
-	if sess != "" {
-		_, _ = b.call("session.logout", xmlrpcString(sess))
-	}
-	return nil
-}
-
-// callSession invokes an XAPI method whose FIRST argument is the session ref.
-func (b *liveBackend) callSession(method string, rest ...xmlrpcValue) (*xmlrpcValue, error) {
-	b.mu.RLock()
-	sess := b.session
-	b.mu.RUnlock()
-	args := append([]xmlrpcValue{xmlrpcString(sess)}, rest...)
-	return b.call(method, args...)
-}
-
-// --- inventory (*.get_all_records) ---
-
-func (b *liveBackend) listHosts() []*xapiHost {
-	val, err := b.callSession("host.get_all_records")
-	if err != nil {
-		b.fail(err)
-		return nil
-	}
-	var out []*xapiHost
-	for ref, rec := range val.structMap() {
-		out = append(out, parseHostRecord(ref, rec))
-	}
-	return out
-}
-
-func (b *liveBackend) getHost(ref string) (*xapiHost, bool) {
-	for _, h := range b.listHosts() {
-		if h.Ref == ref {
-			return h, true
-		}
-	}
-	return nil, false
-}
-
-func (b *liveBackend) listVMs() []*xapiVM {
-	val, err := b.callSession("VM.get_all_records")
-	if err != nil {
-		b.fail(err)
-		return nil
-	}
-	var out []*xapiVM
-	for ref, rec := range val.structMap() {
-		v := parseVMRecord(ref, rec)
-		if v == nil {
-			continue // skip control domains/templates/snapshots per parse rules
-		}
-		out = append(out, v)
-	}
-	return out
-}
-
-func (b *liveBackend) getVM(ref string) (*xapiVM, bool) {
-	for _, v := range b.listVMs() {
-		if v.Ref == ref {
-			return v, true
-		}
-	}
-	return nil, false
-}
-
-func (b *liveBackend) listSRs() []*xapiSR {
-	val, err := b.callSession("SR.get_all_records")
-	if err != nil {
-		b.fail(err)
-		return nil
-	}
-	var out []*xapiSR
-	for ref, rec := range val.structMap() {
-		out = append(out, parseSRRecord(ref, rec))
-	}
-	return out
-}
-
-func (b *liveBackend) listNetworks() []*xapiNetwork {
-	val, err := b.callSession("network.get_all_records")
-	if err != nil {
-		b.fail(err)
-		return nil
-	}
-	var out []*xapiNetwork
-	for ref, rec := range val.structMap() {
-		out = append(out, parseNetworkRecord(ref, rec))
-	}
-	return out
-}
-
-func (b *liveBackend) pool() *xapiPool {
-	val, err := b.callSession("pool.get_all_records")
-	if err != nil {
-		b.fail(err)
-		return nil
-	}
-	for ref, rec := range val.structMap() {
-		pl := parsePoolRecord(ref, rec)
-		// The pool record references its master host; enrich HostRefs from hosts.
-		if hosts := b.listHosts(); len(hosts) > 0 {
-			pl.HostRefs = pl.HostRefs[:0]
-			for _, h := range hosts {
-				pl.HostRefs = append(pl.HostRefs, h.Ref)
-			}
-		}
-		return pl
-	}
-	return nil
-}
-
-// --- lifecycle ---
-
-func (b *liveBackend) createVM(v *xapiVM) {
-	// XAPI VM.create requires a large record; real provisioning typically clones a
-	// template. The frozen core builds an xapiVM and expects the backend to register
-	// it. We issue VM.create with the essential fields; XAPI assigns the opaque ref.
-	rec := xmlrpcStruct(map[string]xmlrpcValue{
-		"name_label":            xmlrpcString(v.NameLabel),
-		"name_description":      xmlrpcString(""),
-		"user_version":          xmlrpcString("1"),
-		"is_a_template":         xmlrpcBool(false),
-		"memory_static_max":     xmlrpcString(strconv.FormatInt(v.MemoryB, 10)),
-		"memory_dynamic_max":    xmlrpcString(strconv.FormatInt(v.MemoryB, 10)),
-		"memory_dynamic_min":    xmlrpcString(strconv.FormatInt(v.MemoryB, 10)),
-		"memory_static_min":     xmlrpcString(strconv.FormatInt(v.MemoryB, 10)),
-		"VCPUs_max":             xmlrpcString(strconv.Itoa(v.VCPUsMax)),
-		"VCPUs_at_startup":      xmlrpcString(strconv.Itoa(v.VCPUsMax)),
-		"actions_after_shutdown": xmlrpcString("destroy"),
-		"actions_after_reboot":  xmlrpcString("restart"),
-		"actions_after_crash":   xmlrpcString("restart"),
-		"HVM_boot_policy":       xmlrpcString(hvmPolicy(v)),
-		"PV_bootloader":         xmlrpcString(""),
-	})
-	val, err := b.callSession("VM.create", rec)
-	if err != nil {
-		b.fail(err)
-		return
-	}
-	if ref := val.text(); ref != "" {
-		v.Ref = ref
-	}
-}
-
-func hvmPolicy(v *xapiVM) string {
-	if v.HVM {
-		return "BIOS order"
-	}
-	return ""
-}
-
-func (b *liveBackend) destroyVM(ref string) {
-	if _, err := b.callSession("VM.destroy", xmlrpcString(ref)); err != nil {
-		b.fail(err)
-	}
-}
-
-func (b *liveBackend) setPowerState(ref string, s xapiPowerState) {
-	var err error
-	switch s {
-	case psRunning:
-		// Resume if suspended, else start. Try resume first; on a bad-power-state
-		// fault fall back to start (Halted -> Running).
-		_, rerr := b.callSession("VM.resume", xmlrpcString(ref), xmlrpcBool(false), xmlrpcBool(false))
-		if rerr != nil {
-			_, err = b.callSession("VM.start", xmlrpcString(ref), xmlrpcBool(false), xmlrpcBool(false))
-		}
-	case psHalted:
-		// Graceful clean_shutdown; if that faults, hard_shutdown.
-		_, serr := b.callSession("VM.clean_shutdown", xmlrpcString(ref))
-		if serr != nil {
-			_, err = b.callSession("VM.hard_shutdown", xmlrpcString(ref))
-		}
-	case psSuspended:
-		_, err = b.callSession("VM.suspend", xmlrpcString(ref))
-	}
-	if err != nil {
-		b.fail(err)
-	}
-}
-
-func (b *liveBackend) vmsOnHost(hostRef string) int {
-	n := 0
-	for _, v := range b.listVMs() {
-		if v.ResidentOn == hostRef {
-			n++
-		}
-	}
-	return n
-}
-
-// --- snapshots ---
-
-func (b *liveBackend) listSnapshots(ref string) []vp.Snapshot {
-	// VM.get_snapshots returns the snapshot VM refs; fetch each record for detail.
-	val, err := b.callSession("VM.get_snapshots", xmlrpcString(ref))
-	if err != nil {
-		b.fail(err)
-		return nil
-	}
-	var out []vp.Snapshot
-	for _, sv := range val.arrayValues() {
-		snapRef := sv.text()
-		if snapRef == "" || snapRef == "OpaqueRef:NULL" {
-			continue
-		}
-		rec, rerr := b.callSession("VM.get_record", xmlrpcString(snapRef))
-		if rerr != nil {
-			continue
-		}
-		m := rec.structMapFlat()
-		out = append(out, vp.Snapshot{
-			ID:          snapRef,
-			VMID:        ref,
-			Name:        m["name_label"],
-			Description: m["name_description"],
-			ParentID:    ref,
-			CreatedAt:   parseXapiTime(m["snapshot_time"]),
-		})
-	}
-	return out
-}
-
-func (b *liveBackend) createSnapshot(ref string, snap vp.Snapshot) {
-	if _, err := b.callSession("VM.snapshot", xmlrpcString(ref), xmlrpcString(snap.Name)); err != nil {
-		b.fail(err)
-	}
-}
-
-func (b *liveBackend) setCurrentSnapshot(ref, snapID string) bool {
-	// VM.revert(snapshot_ref) reverts the parent VM to the snapshot's state.
-	if _, err := b.callSession("VM.revert", xmlrpcString(snapID)); err != nil {
-		b.fail(err)
-		return false
-	}
-	return true
-}
-
-// migrate performs a real XenMotion via VM.pool_migrate(vm, host, options). Exposed
-// beyond the xapiBackend seam for completeness; the provider's MigrateVM updates the
-// model and may call this.
-func (b *liveBackend) migrate(ref, targetHost string) error {
-	opts := xmlrpcStruct(map[string]xmlrpcValue{"live": xmlrpcString("true")})
-	if _, err := b.callSession("VM.pool_migrate", xmlrpcString(ref), xmlrpcString(targetHost), opts); err != nil {
-		return mapXapiErr(err)
-	}
-	return nil
-}
-
-// --- VM export (XVA over the XAPI HTTP handler) ---
-//
-// XenServer / XCP-ng do NOT export a VM via XML-RPC. Instead XAPI exposes a plain
-// HTTP handler on the SAME host as the XML-RPC endpoint:
-//
-//	GET https://<master>/export?session_id=<sid>&uuid=<vm-uuid>
-//	  (equivalently ...&ref=<vm-opaque-ref>)
-//
-// authenticated by an EXISTING XML-RPC session (the same session.login_with_password
-// ref this backend already holds). The response body is the VM's XVA archive — a tar
-// stream of the VM metadata + VHD disk images — streamed as it is produced. The XVA is
-// what `xe vm-export` writes and what the import handler (/import) consumes, so this is
-// the canonical V2V / backup artifact.
-//
-// exportStream builds that URL from the cached session + the VM uuid, issues the
-// authenticated GET (honoring the same insecure-TLS http.Client as every other call),
-// and returns the live response body as an io.ReadCloser the caller streams to disk —
-// NEVER buffering it in memory. On any non-200 (401/403 = session refused, 404 =
-// unknown VM, 500 = XAPI export error) it drains+closes the body and returns a CLEAR
-// error carrying the HTTP status, never a placeholder. Content-Length (usually absent
-// for a chunked XVA stream) is returned so the caller can show size when known.
-func (b *liveBackend) exportStream(ctx context.Context, vmUUID string) (io.ReadCloser, int64, error) {
-	b.mu.RLock()
-	sess := b.session
-	b.mu.RUnlock()
 	if sess == "" {
-		return nil, 0, fmt.Errorf("xen: export: no active XAPI session")
+		return nil
 	}
-	if strings.TrimSpace(vmUUID) == "" {
-		return nil, 0, fmt.Errorf("xen: export: empty VM uuid")
-	}
-	// b.url is "<endpoint>/" (the XML-RPC path); the export handler lives on the same
-	// host. Derive the base and hang /export off it.
-	base := strings.TrimRight(b.url, "/")
-	exportURL := base + "/export?session_id=" + url.QueryEscape(sess) +
-		"&uuid=" + url.QueryEscape(vmUUID)
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, exportURL, nil)
-	if err != nil {
-		return nil, 0, err
-	}
-	// XVA is an opaque binary tar stream.
-	req.Header.Set("Accept", "application/octet-stream")
-
-	resp, err := b.client.Do(req)
-	if err != nil {
-		b.fail(err)
-		return nil, 0, fmt.Errorf("xen: export GET: %w", err)
-	}
-	if resp.StatusCode != http.StatusOK {
-		// Read a small slice of the error body for diagnostics, then close.
-		snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		resp.Body.Close()
-		msg := strings.TrimSpace(string(snippet))
-		switch resp.StatusCode {
-		case http.StatusUnauthorized, http.StatusForbidden:
-			return nil, 0, fmt.Errorf("xen: export refused: HTTP %d (session rejected): %s",
-				resp.StatusCode, msg)
-		case http.StatusNotFound:
-			return nil, 0, fmt.Errorf("xen: export: VM not found: HTTP %d: %s", resp.StatusCode, msg)
-		default:
-			return nil, 0, fmt.Errorf("xen: export failed: HTTP %d: %s", resp.StatusCode, msg)
-		}
-	}
-	size := resp.ContentLength // -1 when the XVA is chunked (the common case)
-	return resp.Body, size, nil
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_, err := b.call(ctx, "session.logout", xmlrpcString(sess))
+	return err
 }
 
-// --- XML-RPC transport ---
+// callSession invokes an XAPI method whose FIRST argument is the session ref. A
+// SESSION_INVALID failure triggers one re-login and one retry. The returned error
+// is already mapped to the contract sentinels.
+func (b *liveBackend) callSession(ctx context.Context, method string, rest ...xmlrpcValue) (*xmlrpcValue, error) {
+	sess := b.currentSession()
+	if sess == "" {
+		return nil, errNoSession
+	}
+	withSession := func(s string) []xmlrpcValue {
+		return append([]xmlrpcValue{xmlrpcString(s)}, rest...)
+	}
+	val, err := b.call(ctx, method, withSession(sess)...)
+	if faultCode(err) == "SESSION_INVALID" {
+		fresh, lerr := b.relogin(ctx, sess)
+		if lerr != nil {
+			return nil, fmt.Errorf("xen: XAPI session expired and re-login failed: %w", lerr)
+		}
+		val, err = b.call(ctx, method, withSession(fresh)...)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", method, mapXapiErr(err))
+	}
+	return val, nil
+}
+
+// void calls a session method and discards its result.
+func (b *liveBackend) void(ctx context.Context, method string, rest ...xmlrpcValue) error {
+	_, err := b.callSession(ctx, method, rest...)
+	return err
+}
+
+// refCall calls a session method that returns an object reference and rejects an
+// empty / NULL reference (a "created" object we cannot name is not a success).
+func (b *liveBackend) refCall(ctx context.Context, method string, rest ...xmlrpcValue) (string, error) {
+	val, err := b.callSession(ctx, method, rest...)
+	if err != nil {
+		return "", err
+	}
+	ref := val.text()
+	if ref == "" || ref == nullRef {
+		return "", fmt.Errorf("xen: %s returned no object reference", method)
+	}
+	return ref, nil
+}
 
 // call POSTs an XML-RPC methodCall to the XAPI endpoint and returns the decoded XAPI
 // response value (the inner value of the {Status,Value} struct), or an *xapiFault.
-func (b *liveBackend) call(method string, params ...xmlrpcValue) (*xmlrpcValue, error) {
+func (b *liveBackend) call(ctx context.Context, method string, params ...xmlrpcValue) (*xmlrpcValue, error) {
 	body, err := encodeMethodCall(method, params)
 	if err != nil {
 		return nil, err
 	}
-	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, b.url, bytes.NewReader(body))
+	ctx, cancel := context.WithTimeout(ctx, callTimeout(method))
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, b.url, bytes.NewReader(body))
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "text/xml")
-	resp, err := b.client.Do(req)
+	resp, err := b.rpc.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -527,9 +306,123 @@ func (b *liveBackend) call(method string, params ...xmlrpcValue) (*xmlrpcValue, 
 		return nil, err
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("xen: XAPI HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+		return nil, fmt.Errorf("xen: XAPI HTTP %d: %s", resp.StatusCode, snippet(raw))
 	}
 	return decodeMethodResponse(raw)
 }
 
-var _ xapiBackend = (*liveBackend)(nil)
+func snippet(raw []byte) string {
+	const max = 512
+	s := strings.TrimSpace(string(raw))
+	if len(s) > max {
+		s = s[:max]
+	}
+	return s
+}
+
+// --- XAPI HTTP handlers (/export_raw_vdi, /rrd_updates) ---
+
+// httpError is a non-200 answer from a XAPI HTTP handler.
+type httpError struct {
+	path   string
+	status int
+	body   string
+}
+
+func (e *httpError) Error() string {
+	return fmt.Sprintf("xen: %s: HTTP %d: %s", e.path, e.status, e.body)
+}
+
+func (e *httpError) refused() bool {
+	return e.status == http.StatusUnauthorized || e.status == http.StatusForbidden
+}
+
+// httpGet issues an authenticated GET against a XAPI HTTP handler and returns the
+// 200 response (the caller owns and must close the body). The session travels in a
+// "session_id" COOKIE, not in the URL, so it does not end up in proxy / access
+// logs. A 401/403 triggers one re-login + retry; if the handler still refuses the
+// cookie, the documented ?session_id= query form is tried once and remembered.
+func (b *liveBackend) httpGet(ctx context.Context, path string, q url.Values) (*http.Response, error) {
+	return b.httpGetAt(ctx, b.base, path, q)
+}
+
+// httpGetAt is httpGet against an explicit pool member base URL.
+func (b *liveBackend) httpGetAt(ctx context.Context, base, path string, q url.Values) (*http.Response, error) {
+	sess := b.currentSession()
+	if sess == "" {
+		return nil, errNoSession
+	}
+	b.mu.RLock()
+	inQuery := b.sessionInQuery
+	b.mu.RUnlock()
+
+	resp, err := b.httpGetOnce(ctx, base, path, q, sess, inQuery)
+	var he *httpError
+	if !errors.As(err, &he) || !he.refused() {
+		return resp, err
+	}
+	// The session may simply have expired.
+	fresh, lerr := b.relogin(ctx, sess)
+	if lerr != nil {
+		return nil, fmt.Errorf("xen: XAPI session refused and re-login failed: %w", lerr)
+	}
+	resp, err = b.httpGetOnce(ctx, base, path, q, fresh, inQuery)
+	if !errors.As(err, &he) || !he.refused() || inQuery {
+		return resp, err
+	}
+	// A fresh session is still refused as a cookie: fall back to the query form.
+	resp, err = b.httpGetOnce(ctx, base, path, q, fresh, true)
+	if err == nil {
+		b.mu.Lock()
+		b.sessionInQuery = true
+		b.mu.Unlock()
+	}
+	return resp, err
+}
+
+func (b *liveBackend) httpGetOnce(ctx context.Context, base, path string, q url.Values, sess string, inQuery bool) (*http.Response, error) {
+	qq := url.Values{}
+	for k, v := range q {
+		qq[k] = v
+	}
+	if inQuery {
+		qq.Set("session_id", sess)
+	}
+	u := base + path
+	if enc := qq.Encode(); enc != "" {
+		u += "?" + enc
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return nil, err
+	}
+	if !inQuery {
+		req.Header.Set("Cookie", "session_id="+sess)
+	}
+	resp, err := b.stream.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("xen: GET %s: %w", path, redactSession(err, sess))
+	}
+	if resp.StatusCode != http.StatusOK {
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		resp.Body.Close()
+		return nil, &httpError{path: path, status: resp.StatusCode, body: snippet(raw)}
+	}
+	return resp, nil
+}
+
+// redactSession removes the session ref from a transport error (url.Error embeds the
+// full URL, which carries the session when the query form is in use).
+func redactSession(err error, sess string) error {
+	if err == nil || sess == "" {
+		return err
+	}
+	msg := err.Error()
+	esc := url.QueryEscape(sess)
+	if !strings.Contains(msg, sess) && !strings.Contains(msg, esc) {
+		return err
+	}
+	msg = strings.ReplaceAll(msg, sess, "REDACTED")
+	msg = strings.ReplaceAll(msg, esc, "REDACTED")
+	return errors.New(msg)
+}

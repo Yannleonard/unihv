@@ -68,22 +68,27 @@ func normalizeState(s xapiPowerState) vp.VMState {
 // without depending on a XAPI SDK. A real backend would populate this from
 // VM.get_record / VM.get_all_records.
 type xapiVM struct {
-	Ref        string // opaque ref "OpaqueRef:..." -> vp.VM.ID
-	UUID       string
-	NameLabel  string
-	PowerState xapiPowerState
-	ResidentOn string // host opaque ref the VM runs on -> HostID
-	VCPUsMax   int    // VCPUs_max
-	MemoryB    int64  // memory_static_max (bytes)
-	OSDistro   string // guest_metrics os_version distro -> GuestOS
-	HVM        bool   // HVM_boot_policy != "" ; false => PV (treated as BIOS-ish)
-	UEFI       bool   // platform "firmware"=="uefi"
-	VBDs       []xapiVBD
-	VIFs       []xapiVIF
-	IPs        []string
-	Labels     map[string]string // other_config tags
-	Created    int64             // unix seconds
-	IsControl  bool              // is_control_domain / is a template -> Protected
+	Ref          string // opaque ref "OpaqueRef:..." -> vp.VM.ID
+	UUID         string
+	NameLabel    string
+	PowerState   xapiPowerState
+	ResidentOn   string // host opaque ref the VM runs on -> HostID
+	VCPUsMax     int    // VCPUs_max
+	MemoryB      int64  // memory_static_max (bytes)
+	OSDistro     string // guest_metrics os_version distro -> GuestOS
+	HVM          bool   // HVM_boot_policy != "" ; false => PV (treated as BIOS-ish)
+	UEFI         bool   // platform "firmware"=="uefi"
+	VBDs         []xapiVBD
+	VIFs         []xapiVIF
+	IPs          []string
+	Labels       map[string]string // other_config tags
+	Created      int64             // unix seconds
+	IsControl    bool              // is_control_domain / is a template -> Protected
+	IsTemplate   bool              // is_a_template (user template; built-in ones are hidden)
+	Affinity     string            // affinity host ref (preferred host when halted)
+	Snapshots    []string          // snapshot VM refs (live: from the VM record)
+	Parent       string            // parent VM ref (live: the current snapshot)
+	GuestMetrics string            // VM_guest_metrics ref (live)
 }
 
 // xapiVBD is a subset of a VM block device + its VDI (virtual disk image).
@@ -94,6 +99,10 @@ type xapiVBD struct {
 	SRRef    string // owning SR opaque ref -> StorageID
 	VirtualB int64  // VDI virtual_size (bytes)
 	Path     string // location
+	Type     string // "Disk" | "CD" (live)
+	VDIUUID  string // VDI uuid (live)
+	Attached bool   // currently_attached (live)
+	Empty    bool   // empty removable drive (live)
 }
 
 // xapiVIF is a subset of a VM virtual interface.
@@ -117,6 +126,8 @@ type xapiHost struct {
 	MemoryTotB int64  // metrics memory_total (bytes)
 	MemoryFreB int64  // metrics memory_free (bytes)
 	Version    string // software_version product_version_text
+	Metrics    string // host_metrics ref (live)
+	Address    string // management address (live)
 }
 
 // xapiPool is a subset of an XAPI pool record (Pool.get_record). The pool groups
@@ -156,7 +167,13 @@ const bytesPerGB = 1 << 30
 
 // --- normalization (XAPI-native -> contract) ---
 
+// normalizeVM normalizes a simulator VM (snapshot count read from the model).
 func (p *Provider) normalizeVM(v *xapiVM) vp.VM {
+	return p.normalizeVMWith(v, len(p.backend.listSnapshots(v.Ref)))
+}
+
+// normalizeVMWith normalizes a XAPI VM given its snapshot count.
+func (p *Provider) normalizeVMWith(v *xapiVM, snapshotCount int) vp.VM {
 	out := vp.VM{
 		ID:          v.Ref,
 		Name:        v.NameLabel,
@@ -178,6 +195,9 @@ func (p *Provider) normalizeVM(v *xapiVM) vp.VM {
 		out.CreatedAt = unixUTC(v.Created)
 	}
 	for _, d := range v.VBDs {
+		if d.Type == "CD" {
+			continue // removable drive, not a virtual disk
+		}
 		out.Disks = append(out.Disks, vp.Disk{
 			ID:         d.Ref,
 			Label:      d.Device,
@@ -196,7 +216,7 @@ func (p *Provider) normalizeVM(v *xapiVM) vp.VM {
 			Connected: n.Attached,
 		})
 	}
-	out.SnapshotCount = len(p.backend.listSnapshots(v.Ref))
+	out.SnapshotCount = snapshotCount
 	return out
 }
 
@@ -210,7 +230,13 @@ func normalizeFirmware(v *xapiVM) vp.Firmware {
 	return vp.FirmwareBIOS
 }
 
+// normalizeHost normalizes a simulator host (VM count read from the model).
 func (p *Provider) normalizeHost(h *xapiHost) vp.Host {
+	return p.normalizeHostWith(h, p.backend.vmsOnHost(h.Ref))
+}
+
+// normalizeHostWith normalizes a XAPI host given its resident VM count.
+func (p *Provider) normalizeHostWith(h *xapiHost, vmCount int) vp.Host {
 	state := vp.NodeUp
 	switch {
 	case !h.Live:
@@ -229,7 +255,7 @@ func (p *Provider) normalizeHost(h *xapiHost) vp.Host {
 		CPUMHz:     h.CPUMHz,
 		MemoryMB:   h.MemoryTotB / (1 << 20),
 		MemUsedMB:  (h.MemoryTotB - h.MemoryFreB) / (1 << 20),
-		VMCount:    p.backend.vmsOnHost(h.Ref),
+		VMCount:    vmCount,
 		Version:    h.Version,
 	}
 }

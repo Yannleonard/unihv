@@ -1,45 +1,36 @@
 //go:build windows
 
-// modeled on server/internal/vprovider/sim (see CASTOR-REUSE.md)
-//
 // This file is compiled ONLY on Windows (`//go:build windows`) — per D-005/D-007 it
 // is the REAL Hyper-V transport. It talks to the OFFICIAL Microsoft Virtualization
 // management API: the WMI/CIM namespace root\virtualization\v2 (the Msvm_* classes —
 // exactly what the Hyper-V PowerShell module wraps), accessed DIRECTLY via COM from
-// Go using github.com/go-ole/go-ole. No PowerShell, no os/exec: every read and write
-// goes through SWbemLocator -> ConnectServer("root\\virtualization\\v2") -> ExecQuery
-// (WQL) and ExecMethod against the Msvm_* objects.
+// Go using github.com/go-ole/go-ole. No PowerShell, no os/exec.
 //
 // The default cross-platform build (CGO_ENABLED=0, Linux/alpine) NEVER compiles this
-// file; it uses New(...) with the in-memory WMI fake (sim_backend.go) and the
-// conformance suite. go-ole is CGO-free (it uses syscall), so the windows/amd64 build
-// stays CGO-free too.
+// file; it uses New(...) with the in-memory WMI fake (sim_backend.go). go-ole is
+// CGO-free (it uses syscall), so the windows/amd64 build stays CGO-free too.
 //
-// Msvm_* classes / methods used (root\virtualization\v2):
+// Layout of the live backend:
 //
-//	Msvm_ComputerSystem                       - VMs + the host role; EnabledState, Name,
-//	                                            ElementName, Caption.
-//	Msvm_VirtualSystemSettingData             - per-VM settings; VirtualSystemType
-//	                                            (host vs VM), CreationTime, generation.
-//	Msvm_ProcessorSettingData                 - VirtualQuantity -> vCPU count.
-//	Msvm_MemorySettingData                    - VirtualQuantity -> memory (MB).
-//	Msvm_StorageAllocationSettingData         - HostResource -> VHDX disk paths.
-//	Msvm_SyntheticEthernetPortSettingData     - synthetic NICs (Address, Connection).
-//	Msvm_VirtualEthernetSwitch                - virtual switches -> vp.Network.
-//	Msvm_VirtualSystemManagementService       - DefineSystem (create), DestroySystem
-//	                                            (delete), RequestStateChange (power, on
-//	                                            Msvm_ComputerSystem).
-//	Msvm_VirtualSystemSnapshotService         - CreateSnapshot / ApplySnapshot.
-//	MSCluster_* (root\MSCluster, best effort) - failover cluster nodes; absent on a
-//	                                            standalone host (modeled as 1 logical host).
+//	live_windows.go      connection, the COM worker thread, WMI helpers, inventory
+//	live_ops_windows.go  VM lifecycle, power, reconfigure, checkpoints
+//	live_ext_windows.go  console, virtual switches, storage (VHD/ISO), export
+//	wmi_logic.go         every decision that needs no COM (no build tag, unit-tested)
+//
+// Rules the code follows:
+//   - Every WMI method is invoked through ExecMethod_ so its ReturnValue and out
+//     parameters (Job, Resulting*) are read; 0 is success, 4096 means "wait for the
+//     Msvm_ConcreteJob", anything else is an error. Nothing is assumed to have worked.
+//   - Job waits are bounded (jobTimeout) and honour the caller's context.
+//   - All COM work runs on ONE dedicated OS thread (comWorker) that initialized COM.
 package hyperv
 
 import (
 	"context"
+	"errors"
 	"fmt"
-	"io"
 	"os"
-	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -53,65 +44,154 @@ import (
 
 // liveFullCaps is the live (Windows) capability set: the core FullCaps PLUS the
 // extension bits (console / network write / storage write) that only the real WMI
-// backend implements (the cross-platform sim-backed Provider does NOT advertise
-// these, so the type assertion + cap bit gate them correctly).
-// Metrics, Clone and Migrate are simulator-only today (no WMI collector, no
-// Export+Import clone, no Move-VM), so the live set does not advertise them.
+// backend implements. Metrics, Clone and Migrate are simulator-only today (no WMI
+// collector, no Export+Import clone, no Move-VM), so the live set does not advertise
+// them and the Provider returns ErrUnsupported for them on a live host.
 const liveFullCaps = (FullCaps &^ (vp.CapMetrics | vp.CapClone | vp.CapMigrate)) | vp.CapConsole | vp.CapNetworkWrite | vp.CapStorageWrite
 
-var stderr = os.Stderr
-
-func dbg() bool { return os.Getenv("UNIHV_DEBUG") != "" }
-
-// virtNamespace is the official Hyper-V management WMI namespace.
-const virtNamespace = `root\virtualization\v2`
-
-// vmConcrete is the VirtualSystemType value identifying a *real* VM's settings
-// (as opposed to the host's own Msvm_VirtualSystemSettingData, snapshots, planned VMs).
-const vmTypeRealized = "Microsoft:Hyper-V:System:Realized"
-
-// jobStarted is the WMI return code meaning "method started, an Msvm_ConcreteJob is
-// tracking it" (i.e. async). 0 = completed synchronously. Anything else is an error.
+// virtNamespace is the official Hyper-V management WMI namespace; cimNamespace is the
+// general Windows one (host CPU / memory / disk capacity, file existence checks).
 const (
-	wmiCompleted  = 0
-	wmiJobStarted = 4096
+	virtNamespace = `root\virtualization\v2`
+	cimNamespace  = `root\cimv2`
 )
 
-// liveBackend holds a live COM/WMI connection to the local Hyper-V host's
-// root\virtualization\v2 namespace. It is NOT goroutine-safe at the COM level, so all
-// calls are serialized through mu and pinned (COM is apartment-threaded; we lock the
-// OS thread per call).
-type liveBackend struct {
-	mu  sync.Mutex
+// vmTypeRealized is the VirtualSystemType of a real VM's active settings (as opposed
+// to snapshots and planned VMs).
+const vmTypeRealized = "Microsoft:Hyper-V:System:Realized"
+
+// Bounds for waits. Variables so tests can shorten them.
+var (
+	jobPollInterval  = 250 * time.Millisecond
+	jobTimeout       = 10 * time.Minute // any single Hyper-V job
+	shutdownTimeout  = 5 * time.Minute  // guest shutdown after InitiateShutdown
+	stateWaitTimeout = 30 * time.Second // state read-back after a completed job
+)
+
+var errBackendClosed = errors.New("hyperv: the WMI connection is closed")
+
+// --- COM worker ----------------------------------------------------------------
+
+// comWorker owns ONE OS thread for the lifetime of a connection. COM apartments are
+// per thread: CoInitializeEx, every call on the WMI interface pointers and
+// CoUninitialize all happen on that same locked thread. Calls are serialized, which
+// is also what makes the backend safe for concurrent use.
+type comWorker struct {
+	calls chan func()
+	quit  chan struct{}
+	done  chan struct{}
+	once  sync.Once
+}
+
+func startCOMWorker() (*comWorker, error) {
+	w := &comWorker{calls: make(chan func()), quit: make(chan struct{}), done: make(chan struct{})}
+	ready := make(chan error, 1)
+	go func() {
+		// Never unlocked: the thread is COM-initialized and must not be reused by the
+		// Go scheduler for other goroutines; it ends with this goroutine.
+		runtime.LockOSThread()
+		defer close(w.done)
+		if err := ole.CoInitializeEx(0, ole.COINIT_MULTITHREADED); err != nil {
+			// S_FALSE (already initialized on this thread) still needs CoUninitialize.
+			if oe, ok := err.(*ole.OleError); !ok || oe.Code() != 0x00000001 {
+				ready <- fmt.Errorf("hyperv: CoInitializeEx: %w", err)
+				return
+			}
+		}
+		defer ole.CoUninitialize()
+		ready <- nil
+		for {
+			select {
+			case fn := <-w.calls:
+				fn()
+			case <-w.quit:
+				return
+			}
+		}
+	}()
+	if err := <-ready; err != nil {
+		return nil, err
+	}
+	return w, nil
+}
+
+// do runs fn on the COM thread and waits for it. A panic in fn (go-ole panics on an
+// unsupported argument type) is returned as an error instead of killing the thread.
+func (w *comWorker) do(fn func() error) (err error) {
+	finished := make(chan struct{})
+	wrapped := func() {
+		defer close(finished)
+		defer func() {
+			if r := recover(); r != nil {
+				err = fmt.Errorf("hyperv: COM call panicked: %v", r)
+			}
+		}()
+		err = fn()
+	}
+	select {
+	case w.calls <- wrapped:
+	case <-w.quit:
+		return errBackendClosed
+	}
+	<-finished
+	return err
+}
+
+// stop runs final on the COM thread (releasing the interface pointers there), then
+// ends the thread, which uninitializes COM on it.
+func (w *comWorker) stop(final func()) {
+	w.once.Do(func() {
+		_ = w.do(func() error { final(); return nil })
+		close(w.quit)
+		<-w.done
+	})
+}
+
+// --- connection ------------------------------------------------------------------
+
+// wmiConn holds the COM interface pointers. Its methods must ONLY be called on the
+// COM worker thread, i.e. from inside liveBackend.run; they never call run themselves.
+type wmiConn struct {
 	svc *ole.IDispatch // SWbemServices for root\virtualization\v2
+	cim *ole.IDispatch // SWbemServices for root\cimv2 (nil if unavailable)
 	loc *ole.IUnknown  // SWbemLocator (kept alive)
 	uni *ole.IDispatch // SWbemLocator's IDispatch (kept alive)
+}
 
-	hostName string
+// liveBackend is the wmiBackend backed by a live Hyper-V host.
+type liveBackend struct {
+	com  *comWorker
+	conn *wmiConn
+
+	hostName string // the host's own Msvm_ComputerSystem.ElementName
 	ver      string
-	ok       bool
 
 	// computerName is the WMI server the backend is connected to: "" / "." for the
-	// LOCAL host, or a remote host's name/IP for a DCOM ConnectServer connection.
-	// Used to resolve the console (RDP/VMConnect) host.
+	// LOCAL host, or a remote host's name/IP for a DCOM connection.
 	computerName string
+	// remote is true when the connection targets another machine: operations that go
+	// through the local filesystem are refused.
+	remote bool
+
+	// extraRoots are the additional storage directories configured on the Provider.
+	extraRoots []string
 }
 
 // NewLive constructs a Provider backed by a live Hyper-V host via direct COM/WMI on
 // root\virtualization\v2. computerName selects the WMI server: "" or "." connects to
-// the LOCAL host (no credentials, integrated auth); a non-local name/IP connects to a
-// REMOTE host via DCOM under the current process credentials (use NewLiveRemote to
-// supply explicit user/password). Available only on Windows; the cross-platform build
-// uses New(...) with the fake.
+// the LOCAL host (integrated auth); a non-local name/IP connects to a REMOTE host via
+// DCOM under the current process credentials (use NewLiveRemote for explicit ones).
 func NewLive(id, computerName string, opts ...Option) (*Provider, error) {
 	return NewLiveRemote(id, computerName, "", "", opts...)
 }
 
 // NewLiveRemote constructs a Provider connected to a (possibly remote) Hyper-V host.
-// When computerName is a remote host and username/password are supplied, the WMI
-// connection is made via SWbemLocator.ConnectServer(server, namespace, user, password)
-// over DCOM — the official Microsoft Virtualization API remote-management path. For a
-// local connection (computerName "" / "."), credentials are ignored (integrated auth).
+// For a local connection (computerName "" / "." / this machine's name) credentials
+// are ignored (WMI rejects explicit credentials for a local connection).
+//
+// On a REMOTE connection everything done through WMI works against the remote host;
+// the operations that use the local filesystem (ISO upload, volume listing/deletion,
+// disk export, deleting a VM's disk files) return ErrUnsupported.
 func NewLiveRemote(id, computerName, username, password string, opts ...Option) (*Provider, error) {
 	be, err := newLiveBackend(computerName, username, password)
 	if err != nil {
@@ -120,95 +200,172 @@ func NewLiveRemote(id, computerName, username, password string, opts ...Option) 
 	// The live WMI backend implements the extension interfaces; advertise their caps.
 	opts = append([]Option{WithCaps(liveFullCaps)}, opts...)
 	opts = append(opts, WithBackend(be))
-	return New(id, opts...), nil
-}
-
-// isLocalServer reports whether a computerName denotes the local host for WMI.
-func isLocalServer(computerName string) bool {
-	c := strings.TrimSpace(computerName)
-	return c == "" || c == "." || strings.EqualFold(c, "localhost")
+	p := New(id, opts...)
+	be.extraRoots = append(be.extraRoots, p.storageRoots...)
+	for _, d := range strings.Split(os.Getenv("UNIHV_HYPERV_STORAGE_PATHS"), ";") {
+		if strings.TrimSpace(d) != "" {
+			be.extraRoots = append(be.extraRoots, d)
+		}
+	}
+	return p, nil
 }
 
 func newLiveBackend(computerName, username, password string) (*liveBackend, error) {
-	// COINIT_MULTITHREADED keeps things simple across goroutines; we still serialize.
-	if err := ole.CoInitializeEx(0, ole.COINIT_MULTITHREADED); err != nil {
-		// CoInitializeEx returns an *OleError with S_FALSE if already initialized; tolerate.
-		if oe, ok := err.(*ole.OleError); !ok || oe.Code() != 0x00000001 /* S_FALSE */ {
-			return nil, fmt.Errorf("hyperv: CoInitializeEx: %w", err)
+	com, err := startCOMWorker()
+	if err != nil {
+		return nil, err
+	}
+	host, _ := os.Hostname()
+	name := strings.TrimSpace(computerName)
+	be := &liveBackend{com: com, conn: &wmiConn{}, computerName: name, remote: !isLocalConnection(name, host)}
+	err = com.do(func() error {
+		c := be.conn
+		loc, err := oleutil.CreateObject("WbemScripting.SWbemLocator")
+		if err != nil {
+			return fmt.Errorf("hyperv: create SWbemLocator: %w", err)
 		}
-	}
-	loc, err := oleutil.CreateObject("WbemScripting.SWbemLocator")
+		c.loc = loc
+		uni, err := loc.QueryInterface(ole.IID_IDispatch)
+		if err != nil {
+			return fmt.Errorf("hyperv: SWbemLocator QueryInterface: %w", err)
+		}
+		c.uni = uni
+		connect := func(ns string) (*ole.IDispatch, error) {
+			// SWbemLocator.ConnectServer(strServer, strNamespace, strUser, strPassword).
+			var res *ole.VARIANT
+			var err error
+			switch {
+			case !be.remote:
+				res, err = oleutil.CallMethod(uni, "ConnectServer", ".", ns)
+			case username != "":
+				res, err = oleutil.CallMethod(uni, "ConnectServer", name, ns, username, password)
+			default:
+				res, err = oleutil.CallMethod(uni, "ConnectServer", name, ns)
+			}
+			if err != nil {
+				return nil, fmt.Errorf("hyperv: ConnectServer(%q, %s): %w", name, ns, err)
+			}
+			return res.ToIDispatch(), nil
+		}
+		if c.svc, err = connect(virtNamespace); err != nil {
+			return err
+		}
+		// root\cimv2 is only used for host facts and file checks: best effort.
+		c.cim, _ = connect(cimNamespace)
+		hostName, version, err := c.detectHostAndVersion()
+		if err != nil {
+			return err
+		}
+		be.hostName = hostName
+		be.ver = "Microsoft Hyper-V (WMI " + virtNamespace + ")"
+		if version != "" {
+			be.ver = "Microsoft Hyper-V (WMI " + virtNamespace + ", v" + version + ")"
+		}
+		return nil
+	})
 	if err != nil {
-		ole.CoUninitialize()
-		return nil, fmt.Errorf("hyperv: create SWbemLocator: %w", err)
+		com.stop(be.conn.release)
+		return nil, err
 	}
-	wmi, err := loc.QueryInterface(ole.IID_IDispatch)
-	if err != nil {
-		loc.Release()
-		ole.CoUninitialize()
-		return nil, fmt.Errorf("hyperv: SWbemLocator QueryInterface: %w", err)
-	}
-	// SWbemLocator.ConnectServer(strServer, strNamespace, strUser, strPassword, ...).
-	// LOCAL: strServer="." with NO credentials (passing a user/password to a local
-	// ConnectServer is rejected by WMI). REMOTE: strServer=computerName plus optional
-	// user/password — DCOM authenticates to the remote root\virtualization\v2.
-	var connRes *ole.VARIANT
-	if isLocalServer(computerName) {
-		connRes, err = oleutil.CallMethod(wmi, "ConnectServer", ".", virtNamespace)
-	} else if username != "" {
-		// ConnectServer(strServer, strNamespace, strUser, strPassword)
-		connRes, err = oleutil.CallMethod(wmi, "ConnectServer", computerName, virtNamespace, username, password)
-	} else {
-		// Remote host, integrated auth (process token has access on the remote host).
-		connRes, err = oleutil.CallMethod(wmi, "ConnectServer", computerName, virtNamespace)
-	}
-	if err != nil {
-		wmi.Release()
-		loc.Release()
-		ole.CoUninitialize()
-		return nil, fmt.Errorf("hyperv: ConnectServer(%s, %s): %w", computerName, virtNamespace, err)
-	}
-	svc := connRes.ToIDispatch()
-
-	be := &liveBackend{svc: svc, loc: loc, uni: wmi, computerName: strings.TrimSpace(computerName)}
-	be.hostName, be.ver = be.detectHostAndVersion()
-	be.ok = be.hostName != ""
 	return be, nil
 }
 
-// withCOM serializes a COM call and pins the OS thread (COM apartment requirement).
-func (l *liveBackend) withCOM(fn func()) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	fn()
+func (c *wmiConn) release() {
+	if c.cim != nil {
+		c.cim.Release()
+		c.cim = nil
+	}
+	if c.svc != nil {
+		c.svc.Release()
+		c.svc = nil
+	}
+	if c.uni != nil {
+		c.uni.Release()
+		c.uni = nil
+	}
+	if c.loc != nil {
+		c.loc.Release()
+		c.loc = nil
+	}
 }
 
-// query runs a WQL query and returns the result objects as IDispatch handles. The
-// caller MUST Release each returned object. Returns nil on error (live backend errors
-// surface as empty inventory / health-false; callers map to vp errors at the seam).
-func (l *liveBackend) query(wql string) []*ole.IDispatch {
-	if l.svc == nil {
-		return nil
+// run executes fn on the COM thread with the connection.
+func (l *liveBackend) run(fn func(c *wmiConn) error) error {
+	return l.com.do(func() error {
+		if l.conn.svc == nil {
+			return errBackendClosed
+		}
+		return fn(l.conn)
+	})
+}
+
+// --- WMI helpers (COM thread only) -------------------------------------------------
+
+func releaseAll(objs []*ole.IDispatch) {
+	for _, o := range objs {
+		if o != nil {
+			o.Release()
+		}
 	}
-	resRaw, err := oleutil.CallMethod(l.svc, "ExecQuery", wql)
+}
+
+// queryIn runs a WQL query on a namespace and returns the result objects. The caller
+// MUST release each returned object.
+func queryIn(svc *ole.IDispatch, wql string) ([]*ole.IDispatch, error) {
+	if svc == nil {
+		return nil, errBackendClosed
+	}
+	resRaw, err := oleutil.CallMethod(svc, "ExecQuery", wql)
 	if err != nil {
-		return nil
+		return nil, fmt.Errorf("WMI query %q: %w", wql, err)
 	}
 	res := resRaw.ToIDispatch()
 	defer res.Release()
-	return enumDispatch(res)
+	out, err := enumDispatch(res)
+	if err != nil {
+		return nil, fmt.Errorf("WMI query %q: %w", wql, err)
+	}
+	return out, nil
+}
+
+func (c *wmiConn) query(wql string) ([]*ole.IDispatch, error) { return queryIn(c.svc, wql) }
+
+// first returns the first object of a query (nil, nil when there is none).
+func (c *wmiConn) first(wql string) (*ole.IDispatch, error) {
+	objs, err := c.query(wql)
+	if err != nil || len(objs) == 0 {
+		return nil, err
+	}
+	releaseAll(objs[1:])
+	return objs[0], nil
+}
+
+// get fetches one object by its WMI path (also used with a class name to get the
+// class definition).
+func (c *wmiConn) get(path string) (*ole.IDispatch, error) {
+	v, err := oleutil.CallMethod(c.svc, "Get", path)
+	if err != nil {
+		return nil, fmt.Errorf("WMI Get(%s): %w", path, err)
+	}
+	if v.VT != ole.VT_DISPATCH || v.Val == 0 {
+		return nil, fmt.Errorf("WMI Get(%s) returned no object", path)
+	}
+	return v.ToIDispatch(), nil
 }
 
 // enumDispatch walks an SWbemObjectSet (an IEnumVARIANT) into a slice of IDispatch.
-func enumDispatch(set *ole.IDispatch) []*ole.IDispatch {
+func enumDispatch(set *ole.IDispatch) ([]*ole.IDispatch, error) {
 	enumProp, err := set.GetProperty("_NewEnum")
 	if err != nil {
-		return nil
+		return nil, err
 	}
-	enum, err := enumProp.ToIUnknown().IEnumVARIANT(ole.IID_IEnumVariant) //nolint
+	enum, err := enumProp.ToIUnknown().IEnumVARIANT(ole.IID_IEnumVariant)
 	enumProp.Clear()
-	if err != nil || enum == nil {
-		return nil
+	if err != nil {
+		return nil, err
+	}
+	if enum == nil {
+		return nil, errors.New("no enumerator")
 	}
 	defer enum.Release()
 	var out []*ole.IDispatch
@@ -217,89 +374,398 @@ func enumDispatch(set *ole.IDispatch) []*ole.IDispatch {
 		if err != nil || length == 0 {
 			break
 		}
-		out = append(out, v.ToIDispatch())
+		if v.VT == ole.VT_DISPATCH && v.Val != 0 {
+			out = append(out, v.ToIDispatch())
+		}
 	}
-	return out
+	return out, nil
 }
 
-// prop reads a string-able property off a WMI object (empty string if absent/null).
+// prop reads a scalar property as a string (empty if absent / null).
 func prop(obj *ole.IDispatch, name string) string {
 	v, err := obj.GetProperty(name)
 	if err != nil {
 		return ""
 	}
 	defer v.Clear()
-	if v.VT == ole.VT_NULL || v.VT == ole.VT_EMPTY {
+	if v.VT == ole.VT_NULL || v.VT == ole.VT_EMPTY || v.VT&ole.VT_ARRAY != 0 {
 		return ""
 	}
-	return fmt.Sprintf("%v", v.Value())
+	val := v.Value()
+	if val == nil {
+		return ""
+	}
+	return fmt.Sprintf("%v", val)
+}
+
+// propIntOK reads an integer property; ok is false when it is absent or null.
+func propIntOK(obj *ole.IDispatch, name string) (int64, bool) {
+	s := strings.TrimSpace(prop(obj, name))
+	if s == "" {
+		return 0, false
+	}
+	n, err := strconv.ParseInt(s, 10, 64)
+	if err != nil {
+		return 0, false
+	}
+	return n, true
 }
 
 func propInt(obj *ole.IDispatch, name string) int64 {
-	s := prop(obj, name)
-	if s == "" {
-		return 0
-	}
-	n, _ := strconv.ParseInt(strings.TrimSpace(s), 10, 64)
+	n, _ := propIntOK(obj, name)
 	return n
 }
 
-// path returns an object's __PATH (the absolute WMI object path used as a method arg).
-func path(obj *ole.IDispatch) string {
-	// __PATH is a WMI system property. Some IDispatch property reads return it directly;
-	// when they don't, fall back to the SWbemObject.Path_ helper object (.Path).
-	if p := prop(obj, "__PATH"); p != "" {
-		return p
+func propBool(obj *ole.IDispatch, name string) bool {
+	return strings.EqualFold(prop(obj, name), "true")
+}
+
+// propStrings reads an array property (or a scalar one as a single element).
+func propStrings(obj *ole.IDispatch, name string) []string {
+	v, err := obj.GetProperty(name)
+	if err != nil {
+		return nil
 	}
+	defer v.Clear()
+	if v.VT == ole.VT_NULL || v.VT == ole.VT_EMPTY {
+		return nil
+	}
+	if v.VT&ole.VT_ARRAY == 0 {
+		if val := v.Value(); val != nil {
+			return []string{fmt.Sprintf("%v", val)}
+		}
+		return nil
+	}
+	arr := v.ToArray()
+	if arr == nil {
+		return nil
+	}
+	var out []string
+	for _, e := range arr.ToValueArray() {
+		if e != nil {
+			out = append(out, fmt.Sprintf("%v", e))
+		}
+	}
+	return out
+}
+
+// objPath returns an object's absolute WMI path (used as a REF method argument).
+func objPath(obj *ole.IDispatch) string {
 	pv, err := obj.GetProperty("Path_")
-	if err == nil && pv.VT == ole.VT_DISPATCH {
-		po := pv.ToIDispatch()
-		full := prop(po, "Path")
-		po.Release()
-		pv.Clear()
-		if full != "" {
-			return full
-		}
-	} else {
-		pv.Clear()
+	if err != nil {
+		return ""
 	}
-	return ""
+	if pv.VT != ole.VT_DISPATCH || pv.Val == 0 {
+		pv.Clear()
+		return ""
+	}
+	po := pv.ToIDispatch()
+	defer po.Release()
+	return prop(po, "Path")
 }
 
-// detectHostAndVersion reads the host role Msvm_ComputerSystem (Caption identifies the
-// "Hosting Computer System") and the management-service version.
-func (l *liveBackend) detectHostAndVersion() (host, version string) {
-	l.withCOM(func() {
-		// The host's own Msvm_ComputerSystem has Description "Microsoft Hosting
-		// Computer System"; its ElementName is the physical computer name.
-		for _, o := range l.query("SELECT ElementName,Description,Caption FROM Msvm_ComputerSystem") {
-			desc := prop(o, "Description")
-			cap := prop(o, "Caption")
-			if strings.Contains(desc, "Hosting") || strings.Contains(cap, "Hosting") ||
-				strings.Contains(cap, "hébergement") {
-				host = prop(o, "ElementName")
+// putProp sets a property on an in-memory WMI object (never written back with Put_).
+func putProp(obj *ole.IDispatch, name string, value any) error {
+	switch x := value.(type) {
+	case int64:
+		value = strconv.FormatInt(x, 10) // 64-bit CIM integers travel as strings
+	case uint64:
+		value = strconv.FormatUint(x, 10)
+	}
+	res, err := oleutil.PutProperty(obj, name, value)
+	if err != nil {
+		return fmt.Errorf("set %s: %w", name, err)
+	}
+	if res != nil {
+		res.Clear()
+	}
+	return nil
+}
+
+// objText serializes an object as CIM-XML (DTD 2.0), the embedded-instance format the
+// Hyper-V methods take for their *Settings parameters.
+func objText(obj *ole.IDispatch) (string, error) {
+	const wbemObjectTextFormatCIMDTD20 = 1
+	v, err := oleutil.CallMethod(obj, "GetText_", wbemObjectTextFormatCIMDTD20)
+	if err != nil {
+		return "", fmt.Errorf("GetText_: %w", err)
+	}
+	defer v.Clear()
+	s := v.ToString()
+	if s == "" {
+		return "", errors.New("GetText_ returned no text")
+	}
+	return s, nil
+}
+
+// spawn creates a blank in-memory instance of a class.
+func (c *wmiConn) spawn(class string) (*ole.IDispatch, error) {
+	cls, err := c.get(class)
+	if err != nil {
+		return nil, err
+	}
+	defer cls.Release()
+	v, err := oleutil.CallMethod(cls, "SpawnInstance_")
+	if err != nil {
+		return nil, fmt.Errorf("SpawnInstance_(%s): %w", class, err)
+	}
+	return v.ToIDispatch(), nil
+}
+
+// instanceText materializes a wmiInstance description as embedded-instance text. For
+// a resource sub-type it starts from the host's default instance of that sub-type
+// (as the Hyper-V tools do), else from a blank instance.
+func (c *wmiConn) instanceText(spec wmiInstance) (string, error) {
+	var inst *ole.IDispatch
+	if spec.SubType != "" {
+		d, err := c.first(fmt.Sprintf(
+			"SELECT * FROM %s WHERE ResourceSubType='%s' AND InstanceID LIKE '%%Default'",
+			spec.Class, wqlEscape(spec.SubType)))
+		if err != nil {
+			return "", err
+		}
+		inst = d
+	}
+	if inst == nil {
+		s, err := c.spawn(spec.Class)
+		if err != nil {
+			return "", err
+		}
+		inst = s
+		if spec.SubType != "" {
+			if err := putProp(inst, "ResourceType", spec.ResourceType); err != nil {
+				inst.Release()
+				return "", fmt.Errorf("%s: %w", spec.Class, err)
 			}
-			o.Release()
+			if err := putProp(inst, "ResourceSubType", spec.SubType); err != nil {
+				inst.Release()
+				return "", fmt.Errorf("%s: %w", spec.Class, err)
+			}
 		}
-		// Management service version (Hyper-V/WMI provider version).
-		for _, o := range l.query("SELECT Version FROM Msvm_VirtualSystemManagementService") {
-			version = prop(o, "Version")
-			o.Release()
-		}
-	})
-	if version != "" {
-		version = "Microsoft Hyper-V (WMI " + virtNamespace + ", v" + version + ")"
-	} else {
-		version = "Microsoft Hyper-V (WMI " + virtNamespace + ")"
 	}
-	return host, version
+	defer inst.Release()
+	for _, p := range spec.Props {
+		if err := putProp(inst, p.Name, p.Value); err != nil {
+			return "", fmt.Errorf("%s: %w", spec.Class, err)
+		}
+	}
+	return objText(inst)
 }
 
-// consoleHost resolves the host an RDP/VMConnect client should target: the remote
-// computerName when connected remotely, else the detected local host name (falling
-// back to "localhost").
+// exec invokes a WMI method through ExecMethod_ and returns its ReturnValue and its
+// out-parameter object (caller releases).
+func (c *wmiConn) exec(obj *ole.IDispatch, method string, in []wmiProp) (int, *ole.IDispatch, error) {
+	methodsV, err := oleutil.GetProperty(obj, "Methods_")
+	if err != nil {
+		return 0, nil, fmt.Errorf("%s: Methods_: %w", method, err)
+	}
+	methods := methodsV.ToIDispatch()
+	defer methods.Release()
+	mV, err := oleutil.CallMethod(methods, "Item", method)
+	if err != nil {
+		return 0, nil, fmt.Errorf("%s: no such method: %w", method, err)
+	}
+	m := mV.ToIDispatch()
+	defer m.Release()
+
+	var inObj *ole.IDispatch
+	inV, err := oleutil.GetProperty(m, "InParameters")
+	if err == nil && inV.VT == ole.VT_DISPATCH && inV.Val != 0 {
+		def := inV.ToIDispatch()
+		spV, serr := oleutil.CallMethod(def, "SpawnInstance_")
+		def.Release()
+		if serr != nil {
+			return 0, nil, fmt.Errorf("%s: InParameters.SpawnInstance_: %w", method, serr)
+		}
+		inObj = spV.ToIDispatch()
+		defer inObj.Release()
+	}
+	if inObj == nil && len(in) > 0 {
+		return 0, nil, fmt.Errorf("%s: the method takes no input parameters", method)
+	}
+	for _, p := range in {
+		if err := putProp(inObj, p.Name, p.Value); err != nil {
+			return 0, nil, fmt.Errorf("%s: %w", method, err)
+		}
+	}
+	var outV *ole.VARIANT
+	if inObj != nil {
+		outV, err = oleutil.CallMethod(obj, "ExecMethod_", method, inObj)
+	} else {
+		outV, err = oleutil.CallMethod(obj, "ExecMethod_", method)
+	}
+	if err != nil {
+		return 0, nil, fmt.Errorf("%s: %w", method, err)
+	}
+	if outV.VT != ole.VT_DISPATCH || outV.Val == 0 {
+		return 0, nil, fmt.Errorf("%s: no output parameters returned", method)
+	}
+	out := outV.ToIDispatch()
+	rv, ok := propIntOK(out, "ReturnValue")
+	if !ok {
+		out.Release()
+		return 0, nil, fmt.Errorf("%s: no ReturnValue returned", method)
+	}
+	return int(rv), out, nil
+}
+
+// service returns the single instance of a Hyper-V service class (caller releases).
+func (c *wmiConn) service(class string) (*ole.IDispatch, error) {
+	o, err := c.first("SELECT * FROM " + class)
+	if err != nil {
+		return nil, err
+	}
+	if o == nil {
+		return nil, fmt.Errorf("%w: %s is not available on this host", vp.ErrUnsupported, class)
+	}
+	return o, nil
+}
+
+// --- method invocation with job wait -------------------------------------------------
+
+// wmiCall describes one WMI method invocation.
+type wmiCall struct {
+	what   string                                   // label used in errors
+	target func(c *wmiConn) (*ole.IDispatch, error) // object the method is called on
+	method string                                   // method name
+	in     func(c *wmiConn) ([]wmiProp, error)      // input parameters (nil: none)
+	outs   []string                                 // out parameters to return
+}
+
+// invoke runs a WMI method, checks its ReturnValue and, when it started a job, waits
+// for the job (bounded, ctx-aware, without holding the COM thread between polls). It
+// returns the requested out parameters. A nil error means Hyper-V reported the
+// operation as completed.
+func (l *liveBackend) invoke(ctx context.Context, call wmiCall) (map[string][]string, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("hyperv: %s: %w", call.what, err)
+	}
+	var rv int
+	var job string
+	outs := map[string][]string{}
+	read := func(out *ole.IDispatch) {
+		for _, n := range call.outs {
+			if v := propStrings(out, n); len(v) > 0 {
+				outs[n] = v
+			}
+		}
+	}
+	err := l.run(func(c *wmiConn) error {
+		target, err := call.target(c)
+		if err != nil {
+			return err
+		}
+		defer target.Release()
+		var in []wmiProp
+		if call.in != nil {
+			if in, err = call.in(c); err != nil {
+				return err
+			}
+		}
+		r, out, err := c.exec(target, call.method, in)
+		if err != nil {
+			return err
+		}
+		defer out.Release()
+		rv = r
+		job = prop(out, "Job")
+		read(out)
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("hyperv: %s: %w", call.what, err)
+	}
+	wait, err := methodOutcome(call.method, rv, job)
+	if err != nil {
+		return nil, fmt.Errorf("hyperv: %s: %w", call.what, err)
+	}
+	if wait {
+		if err := l.waitJob(ctx, call.what, job); err != nil {
+			return nil, err
+		}
+	}
+	outs["Job"] = []string{job}
+	return outs, nil
+}
+
+// waitJob waits for an Msvm_ConcreteJob identified by its WMI path.
+func (l *liveBackend) waitJob(ctx context.Context, what, jobPath string) error {
+	return waitForJob(ctx, what, func() (jobStatus, error) {
+		var js jobStatus
+		err := l.run(func(c *wmiConn) error {
+			j, err := c.get(jobPath)
+			if err != nil {
+				return err
+			}
+			defer j.Release()
+			state, ok := propIntOK(j, "JobState")
+			if !ok {
+				return errors.New("the job has no JobState")
+			}
+			js = jobStatus{
+				State:            int(state),
+				ErrorCode:        int(propInt(j, "ErrorCode")),
+				ErrorDescription: prop(j, "ErrorDescription"),
+				ErrorSummary:     prop(j, "ErrorSummaryDescription"),
+				Percent:          int(propInt(j, "PercentComplete")),
+			}
+			return nil
+		})
+		return js, err
+	}, jobPollInterval, jobTimeout)
+}
+
+// jobAffected returns the paths of the objects of a class a finished job affected.
+func (c *wmiConn) jobAffected(jobPath, class string) []string {
+	if jobPath == "" {
+		return nil
+	}
+	objs, err := c.query(fmt.Sprintf(
+		"ASSOCIATORS OF {%s} WHERE AssocClass=Msvm_AffectedJobElement ResultClass=%s", jobPath, class))
+	if err != nil {
+		return nil
+	}
+	defer releaseAll(objs)
+	var out []string
+	for _, o := range objs {
+		if p := objPath(o); p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// --- identity / health ---------------------------------------------------------------
+
+// detectHostAndVersion reads the host's own Msvm_ComputerSystem (the only one whose
+// Name is not a VM GUID) and the management-service version.
+func (c *wmiConn) detectHostAndVersion() (host, version string, err error) {
+	objs, err := c.query("SELECT Name,ElementName FROM Msvm_ComputerSystem")
+	if err != nil {
+		return "", "", fmt.Errorf("hyperv: reading %s: %w", virtNamespace, err)
+	}
+	for _, o := range objs {
+		if !isGUID(prop(o, "Name")) {
+			host = prop(o, "ElementName")
+			if host == "" {
+				host = prop(o, "Name")
+			}
+		}
+	}
+	releaseAll(objs)
+	if svc, serr := c.first("SELECT Version FROM Msvm_VirtualSystemManagementService"); serr == nil && svc != nil {
+		version = prop(svc, "Version")
+		svc.Release()
+	}
+	if host == "" {
+		return "", "", errors.New("hyperv: the Hyper-V host object was not found in " + virtNamespace)
+	}
+	return host, version, nil
+}
+
+// consoleHost resolves the host an RDP/VMConnect client should target.
 func (l *liveBackend) consoleHost() string {
-	if !isLocalServer(l.computerName) {
+	if l.remote {
 		return l.computerName
 	}
 	if l.hostName != "" {
@@ -310,1291 +776,460 @@ func (l *liveBackend) consoleHost() string {
 
 func (l *liveBackend) version() string { return l.ver }
 
-// isLive reports true: this is the REAL WMI transport, so ExportVM routes to the REAL
-// VHDX-streaming exporter (liveExportVM) — which returns real disk bytes or a CLEAR
-// error — instead of the sim placeholder.
+// isLive reports true: this is the REAL WMI transport.
 func (l *liveBackend) isLive() bool { return true }
 
 func (l *liveBackend) healthy() bool {
-	if l.svc == nil {
-		return false
-	}
-	// Liveness: the management service must be queryable.
 	ok := false
-	l.withCOM(func() {
-		objs := l.query("SELECT Name FROM Msvm_VirtualSystemManagementService")
-		ok = len(objs) > 0
-		for _, o := range objs {
+	_ = l.run(func(c *wmiConn) error {
+		o, err := c.first("SELECT Name FROM Msvm_VirtualSystemManagementService")
+		if err == nil && o != nil {
+			ok = true
 			o.Release()
 		}
+		return nil
 	})
 	return ok
 }
 
 func (l *liveBackend) close() error {
-	l.withCOM(func() {
-		if l.svc != nil {
-			l.svc.Release()
-			l.svc = nil
-		}
-		if l.uni != nil {
-			l.uni.Release()
-			l.uni = nil
-		}
-		if l.loc != nil {
-			l.loc.Release()
-			l.loc = nil
-		}
-	})
-	ole.CoUninitialize()
+	l.com.stop(l.conn.release)
 	return nil
 }
 
-// --- host / cluster ---
+// --- hosts / clusters ------------------------------------------------------------------
 
-func (l *liveBackend) hostID() string {
-	if l.hostName == "" {
-		return "host-1"
-	}
-	return l.hostName
-}
+func (l *liveBackend) hostID() string { return l.hostName }
 
+// listHosts reports the connected host. CPU and memory come from root\cimv2
+// (Win32_ComputerSystem / Win32_OperatingSystem); when that namespace cannot be read
+// they stay 0 rather than being guessed.
 func (l *liveBackend) listHosts() []*hypervHost {
-	// Standalone host modeled as one logical host (and, if a failover cluster is
-	// present, as one cluster of one — see listClusters). We read CPU/memory from the
-	// stdlib-free WMI cim_v2 namespace via a sibling connection would be heavier; the
-	// official virtualization namespace gives us the host identity, so we report core
-	// identity here and best-effort memory via Msvm_Memory of the host.
-	var cores int
-	var memBytes int64
-	l.withCOM(func() {
-		// Logical processors assigned to the host.
-		procs := l.query("SELECT DeviceID FROM Msvm_Processor")
-		cores = len(procs)
-		for _, o := range procs {
-			o.Release()
+	h := &hypervHost{HostID: l.hostID(), Name: l.hostName, NodeState: "Up", Version: l.ver}
+	err := l.run(func(c *wmiConn) error {
+		if c.cim == nil {
+			return nil
 		}
+		if objs, err := queryIn(c.cim, "SELECT NumberOfLogicalProcessors,TotalPhysicalMemory FROM Win32_ComputerSystem"); err == nil {
+			for _, o := range objs {
+				h.CPUCores = int(propInt(o, "NumberOfLogicalProcessors"))
+				h.MemoryBytes = propInt(o, "TotalPhysicalMemory")
+			}
+			releaseAll(objs)
+		}
+		if objs, err := queryIn(c.cim, "SELECT FreePhysicalMemory FROM Win32_OperatingSystem"); err == nil {
+			for _, o := range objs {
+				if freeKB, ok := propIntOK(o, "FreePhysicalMemory"); ok && h.MemoryBytes > 0 {
+					h.MemUsedMB = h.MemoryBytes/(1<<20) - freeKB/1024
+				}
+			}
+			releaseAll(objs)
+		}
+		if objs, err := queryIn(c.cim, "SELECT MaxClockSpeed FROM Win32_Processor"); err == nil {
+			for _, o := range objs {
+				h.CPUMHz = int(propInt(o, "MaxClockSpeed"))
+			}
+			releaseAll(objs)
+		}
+		return nil
 	})
-	h := &hypervHost{
-		HostID:      l.hostID(),
-		Name:        l.hostName,
-		NodeState:   "Up",
-		CPUCores:    cores,
-		MemoryBytes: memBytes,
-		Version:     l.ver,
+	if err != nil {
+		h.NodeState = "Down"
 	}
 	return []*hypervHost{h}
 }
 
 func (l *liveBackend) getHost(hostID string) (*hypervHost, bool) {
-	for _, h := range l.listHosts() {
-		if h.HostID == hostID {
-			return h, true
-		}
+	if hostID == "" || !strings.EqualFold(hostID, l.hostID()) {
+		return nil, false
 	}
-	return nil, false
+	return l.listHosts()[0], true
 }
 
-func (l *liveBackend) listClusters() []*hypervCluster {
-	// Standalone host: no failover cluster -> no cluster entity. (MSCluster_* lives in
-	// root\MSCluster and is absent unless the Failover Clustering feature is installed;
-	// we do not synthesize a fake cluster.)
-	return nil
-}
+// listClusters: a standalone host has no failover cluster and none is synthesized.
+func (l *liveBackend) listClusters() []*hypervCluster { return nil }
 
 func (l *liveBackend) getCluster(string) (*hypervCluster, bool) { return nil, false }
 
-// --- VMs ---
+// --- VMs -------------------------------------------------------------------------------
 
-// realVMSettings returns the realized Msvm_VirtualSystemSettingData objects (one per
-// actual VM), keyed by their owning VM's ConfigurationID (== Msvm_ComputerSystem.Name).
-// Caller must Release the returned objects.
-func (l *liveBackend) loadVM(o *ole.IDispatch) *hypervVM {
-	vmID := prop(o, "Name") // GUID
-	vm := &hypervVM{
-		VMID:   vmID,
-		Name:   prop(o, "ElementName"),
-		State:  enabledState(propInt(o, "EnabledState")),
-		HostID: l.hostID(),
+// vmObject returns the Msvm_ComputerSystem of a VM (vp.ErrNotFound when absent).
+func (c *wmiConn) vmObject(vmID string) (*ole.IDispatch, error) {
+	if !isGUID(vmID) {
+		return nil, vp.ErrNotFound // also keeps the host's own object out of reach
 	}
-	// Associated settings: processor, memory, storage, NICs, generation, creation time.
-	l.populateSettings(vm, vmID)
-	return vm
+	o, err := c.first(fmt.Sprintf("SELECT * FROM Msvm_ComputerSystem WHERE Name='%s'", wqlEscape(vmID)))
+	if err != nil {
+		return nil, err
+	}
+	if o == nil {
+		return nil, vp.ErrNotFound
+	}
+	return o, nil
 }
 
-// populateSettings runs the standard "associators of the VM's setting data" reads.
-func (l *liveBackend) populateSettings(vm *hypervVM, vmID string) {
-	// The VM's realized Msvm_VirtualSystemSettingData (ConfigurationID == vm GUID).
-	vssd := l.query(fmt.Sprintf(
-		"SELECT * FROM Msvm_VirtualSystemSettingData WHERE ConfigurationID='%s' AND VirtualSystemType='%s'",
+// vmSettings returns the realized Msvm_VirtualSystemSettingData of a VM.
+func (c *wmiConn) vmSettings(vmID string) (*ole.IDispatch, error) {
+	o, err := c.first(fmt.Sprintf(
+		"SELECT * FROM Msvm_VirtualSystemSettingData WHERE VirtualSystemIdentifier='%s' AND VirtualSystemType='%s'",
 		wqlEscape(vmID), vmTypeRealized))
-	var vssdPath string
-	for _, s := range vssd {
-		vssdPath = path(s)
-		// VirtualSystemSubType: "Microsoft:Hyper-V:SubType:1" (gen1) / ":2" (gen2).
-		sub := prop(s, "VirtualSystemSubType")
-		if strings.HasSuffix(sub, ":2") {
-			vm.Generation = 2
-		} else {
-			vm.Generation = 1
-		}
-		if ct := prop(s, "CreationTime"); ct != "" {
-			vm.Created = parseCIMDate(ct)
-		}
-		s.Release()
+	if err != nil {
+		return nil, err
 	}
+	if o == nil {
+		return nil, fmt.Errorf("VM %s has no realized settings", vmID)
+	}
+	return o, nil
+}
+
+// children returns the setting-data objects of a class that belong to a VM's
+// settings (Msvm_VirtualSystemSettingDataComponent).
+func (c *wmiConn) children(vssdPath, class string) ([]*ole.IDispatch, error) {
+	return c.query(fmt.Sprintf(
+		"ASSOCIATORS OF {%s} WHERE AssocClass=Msvm_VirtualSystemSettingDataComponent ResultClass=%s",
+		vssdPath, class))
+}
+
+// vmSnapshots returns the snapshot setting-data objects of a VM.
+func (c *wmiConn) vmSnapshots(vmPath string) ([]*ole.IDispatch, error) {
+	return c.query(fmt.Sprintf(
+		"ASSOCIATORS OF {%s} WHERE AssocClass=Msvm_SnapshotOfVirtualSystem ResultClass=Msvm_VirtualSystemSettingData",
+		vmPath))
+}
+
+// loadVM reads one VM with its settings. Any failed read is an error: a VM is never
+// returned half-read as if its CPU / disks / NICs were empty.
+func (c *wmiConn) loadVM(o *ole.IDispatch, hostID string) (*hypervVM, error) {
+	vmID := prop(o, "Name")
+	raw, _ := propIntOK(o, "EnabledState")
+	vm := &hypervVM{
+		VMID:     vmID,
+		Name:     prop(o, "ElementName"),
+		State:    enabledStateFromV2(int(raw)),
+		StateRaw: strconv.FormatInt(raw, 10),
+		HostID:   hostID,
+	}
+	fail := func(err error) (*hypervVM, error) {
+		return nil, fmt.Errorf("hyperv: reading VM %q (%s): %w", vm.Name, vmID, err)
+	}
+	vssd, err := c.vmSettings(vmID)
+	if err != nil {
+		return fail(err)
+	}
+	vssdPath := objPath(vssd)
+	if strings.HasSuffix(prop(vssd, "VirtualSystemSubType"), ":2") {
+		vm.Generation = 2
+	} else {
+		vm.Generation = 1
+	}
+	if ct := prop(vssd, "CreationTime"); ct != "" {
+		vm.Created = parseCIMDate(ct)
+	}
+	vssd.Release()
 	if vssdPath == "" {
-		return
+		return fail(errors.New("settings object has no path"))
 	}
-	// Processor / memory / disks / NICs are children of the setting data, reachable via
-	// the Msvm_VirtualSystemSettingDataComponent association.
-	for _, p := range l.assocSettings(vssdPath, "Msvm_ProcessorSettingData") {
+
+	procs, err := c.children(vssdPath, "Msvm_ProcessorSettingData")
+	if err != nil {
+		return fail(err)
+	}
+	for _, p := range procs {
 		vm.VCPUs = int(propInt(p, "VirtualQuantity"))
-		p.Release()
 	}
-	for _, m := range l.assocSettings(vssdPath, "Msvm_MemorySettingData") {
+	releaseAll(procs)
+
+	mems, err := c.children(vssdPath, "Msvm_MemorySettingData")
+	if err != nil {
+		return fail(err)
+	}
+	for _, m := range mems {
 		vm.MemoryMB = propInt(m, "VirtualQuantity")
-		m.Release()
 	}
-	idx := 0
-	for _, d := range l.assocSettings(vssdPath, "Msvm_StorageAllocationSettingData") {
-		hr := prop(d, "HostResource") // VHDX path (a string array rendered)
-		vm.Disks = append(vm.Disks, hypervDisk{
-			Index:  idx,
-			Label:  fmt.Sprintf("Hard Drive %d", idx),
-			Path:   strings.Trim(hr, "[]"),
-			Format: vp.DiskVHDX,
-		})
-		idx++
-		d.Release()
+	releaseAll(mems)
+
+	disks, err := c.children(vssdPath, classSASD)
+	if err != nil {
+		return fail(err)
 	}
-	nidx := 0
-	for _, n := range l.assocSettings(vssdPath, "Msvm_SyntheticEthernetPortSettingData") {
+	for _, d := range disks {
+		hr := propStrings(d, "HostResource")
+		if len(hr) == 0 || strings.TrimSpace(hr[0]) == "" || !diskExtensions[winExt(hr[0])] {
+			continue // empty drive or ISO media
+		}
+		idx := len(vm.Disks)
+		disk := hypervDisk{Index: idx, Label: fmt.Sprintf("Hard Drive %d", idx), Path: hr[0], Format: vp.DiskVHDX}
+		if winExt(hr[0]) == ".vhd" {
+			disk.Format = vp.DiskVHD
+		}
+		// Virtual size from the image itself; 0 when it cannot be read.
+		disk.SizeBytes, _ = c.vhdMaxSize(hr[0])
+		vm.Disks = append(vm.Disks, disk)
+	}
+	releaseAll(disks)
+
+	// NICs: the adapters, then their connections (which carry the switch).
+	type conn struct {
+		sw string
+		on bool
+	}
+	conns := map[string]conn{}
+	eps, err := c.children(vssdPath, classEPASD)
+	if err != nil {
+		return fail(err)
+	}
+	for _, e := range eps {
+		port := strings.ToLower(wmiPathKey(prop(e, "Parent"), "InstanceID"))
+		cn := conn{on: propInt(e, "EnabledState") == 2}
+		if hr := propStrings(e, "HostResource"); len(hr) > 0 {
+			cn.sw = wmiPathKey(hr[0], "Name")
+		}
+		if port != "" {
+			conns[port] = cn
+		}
+	}
+	releaseAll(eps)
+	nics, err := c.children(vssdPath, classSEPSD)
+	if err != nil {
+		return fail(err)
+	}
+	for _, n := range nics {
+		cn := conns[strings.ToLower(prop(n, "InstanceID"))]
 		vm.NICs = append(vm.NICs, hypervNIC{
-			Index:     nidx,
-			MAC:       prop(n, "Address"),
-			Connected: true,
+			Index:     len(vm.NICs),
+			MAC:       macFromWMI(prop(n, "Address")),
+			SwitchID:  cn.sw,
+			Connected: cn.sw != "" && cn.on,
 		})
-		nidx++
-		n.Release()
 	}
-}
+	releaseAll(nics)
 
-// assocSettings returns child setting-data objects of a given class associated to a
-// VM's Msvm_VirtualSystemSettingData via Msvm_VirtualSystemSettingDataComponent.
-func (l *liveBackend) assocSettings(vssdPath, class string) []*ole.IDispatch {
-	wql := fmt.Sprintf(
-		"ASSOCIATORS OF {%s} WHERE ResultClass=%s AssocClass=Msvm_VirtualSystemSettingDataComponent",
-		vssdPath, class)
-	resRaw, err := oleutil.CallMethod(l.svc, "ExecQuery", wql)
+	snaps, err := c.vmSnapshots(objPath(o))
 	if err != nil {
-		return nil
+		return fail(err)
 	}
-	res := resRaw.ToIDispatch()
-	defer res.Release()
-	return enumDispatch(res)
+	vm.Snapshots, vm.SnapshotsKnown = len(snaps), true
+	releaseAll(snaps)
+	return vm, nil
 }
 
-func (l *liveBackend) listVMs() []*hypervVM {
+// listVMs returns every VM of the host, or an error when the inventory could not be
+// read — never an empty list standing in for a failed query.
+func (l *liveBackend) listVMs() ([]*hypervVM, error) {
 	var out []*hypervVM
-	l.withCOM(func() {
-		// All Msvm_ComputerSystem with Caption indicating a VM (not the host). The host
-		// has Description "...Hosting...". We filter by VirtualSystemType via the realized
-		// setting data: simplest robust filter is Caption == "Virtual Machine" /
-		// "Ordinateur virtuel", but locale-independent: exclude the host GUID.
-		hostGUID := l.hostGUID()
-		for _, o := range l.query("SELECT Name,ElementName,EnabledState,Description,Caption FROM Msvm_ComputerSystem") {
-			name := prop(o, "Name")
-			desc := prop(o, "Description")
-			cap := prop(o, "Caption")
-			isHost := name == hostGUID ||
-				strings.Contains(desc, "Hosting") ||
-				strings.Contains(cap, "Hosting") || strings.Contains(cap, "hébergement")
-			if isHost {
-				o.Release()
-				continue
-			}
-			out = append(out, l.loadVM(o))
-			o.Release()
-		}
-	})
-	return out
-}
-
-// hostGUID returns the Name (GUID) of the host's own Msvm_ComputerSystem.
-func (l *liveBackend) hostGUID() string {
-	var g string
-	for _, o := range l.query("SELECT Name,Description,Caption FROM Msvm_ComputerSystem") {
-		desc := prop(o, "Description")
-		cap := prop(o, "Caption")
-		if strings.Contains(desc, "Hosting") || strings.Contains(cap, "Hosting") ||
-			strings.Contains(cap, "hébergement") {
-			g = prop(o, "Name")
-		}
-		o.Release()
-	}
-	return g
-}
-
-func (l *liveBackend) getVM(vmID string) (*hypervVM, bool) {
-	var vm *hypervVM
-	l.withCOM(func() {
-		objs := l.query(fmt.Sprintf(
-			"SELECT Name,ElementName,EnabledState FROM Msvm_ComputerSystem WHERE Name='%s'", wqlEscape(vmID)))
-		for _, o := range objs {
-			vm = l.loadVM(o)
-			o.Release()
-		}
-	})
-	if vm == nil {
-		return nil, false
-	}
-	return vm, true
-}
-
-func (l *liveBackend) vmsOnHost(hostID string) int {
-	if hostID != l.hostID() {
-		return 0
-	}
-	return len(l.listVMs())
-}
-
-// --- storage / switches ---
-
-func (l *liveBackend) listStorage() []*hypervStorage {
-	// Hyper-V default VHD store; standalone host has no CSV. We surface the default
-	// virtual-hard-disk path as a local pool (best effort, capacity unknown here).
-	return []*hypervStorage{{
-		StorageID:  "local-1",
-		Name:       "Local VM Storage",
-		Type:       "local",
-		HostIDs:    []string{l.hostID()},
-		Accessible: true,
-	}}
-}
-
-func (l *liveBackend) listSwitches() []*hypervSwitch {
-	var out []*hypervSwitch
-	l.withCOM(func() {
-		for _, o := range l.query("SELECT Name,ElementName FROM Msvm_VirtualEthernetSwitch") {
-			out = append(out, &hypervSwitch{
-				SwitchID: prop(o, "Name"),
-				Name:     prop(o, "ElementName"),
-				Type:     "external",
-			})
-			o.Release()
-		}
-	})
-	return out
-}
-
-// --- lifecycle (writes via Msvm_VirtualSystemManagementService) ---
-
-// mgmtService returns the Msvm_VirtualSystemManagementService object (caller releases).
-func (l *liveBackend) mgmtService() *ole.IDispatch {
-	objs := l.query("SELECT * FROM Msvm_VirtualSystemManagementService")
-	for i, o := range objs {
-		if i == 0 {
-			// release the rest
-			for _, extra := range objs[1:] {
-				extra.Release()
-			}
-			return o
-		}
-	}
-	return nil
-}
-
-// createVM realizes a new VM via DefineSystem. We build a minimal embedded
-// Msvm_VirtualSystemSettingData instance text (ElementName + generation) — DefineSystem
-// accepts a SystemSettings CIM instance string plus ResourceSettings (omitted: vCPU/mem
-// default; reconfigure adds them). On a real host this creates a live VM you can see in
-// Get-VM. Errors are swallowed at the backend seam (the Provider returns a finished
-// task); use the probe to observe the created VM.
-func (l *liveBackend) createVM(vm *hypervVM) {
-	l.withCOM(func() {
-		svc := l.mgmtService()
-		if svc == nil {
-			return
-		}
-		defer svc.Release()
-
-		gen := vm.Generation
-		if gen == 0 {
-			gen = 2
-		}
-		// Build the SystemSettings as an embedded WMI instance (MOF text). We spawn a
-		// fresh Msvm_VirtualSystemSettingData, set ElementName + subtype, and serialize
-		// it with GetText_(1) [WMI MOF format] which DefineSystem accepts.
-		settingsText := l.newSystemSettingsText(vm.Name, gen)
-		if settingsText == "" {
-			return
-		}
-		// DefineSystem(SystemSettings, ResourceSettings[], ReferenceConfiguration,
-		//              out ResultingSystem, out Job)
-		res, err := oleutil.CallMethod(svc, "DefineSystem", settingsText, nil, nil)
+	err := l.run(func(c *wmiConn) error {
+		objs, err := c.query("SELECT * FROM Msvm_ComputerSystem")
 		if err != nil {
-			return
+			return fmt.Errorf("hyperv: listing VMs: %w", err)
 		}
-		rv := int(res.Val)
-		res.Clear()
-		_ = rv // 0 = done, 4096 = job started; either is a successful realize request
-	})
-}
-
-// newSystemSettingsText spawns a Msvm_VirtualSystemSettingData, sets the VM name and
-// generation, and returns its MOF instance text for DefineSystem.
-func (l *liveBackend) newSystemSettingsText(name string, gen int) string {
-	clsRaw, err := oleutil.CallMethod(l.svc, "Get", "Msvm_VirtualSystemSettingData")
-	if err != nil {
-		return ""
-	}
-	cls := clsRaw.ToIDispatch()
-	defer cls.Release()
-	instRaw, err := oleutil.CallMethod(cls, "SpawnInstance_")
-	if err != nil {
-		return ""
-	}
-	inst := instRaw.ToIDispatch()
-	defer inst.Release()
-
-	oleutil.PutProperty(inst, "ElementName", name)
-	subtype := "Microsoft:Hyper-V:SubType:2"
-	if gen == 1 {
-		subtype = "Microsoft:Hyper-V:SubType:1"
-	}
-	oleutil.PutProperty(inst, "VirtualSystemSubType", subtype)
-
-	// GetText_(1) -> WMI MOF object text (format wmiObjectTextFormatCIMDTD20=1).
-	txtRaw, err := oleutil.CallMethod(inst, "GetText_", 1)
-	if err != nil {
-		return ""
-	}
-	defer txtRaw.Clear()
-	return txtRaw.ToString()
-}
-
-// destroyVM removes a VM via DestroySystem(ComputerSystemPath, out Job). DestroySystem
-// is asynchronous (ReturnValue 4096 + an Msvm_ConcreteJob); since go-ole's IDispatch
-// call cannot bind the out-Job ByRef param, we poll the namespace until the VM object
-// disappears (or a short deadline elapses) to confirm completion.
-func (l *liveBackend) destroyVM(vmID string) {
-	l.withCOM(func() {
-		svc := l.mgmtService()
-		if svc == nil {
-			if dbg() {
-				fmt.Fprintln(stderr, "DEBUG destroyVM: mgmtService nil")
-			}
-			return
-		}
-		defer svc.Release()
-		var vmPath string
-		objs := l.query(fmt.Sprintf("SELECT * FROM Msvm_ComputerSystem WHERE Name='%s'", wqlEscape(vmID)))
+		defer releaseAll(objs)
 		for _, o := range objs {
-			vmPath = path(o)
-			o.Release()
-		}
-		if dbg() {
-			fmt.Fprintf(stderr, "DEBUG destroyVM: objs=%d vmPath=%q\n", len(objs), vmPath)
-		}
-		if vmPath == "" {
-			return
-		}
-		// DestroySystem's AffectedSystem is a CIM_ComputerSystem REF. Via the late-bound
-		// SWbem IDispatch, a REF in-param is supplied as the object's __PATH string.
-		res, err := svc.CallMethod("DestroySystem", vmPath)
-		if dbg() {
+			if !isGUID(prop(o, "Name")) {
+				continue // the host's own Msvm_ComputerSystem
+			}
+			vm, err := c.loadVM(o, l.hostID())
 			if err != nil {
-				fmt.Fprintf(stderr, "DEBUG DestroySystem err=%v\n", err)
-			} else {
-				fmt.Fprintf(stderr, "DEBUG DestroySystem ReturnValue=%v\n", res.Value())
+				return err
 			}
+			out = append(out, vm)
 		}
-		if err != nil {
-			return
-		}
-		res.Clear()
-		// Wait for the async destroy job to actually remove the object.
-		l.waitGone(vmID, 30*time.Second)
+		return nil
 	})
-}
-
-// waitGone polls (under the already-held COM lock) until no Msvm_ComputerSystem with
-// the given Name remains, or the deadline elapses.
-func (l *liveBackend) waitGone(vmID string, timeout time.Duration) {
-	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
-		objs := l.query(fmt.Sprintf("SELECT Name FROM Msvm_ComputerSystem WHERE Name='%s'", wqlEscape(vmID)))
-		n := len(objs)
-		for _, o := range objs {
-			o.Release()
-		}
-		if n == 0 {
-			return
-		}
-		time.Sleep(250 * time.Millisecond)
-	}
-}
-
-// setState changes power via RequestStateChange on the VM's Msvm_ComputerSystem.
-// RequestStateChange(RequestedState, out Job, TimeoutPeriod). EnabledState targets:
-// 2=Enabled(start), 3=Disabled(stop), 32768=Suspended(save... actually 6=Off,
-// 32769=Saved). We map our enabledState targets to the RequestedState codes:
-//
-//	enabledRunning(2) -> 2 (Enabled)
-//	enabledStopped(3) -> 3 (Disabled)
-//	enabledSaved(32769) -> 32769 (Saved/Suspended)
-//	enabledPaused(9)    -> 32768 (Quiesce/Pause)
-func (l *liveBackend) setState(vmID string, s enabledState) {
-	requested := int(s)
-	switch s {
-	case enabledRunning:
-		requested = 2
-	case enabledStopped:
-		requested = 3
-	case enabledSaved:
-		requested = 32769
-	case enabledPaused:
-		requested = 32768
-	}
-	l.withCOM(func() {
-		objs := l.query(fmt.Sprintf("SELECT * FROM Msvm_ComputerSystem WHERE Name='%s'", wqlEscape(vmID)))
-		for _, o := range objs {
-			res, err := oleutil.CallMethod(o, "RequestStateChange", requested, nil)
-			if err == nil {
-				res.Clear()
-			}
-			o.Release()
-		}
-	})
-}
-
-// --- snapshots (Msvm_VirtualSystemSnapshotService) ---
-
-func (l *liveBackend) listSnapshots(vmID string) []vp.Snapshot {
-	var out []vp.Snapshot
-	l.withCOM(func() {
-		// Snapshots are Msvm_VirtualSystemSettingData with VirtualSystemType
-		// "...Snapshot" whose ConfigurationID matches the VM (best effort by
-		// associators of the VM's computer system).
-		var vmPath string
-		objs := l.query(fmt.Sprintf("SELECT * FROM Msvm_ComputerSystem WHERE Name='%s'", wqlEscape(vmID)))
-		for _, o := range objs {
-			vmPath = path(o)
-			o.Release()
-		}
-		if vmPath == "" {
-			return
-		}
-		wql := fmt.Sprintf(
-			"ASSOCIATORS OF {%s} WHERE ResultClass=Msvm_VirtualSystemSettingData AssocClass=Msvm_SnapshotOfVirtualSystem",
-			vmPath)
-		resRaw, err := oleutil.CallMethod(l.svc, "ExecQuery", wql)
-		if err != nil {
-			return
-		}
-		res := resRaw.ToIDispatch()
-		defer res.Release()
-		for _, s := range enumDispatch(res) {
-			out = append(out, vp.Snapshot{
-				ID:        prop(s, "ConfigurationID"),
-				VMID:      vmID,
-				Name:      prop(s, "ElementName"),
-				CreatedAt: time.Unix(parseCIMDate(prop(s, "CreationTime")), 0).UTC(),
-			})
-			s.Release()
-		}
-	})
-	return out
-}
-
-// createSnapshot uses Msvm_VirtualSystemSnapshotService.CreateSnapshot.
-func (l *liveBackend) createSnapshot(vmID string, snap vp.Snapshot) {
-	l.withCOM(func() {
-		objs := l.query(fmt.Sprintf("SELECT * FROM Msvm_ComputerSystem WHERE Name='%s'", wqlEscape(vmID)))
-		if len(objs) == 0 {
-			return
-		}
-		vmObj := objs[0]
-		for _, extra := range objs[1:] {
-			extra.Release()
-		}
-		defer vmObj.Release()
-		snapSvc := l.snapshotService()
-		if snapSvc == nil {
-			return
-		}
-		defer snapSvc.Release()
-		// CreateSnapshot(AffectedSystem REF, SnapshotSettings, SnapshotType, out Resulting, out Job)
-		// SnapshotType 2 = full (standard) checkpoint.
-		res, err := oleutil.CallMethod(snapSvc, "CreateSnapshot", vmObj, "", 2)
-		if err == nil {
-			res.Clear()
-		}
-	})
-}
-
-func (l *liveBackend) setCurrentSnapshot(vmID, snapID string) bool {
-	found := false
-	l.withCOM(func() {
-		objs := l.query(fmt.Sprintf(
-			"SELECT * FROM Msvm_VirtualSystemSettingData WHERE ConfigurationID='%s'", wqlEscape(snapID)))
-		if len(objs) == 0 {
-			return
-		}
-		snapObj := objs[0]
-		for _, extra := range objs[1:] {
-			extra.Release()
-		}
-		defer snapObj.Release()
-		snapSvc := l.snapshotService()
-		if snapSvc == nil {
-			return
-		}
-		defer snapSvc.Release()
-		// ApplySnapshot(Snapshot REF, out Job)
-		res, err := oleutil.CallMethod(snapSvc, "ApplySnapshot", snapObj)
-		if err == nil {
-			res.Clear()
-			found = true
-		}
-	})
-	return found
-}
-
-func (l *liveBackend) snapshotService() *ole.IDispatch {
-	objs := l.query("SELECT * FROM Msvm_VirtualSystemSnapshotService")
-	for i, o := range objs {
-		if i == 0 {
-			for _, extra := range objs[1:] {
-				extra.Release()
-			}
-			return o
-		}
-	}
-	return nil
-}
-
-// --- helpers ---
-
-// wqlEscape escapes a string for safe inclusion inside a single-quoted WQL string
-// literal. WQL treats backslash as an escape character and single quote as the
-// string delimiter, so both must be escaped to prevent WQL injection via
-// attacker-controlled identifiers (e.g. a VM/snapshot id from a URL param). Without
-// this, an id such as `x' OR Name LIKE '%` would broaden the query's target set —
-// dangerous on the lifecycle paths (DestroySystem / RequestStateChange / snapshot).
-func wqlEscape(s string) string {
-	s = strings.ReplaceAll(s, `\`, `\\`)
-	s = strings.ReplaceAll(s, `'`, `\'`)
-	return s
-}
-
-// parseCIMDate parses a WMI CIM_DATETIME ("yyyymmddHHMMSS.mmmmmm+UUU") to unix seconds.
-func parseCIMDate(s string) int64 {
-	if len(s) < 14 {
-		return 0
-	}
-	t, err := time.Parse("20060102150405", s[:14])
-	if err != nil {
-		return 0
-	}
-	return t.Unix()
-}
-
-var _ wmiBackend = (*liveBackend)(nil)
-
-// =============================================================================
-// EXTENSION FEATURES (live/Windows only): graphical console, virtual-switch
-// write, storage/VHD/ISO. These are implemented directly here against the official
-// Msvm_* classes; the cross-platform sim-backed Provider does NOT implement them
-// (and does not advertise CapConsole|CapNetworkWrite|CapStorageWrite), so the API's
-// type-assertion + capability gate behaves correctly on both builds.
-// =============================================================================
-
-// vmConnectRDPPort is the TCP port the Hyper-V Virtual Machine Connection (VMConnect)
-// client uses to reach a VM's enhanced/basic session over RDP-via-VMBus on the host.
-const vmConnectRDPPort = 2179
-
-// liveBackender is satisfied only by *liveBackend; used to reach the live transport
-// from the shared Provider for the extension methods (which are windows-only).
-func (p *Provider) live() (*liveBackend, bool) {
-	be, ok := p.backend.(*liveBackend)
-	return be, ok
-}
-
-// --- ConsoleProvider ---
-
-// Console returns the RDP/VMConnect endpoint for a Hyper-V VM. Hyper-V exposes no
-// VNC/SPICE; its interactive console is VMConnect (the Virtual Machine Connection
-// client) which tunnels RDP over VMBus on TCP 2179 of the HOST (not the guest). The
-// UI hands this ConsoleEndpoint{Kind:rdp} to a VMConnect/RDP client (vmconnect.exe
-// <host> <vmName>); a browser noVNC cannot attach to Hyper-V directly. No one-shot
-// ticket is issued by WMI here, so Password is empty.
-func (p *Provider) Console(ctx context.Context, vmID string) (*vp.ConsoleEndpoint, error) {
-	if !p.caps.Has(vp.CapConsole) {
-		return nil, vp.ErrUnsupported
-	}
-	be, ok := p.live()
-	if !ok {
-		return nil, vp.ErrUnsupported
-	}
-	if _, found := be.getVM(vmID); !found {
-		return nil, vp.ErrNotFound
-	}
-	return &vp.ConsoleEndpoint{
-		Kind: vp.ConsoleRDP,
-		Host: be.consoleHost(),
-		Port: vmConnectRDPPort,
-	}, nil
-}
-
-// --- NetworkWriter (Msvm_VirtualEthernetSwitchManagementService) ---
-
-// CreateNetwork creates an Msvm_VirtualEthernetSwitch via
-// Msvm_VirtualEthernetSwitchManagementService.DefineSystem. spec.Type maps:
-//
-//	bridge|external           -> external switch (bound to a physical NIC, best effort)
-//	isolated|private          -> private switch  (VM-to-VM only)
-//	nat|internal|"" (default) -> internal switch (host + VMs)
-func (p *Provider) CreateNetwork(ctx context.Context, spec vp.NetworkSpec) (*vp.Task, error) {
-	if !p.caps.Has(vp.CapNetworkWrite) {
-		return nil, vp.ErrUnsupported
-	}
-	be, ok := p.live()
-	if !ok {
-		return nil, vp.ErrUnsupported
-	}
-	if strings.TrimSpace(spec.Name) == "" {
-		return nil, vp.ErrInvalidSpec
-	}
-	switchID, err := be.createSwitch(spec)
 	if err != nil {
 		return nil, err
-	}
-	return p.finishTask("createNetwork", switchID), nil
-}
-
-// DeleteNetwork removes an Msvm_VirtualEthernetSwitch via
-// Msvm_VirtualEthernetSwitchManagementService.DestroySystem.
-func (p *Provider) DeleteNetwork(ctx context.Context, networkID string) (*vp.Task, error) {
-	if !p.caps.Has(vp.CapNetworkWrite) {
-		return nil, vp.ErrUnsupported
-	}
-	be, ok := p.live()
-	if !ok {
-		return nil, vp.ErrUnsupported
-	}
-	found, err := be.destroySwitch(networkID)
-	if err != nil {
-		return nil, err
-	}
-	if !found {
-		return nil, vp.ErrNotFound
-	}
-	return p.finishTask("deleteNetwork", networkID), nil
-}
-
-// vesmService returns the Msvm_VirtualEthernetSwitchManagementService (caller releases).
-func (l *liveBackend) vesmService() *ole.IDispatch {
-	objs := l.query("SELECT * FROM Msvm_VirtualEthernetSwitchManagementService")
-	for i, o := range objs {
-		if i == 0 {
-			for _, extra := range objs[1:] {
-				extra.Release()
-			}
-			return o
-		}
-	}
-	return nil
-}
-
-// switchTypeFor maps a contract network type to a Hyper-V switch kind.
-func switchTypeFor(t string) string {
-	switch strings.ToLower(strings.TrimSpace(t)) {
-	case "bridge", "external":
-		return "external"
-	case "isolated", "private":
-		return "private"
-	default: // nat, internal, vlan, portgroup, ""
-		return "internal"
-	}
-}
-
-// createSwitch builds the switch settings MOF and calls DefineSystem. Returns the new
-// switch's Name (GUID). For an internal/private switch no external connection resource
-// is added (host-only / VM-only). External binding to a physical NIC is best-effort and
-// omitted here (it requires resolving an Msvm_ExternalEthernetPort); the switch is
-// created and an external one falls back to internal connectivity until a NIC is bound.
-func (l *liveBackend) createSwitch(spec vp.NetworkSpec) (string, error) {
-	kind := switchTypeFor(spec.Type)
-	var newID string
-	var callErr error
-	l.withCOM(func() {
-		svc := l.vesmService()
-		if svc == nil {
-			callErr = vp.ErrUnsupported
-			return
-		}
-		defer svc.Release()
-
-		settingsText := l.newSwitchSettingsText(spec.Name)
-		if settingsText == "" {
-			callErr = vp.ErrInvalidSpec
-			return
-		}
-		// DefineSystem(SystemSettings, ResourceSettings[], ReferenceConfiguration,
-		//              out ResultingSystem, out Job). An internal switch also needs an
-		// internal-port connection to expose the host vNIC; for a minimal, robust create
-		// we DefineSystem the switch alone (private/internal connectivity), which is what
-		// New-VMSwitch -SwitchType Private/Internal produces at the base.
-		res, err := oleutil.CallMethod(svc, "DefineSystem", settingsText, nil, nil)
-		if err != nil {
-			callErr = fmt.Errorf("hyperv: DefineSystem(switch): %w", err)
-			return
-		}
-		rv := int(res.Val)
-		res.Clear()
-		if rv != wmiCompleted && rv != wmiJobStarted {
-			callErr = fmt.Errorf("hyperv: DefineSystem(switch) ReturnValue=%d", rv)
-			return
-		}
-		// Resolve the created switch's Name (GUID) by ElementName.
-		newID = l.switchIDByName(spec.Name)
-	})
-	if callErr != nil {
-		return "", callErr
-	}
-	_ = kind // kind documents intent; minimal create yields a private/internal switch
-	return newID, nil
-}
-
-// newSwitchSettingsText spawns an Msvm_VirtualEthernetSwitchSettingData, sets its
-// ElementName, and returns its MOF text for DefineSystem.
-func (l *liveBackend) newSwitchSettingsText(name string) string {
-	clsRaw, err := oleutil.CallMethod(l.svc, "Get", "Msvm_VirtualEthernetSwitchSettingData")
-	if err != nil {
-		return ""
-	}
-	cls := clsRaw.ToIDispatch()
-	defer cls.Release()
-	instRaw, err := oleutil.CallMethod(cls, "SpawnInstance_")
-	if err != nil {
-		return ""
-	}
-	inst := instRaw.ToIDispatch()
-	defer inst.Release()
-	oleutil.PutProperty(inst, "ElementName", name)
-	txtRaw, err := oleutil.CallMethod(inst, "GetText_", 1)
-	if err != nil {
-		return ""
-	}
-	defer txtRaw.Clear()
-	return txtRaw.ToString()
-}
-
-// switchIDByName returns the Name (GUID) of the switch whose ElementName matches.
-func (l *liveBackend) switchIDByName(name string) string {
-	var id string
-	for _, o := range l.query(fmt.Sprintf(
-		"SELECT Name,ElementName FROM Msvm_VirtualEthernetSwitch WHERE ElementName='%s'", wqlEscape(name))) {
-		id = prop(o, "Name")
-		o.Release()
-	}
-	return id
-}
-
-// destroySwitch removes the Msvm_VirtualEthernetSwitch identified by Name (GUID) or,
-// failing that, ElementName, via DestroySystem. Reports whether a switch was found.
-func (l *liveBackend) destroySwitch(switchID string) (bool, error) {
-	var found bool
-	var callErr error
-	l.withCOM(func() {
-		svc := l.vesmService()
-		if svc == nil {
-			callErr = vp.ErrUnsupported
-			return
-		}
-		defer svc.Release()
-		var swPath string
-		objs := l.query(fmt.Sprintf(
-			"SELECT * FROM Msvm_VirtualEthernetSwitch WHERE Name='%s' OR ElementName='%s'",
-			wqlEscape(switchID), wqlEscape(switchID)))
-		for _, o := range objs {
-			if swPath == "" {
-				swPath = path(o)
-			}
-			o.Release()
-		}
-		if swPath == "" {
-			return
-		}
-		found = true
-		res, err := svc.CallMethod("DestroySystem", swPath)
-		if err != nil {
-			callErr = fmt.Errorf("hyperv: DestroySystem(switch): %w", err)
-			return
-		}
-		rv := int(res.Val)
-		res.Clear()
-		if rv != wmiCompleted && rv != wmiJobStarted {
-			callErr = fmt.Errorf("hyperv: DestroySystem(switch) ReturnValue=%d", rv)
-			return
-		}
-		// DestroySystem is async (4096 + Msvm_ConcreteJob); poll until the switch object
-		// disappears so callers that list immediately see a consistent result.
-		l.waitSwitchGone(switchID, 30*time.Second)
-	})
-	return found, callErr
-}
-
-// waitSwitchGone polls (under the held COM lock) until no Msvm_VirtualEthernetSwitch
-// with the given Name/ElementName remains, or the deadline elapses.
-func (l *liveBackend) waitSwitchGone(switchID string, timeout time.Duration) {
-	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
-		objs := l.query(fmt.Sprintf(
-			"SELECT Name FROM Msvm_VirtualEthernetSwitch WHERE Name='%s' OR ElementName='%s'",
-			wqlEscape(switchID), wqlEscape(switchID)))
-		n := len(objs)
-		for _, o := range objs {
-			o.Release()
-		}
-		if n == 0 {
-			return
-		}
-		time.Sleep(250 * time.Millisecond)
-	}
-}
-
-// --- StorageProvider (Msvm_ImageManagementService + host FS) ---
-//
-// For Hyper-V, a StorageProvider "storageID" is a HOST FOLDER PATH (e.g.
-// C:\Hyper-V\Virtual Hard Disks). VHD/VHDX images are created via
-// Msvm_ImageManagementService.CreateVirtualHardDisk; ISOs are streamed to disk via the
-// host filesystem (the UniHV node runs on the Hyper-V host and has local FS access).
-// Listing enumerates *.vhdx/*.vhd (disks) and *.iso (IsISO) under the folder, reading
-// VHD geometry via Msvm_ImageManagementService.GetVirtualHardDiskSettingData.
-
-// imageService returns the Msvm_ImageManagementService (caller releases).
-func (l *liveBackend) imageService() *ole.IDispatch {
-	objs := l.query("SELECT * FROM Msvm_ImageManagementService")
-	for i, o := range objs {
-		if i == 0 {
-			for _, extra := range objs[1:] {
-				extra.Release()
-			}
-			return o
-		}
-	}
-	return nil
-}
-
-// ListVolumes enumerates VHD/VHDX (disks) and ISO files under a storage folder path.
-func (p *Provider) ListVolumes(ctx context.Context, storageID string) ([]vp.Volume, error) {
-	if !p.caps.Has(vp.CapListStorage) {
-		return nil, vp.ErrUnsupported
-	}
-	be, ok := p.live()
-	if !ok {
-		return nil, vp.ErrUnsupported
-	}
-	dir := strings.TrimSpace(storageID)
-	if dir == "" {
-		return nil, vp.ErrInvalidSpec
-	}
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil, vp.ErrNotFound
-		}
-		return nil, err
-	}
-	var out []vp.Volume
-	for _, e := range entries {
-		if e.IsDir() {
-			continue
-		}
-		name := e.Name()
-		ext := strings.ToLower(filepath.Ext(name))
-		full := filepath.Join(dir, name)
-		info, ierr := e.Info()
-		var allocGB float64
-		if ierr == nil {
-			allocGB = float64(info.Size()) / bytesPerGB
-		}
-		switch ext {
-		case ".vhdx", ".vhd":
-			vol := vp.Volume{
-				ID: full, Name: name, StorageID: dir, Path: full,
-				Format: vp.DiskVHDX, AllocGB: allocGB,
-			}
-			if ext == ".vhd" {
-				vol.Format = vp.DiskVHD
-			}
-			vol.CapacityGB = be.vhdMaxSizeGB(full)
-			if vol.CapacityGB == 0 {
-				vol.CapacityGB = allocGB
-			}
-			out = append(out, vol)
-		case ".iso":
-			out = append(out, vp.Volume{
-				ID: full, Name: name, StorageID: dir, Path: full,
-				Format: vp.DiskRaw, CapacityGB: allocGB, AllocGB: allocGB, IsISO: true,
-			})
-		}
 	}
 	return out, nil
 }
 
-// vhdMaxSizeGB reads a VHD/VHDX virtual size (MaxInternalSize) via
-// Msvm_ImageManagementService.GetVirtualHardDiskSettingData, returning GB (0 if absent).
-func (l *liveBackend) vhdMaxSizeGB(path string) float64 {
-	var gb float64
-	l.withCOM(func() {
-		svc := l.imageService()
-		if svc == nil {
-			return
-		}
-		defer svc.Release()
-		// GetVirtualHardDiskSettingData(Path, out SettingData, out Job). go-ole late
-		// binding can't read the out param directly; instead query the VHD setting data
-		// is non-trivial, so we best-effort parse MaxInternalSize off the returned
-		// embedded instance text when available. If unavailable, geometry stays 0 and the
-		// caller falls back to the on-disk allocated size.
-		res, err := oleutil.CallMethod(svc, "GetVirtualHardDiskSettingData", path)
+func (l *liveBackend) getVM(vmID string) (*hypervVM, error) {
+	var vm *hypervVM
+	err := l.run(func(c *wmiConn) error {
+		o, err := c.vmObject(vmID)
 		if err != nil {
-			return
+			return err
 		}
-		defer res.Clear()
-		// Some providers surface the setting data as the method's string return payload.
-		txt := fmt.Sprintf("%v", res.Value())
-		if i := strings.Index(txt, "MaxInternalSize"); i >= 0 {
-			rest := txt[i:]
-			var n int64
-			for _, r := range rest {
-				if r >= '0' && r <= '9' {
-					n = n*10 + int64(r-'0')
-				} else if n > 0 {
-					break
+		defer o.Release()
+		vm, err = c.loadVM(o, l.hostID())
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return vm, nil
+}
+
+// vmState reads a VM's current state only.
+func (l *liveBackend) vmState(vmID string) (enabledState, error) {
+	var s enabledState
+	err := l.run(func(c *wmiConn) error {
+		o, err := c.vmObject(vmID)
+		if err != nil {
+			return err
+		}
+		defer o.Release()
+		s = enabledStateFromV2(int(propInt(o, "EnabledState")))
+		return nil
+	})
+	return s, err
+}
+
+func (l *liveBackend) vmsOnHost(hostID string) int {
+	if !strings.EqualFold(hostID, l.hostID()) {
+		return 0
+	}
+	n := 0
+	_ = l.run(func(c *wmiConn) error {
+		objs, err := c.query("SELECT Name FROM Msvm_ComputerSystem")
+		if err != nil {
+			return err
+		}
+		for _, o := range objs {
+			if isGUID(prop(o, "Name")) {
+				n++
+			}
+		}
+		releaseAll(objs)
+		return nil
+	})
+	return n
+}
+
+// --- storage / switches (inventory) ------------------------------------------------------
+
+// storageRoots returns the directories the storage operations may work in: the
+// host's Hyper-V default virtual-hard-disk and data paths, plus the configured ones.
+func (l *liveBackend) storageRoots() ([]storageRoot, error) {
+	var cands []storageRoot
+	err := l.run(func(c *wmiConn) error {
+		o, err := c.first("SELECT * FROM Msvm_VirtualSystemManagementServiceSettingData")
+		if err != nil {
+			return err
+		}
+		if o == nil {
+			return nil
+		}
+		defer o.Release()
+		cands = append(cands,
+			storageRoot{Name: "Hyper-V virtual hard disks", Path: prop(o, "DefaultVirtualHardDiskPath")},
+			storageRoot{Name: "Hyper-V data root", Path: prop(o, "DefaultExternalDataRoot")})
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("hyperv: reading the storage locations: %w", err)
+	}
+	for _, d := range l.extraRoots {
+		cands = append(cands, storageRoot{Name: "Configured storage", Path: d})
+	}
+	return cleanStorageRoots(cands), nil
+}
+
+// listStorage surfaces the storage directories as local pools. Capacity and free
+// space are those of the volume holding the directory (0 when not readable).
+func (l *liveBackend) listStorage() []*hypervStorage {
+	roots, err := l.storageRoots()
+	if err != nil {
+		return nil
+	}
+	var out []*hypervStorage
+	for _, r := range roots {
+		s := &hypervStorage{
+			StorageID: r.ID, Name: r.Name + " (" + r.Path + ")", Type: "local", Path: r.Path,
+			HostIDs: []string{l.hostID()}, Accessible: true,
+		}
+		if len(r.Path) >= 2 && r.Path[1] == ':' {
+			_ = l.run(func(c *wmiConn) error {
+				if c.cim == nil {
+					return nil
 				}
-			}
-			if n > 0 {
-				gb = float64(n) / bytesPerGB
-			}
+				objs, err := queryIn(c.cim, fmt.Sprintf(
+					"SELECT Size,FreeSpace FROM Win32_LogicalDisk WHERE DeviceID='%s'", wqlEscape(r.Path[:2])))
+				if err != nil {
+					return nil
+				}
+				for _, o := range objs {
+					s.CapacityBytes = propInt(o, "Size")
+					s.FreeBytes = propInt(o, "FreeSpace")
+				}
+				releaseAll(objs)
+				return nil
+			})
 		}
-	})
-	return gb
+		out = append(out, s)
+	}
+	return out
 }
 
-// CreateVolume creates a dynamic VHDX of CapacityGB at spec.StorageID (a folder path)
-// via Msvm_ImageManagementService.CreateVirtualHardDisk.
-func (p *Provider) CreateVolume(ctx context.Context, spec vp.VolumeSpec) (*vp.Task, error) {
-	if !p.caps.Has(vp.CapStorageWrite) {
-		return nil, vp.ErrUnsupported
-	}
-	be, ok := p.live()
-	if !ok {
-		return nil, vp.ErrUnsupported
-	}
-	if strings.TrimSpace(spec.Name) == "" || spec.CapacityGB <= 0 || strings.TrimSpace(spec.StorageID) == "" {
-		return nil, vp.ErrInvalidSpec
-	}
-	name := spec.Name
-	if strings.ToLower(filepath.Ext(name)) != ".vhdx" && strings.ToLower(filepath.Ext(name)) != ".vhd" {
-		name += ".vhdx"
-	}
-	full := filepath.Join(spec.StorageID, name)
-	if err := be.createVHD(full, int64(spec.CapacityGB*bytesPerGB)); err != nil {
-		return nil, err
-	}
-	return p.finishTask("createVolume", full), nil
-}
-
-// createVHD builds an Msvm_VirtualHardDiskSettingData (dynamic, type 3) and calls
-// Msvm_ImageManagementService.CreateVirtualHardDisk(VirtualDiskSettingData, out Job).
-func (l *liveBackend) createVHD(path string, maxBytes int64) error {
-	var callErr error
-	l.withCOM(func() {
-		svc := l.imageService()
-		if svc == nil {
-			callErr = vp.ErrUnsupported
-			return
-		}
-		defer svc.Release()
-		settingsText := l.newVHDSettingsText(path, maxBytes)
-		if settingsText == "" {
-			callErr = vp.ErrInvalidSpec
-			return
-		}
-		res, err := oleutil.CallMethod(svc, "CreateVirtualHardDisk", settingsText)
+// listSwitches returns the virtual switches with their real kind (external /
+// internal / private), derived from what each switch's own ports are bound to.
+func (l *liveBackend) listSwitches() ([]*hypervSwitch, error) {
+	var out []*hypervSwitch
+	err := l.run(func(c *wmiConn) error {
+		sws, err := c.query("SELECT Name,ElementName FROM Msvm_VirtualEthernetSwitch")
 		if err != nil {
-			callErr = fmt.Errorf("hyperv: CreateVirtualHardDisk: %w", err)
-			return
+			return fmt.Errorf("hyperv: listing virtual switches: %w", err)
 		}
-		rv := int(res.Val)
-		res.Clear()
-		if rv != wmiCompleted && rv != wmiJobStarted {
-			callErr = fmt.Errorf("hyperv: CreateVirtualHardDisk ReturnValue=%d", rv)
-			return
+		defer releaseAll(sws)
+		ports, err := c.query("SELECT InstanceID,HostResource FROM " + classEPASD)
+		if err != nil {
+			return fmt.Errorf("hyperv: listing switch ports: %w", err)
 		}
-		// CreateVirtualHardDisk is async (4096 + Msvm_ConcreteJob). Poll for the file.
-		l.waitFile(path, 60*time.Second)
+		defer releaseAll(ports)
+		bound := map[string][]string{} // lower-case switch GUID -> HostResource of its ports
+		for _, p := range ports {
+			g := strings.ToLower(instanceGUID(prop(p, "InstanceID")))
+			bound[g] = append(bound[g], propStrings(p, "HostResource")...)
+		}
+		for _, o := range sws {
+			id := prop(o, "Name")
+			out = append(out, &hypervSwitch{
+				SwitchID: id,
+				Name:     prop(o, "ElementName"),
+				Type:     classifySwitch(bound[strings.ToLower(id)]),
+			})
+		}
+		return nil
 	})
-	return callErr
-}
-
-// newVHDSettingsText spawns an Msvm_VirtualHardDiskSettingData for a dynamic VHDX.
-// Type 3 = Dynamic, Format 3 = VHDX, BlockSize 0 = default.
-func (l *liveBackend) newVHDSettingsText(path string, maxBytes int64) string {
-	clsRaw, err := oleutil.CallMethod(l.svc, "Get", "Msvm_VirtualHardDiskSettingData")
-	if err != nil {
-		return ""
-	}
-	cls := clsRaw.ToIDispatch()
-	defer cls.Release()
-	instRaw, err := oleutil.CallMethod(cls, "SpawnInstance_")
-	if err != nil {
-		return ""
-	}
-	inst := instRaw.ToIDispatch()
-	defer inst.Release()
-	oleutil.PutProperty(inst, "Type", 3)        // Dynamic
-	oleutil.PutProperty(inst, "Format", 3)      // VHDX
-	oleutil.PutProperty(inst, "Path", path)
-	oleutil.PutProperty(inst, "MaxInternalSize", maxBytes)
-	oleutil.PutProperty(inst, "BlockSize", 0)
-	oleutil.PutProperty(inst, "LogicalSectorSize", 0)
-	oleutil.PutProperty(inst, "PhysicalSectorSize", 0)
-	txtRaw, err := oleutil.CallMethod(inst, "GetText_", 1)
-	if err != nil {
-		return ""
-	}
-	defer txtRaw.Clear()
-	return txtRaw.ToString()
-}
-
-// waitFile polls (under the held COM lock) until path exists AND is no longer locked
-// by the async CreateVirtualHardDisk job (openable for write), or the deadline elapses.
-func (l *liveBackend) waitFile(path string, timeout time.Duration) {
-	deadline := time.Now().Add(timeout)
-	exists := false
-	for time.Now().Before(deadline) {
-		if _, err := os.Stat(path); err == nil {
-			exists = true
-			// The VHD-creation job keeps an exclusive handle until it completes; an
-			// OpenFile O_RDWR succeeds only once that handle is released.
-			if f, oerr := os.OpenFile(path, os.O_RDWR, 0); oerr == nil {
-				_ = f.Close()
-				return
-			}
-		}
-		time.Sleep(250 * time.Millisecond)
-	}
-	_ = exists
-}
-
-// DeleteVolume removes a VHD/VHDX or ISO file. volumeID is the full file path (as
-// returned by ListVolumes) or a bare filename resolved under storageID.
-func (p *Provider) DeleteVolume(ctx context.Context, storageID, volumeID string) (*vp.Task, error) {
-	if !p.caps.Has(vp.CapStorageWrite) {
-		return nil, vp.ErrUnsupported
-	}
-	if _, ok := p.live(); !ok {
-		return nil, vp.ErrUnsupported
-	}
-	full := volumeID
-	if !filepath.IsAbs(full) {
-		full = filepath.Join(storageID, volumeID)
-	}
-	if _, err := os.Stat(full); err != nil {
-		if os.IsNotExist(err) {
-			return nil, vp.ErrNotFound
-		}
-		return nil, err
-	}
-	// The file may still be transiently locked by a just-completed WMI disk job; retry.
-	var rmErr error
-	deadline := time.Now().Add(15 * time.Second)
-	for {
-		if rmErr = os.Remove(full); rmErr == nil {
-			break
-		}
-		if time.Now().After(deadline) {
-			return nil, rmErr
-		}
-		time.Sleep(250 * time.Millisecond)
-	}
-	return p.finishTask("deleteVolume", full), nil
-}
-
-// UploadISO streams an ISO image to a .iso file under storageID (host FS). The UniHV
-// node runs on the Hyper-V host, so a direct os.Create on the host path is correct and
-// avoids round-tripping the image through WMI. Returns the resulting Volume.
-func (p *Provider) UploadISO(ctx context.Context, storageID, name string, size int64, r io.Reader) (*vp.Volume, error) {
-	if !p.caps.Has(vp.CapStorageWrite) {
-		return nil, vp.ErrUnsupported
-	}
-	if _, ok := p.live(); !ok {
-		return nil, vp.ErrUnsupported
-	}
-	if strings.TrimSpace(name) == "" || strings.TrimSpace(storageID) == "" {
-		return nil, vp.ErrInvalidSpec
-	}
-	if strings.ToLower(filepath.Ext(name)) != ".iso" {
-		name += ".iso"
-	}
-	full := filepath.Join(storageID, name)
-	f, err := os.Create(full)
 	if err != nil {
 		return nil, err
 	}
-	n, cerr := io.Copy(f, r)
-	closeErr := f.Close()
-	if cerr != nil {
-		_ = os.Remove(full)
-		return nil, cerr
-	}
-	if closeErr != nil {
-		return nil, closeErr
-	}
-	gb := float64(n) / bytesPerGB
-	return &vp.Volume{
-		ID: full, Name: name, StorageID: storageID, Path: full,
-		Format: vp.DiskRaw, CapacityGB: gb, AllocGB: gb, IsISO: true,
-	}, nil
+	return out, nil
 }
 
-// =============================================================================
-// REAL VM EXPORT (live/Windows only) — VHDX disk streaming for backup / V2V.
-//
-// travaux.md §4.1 / §7.4: the LIVE export path must produce a REAL data stream or a
-// CLEAR error — never a placeholder. This is wired via liveExportHook (installed in
-// init() below); the shared ExportVM in provider.go delegates here whenever the
-// backend is the live WMI transport.
-//
-// MECHANISM (WMI, root\virtualization\v2 — no PowerShell, no os/exec):
-//
-//  1. Resolve the VM's realized Msvm_VirtualSystemSettingData (already done by
-//     populateSettings / loadVM): for each attached disk we read
-//     Msvm_StorageAllocationSettingData.HostResource — the absolute .vhdx file path on
-//     the host (CSV/SMB/local). The UniHV node runs ON the Hyper-V host, so these paths
-//     are directly openable on the local filesystem.
-//
-//  2. Read the VM's EnabledState (Msvm_ComputerSystem) to decide locking strategy:
-//       - STOPPED/SAVED  -> the VHDX files are not held open by the VM worker process;
-//                           we stream the primary VHDX bytes directly (O_RDONLY).
-//       - RUNNING/PAUSED -> the active VHDX is locked for write by vmwp.exe. We DO NOT
-//                           fabricate anything: we return a CLEAR error instructing the
-//                           caller to stop the VM or take a checkpoint first. (A future
-//                           enhancement may call Msvm_ImageManagementService /
-//                           Export-VM into a temp dir and stream that copy — marked
-//                           TODO below for tomorrow's real-host proof.)
-//
-//  3. Stream: we open the primary VHDX with os.Open and hand back the *os.File as the
-//     io.ReadCloser (real bytes, real on-disk size in ExportInfo.SizeBytes). The format
-//     reported is vhdx (the native on-disk format); if the caller requested a different
-//     format and qemu-img is present on PATH we convert via a streaming pipe, otherwise
-//     we stream the VHDX as-is and report Format=vhdx (honest about what the bytes are).
-//
-// NOTE: ExportInfo.SizeBytes is the REAL allocated on-disk size of the streamed VHDX
-// (os.Stat), DiskCount is the real number of attached VHDX disks, GuestOS/Firmware come
-// from the real WMI-read VM. No value is fabricated.
-//
-// TODO(real-host, 2026-06-09): on the live Hyper-V host, prove (a) a stopped VM streams
-// a byte-identical VHDX (compare sha256 with the on-disk file), (b) a running VM returns
-// the clear "stop or checkpoint" error, and (c) optionally implement the checkpoint /
-// Export-VM-to-temp path for hot export.
-// =============================================================================
-
-func init() {
-	// Install the REAL exporter so provider.go's ExportVM delegates to it on the live
-	// (windows) build. On the default cross-platform build this file is not compiled,
-	// liveExportHook stays nil, and the sim backend's isLive()==false path keeps the
-	// test placeholder — the live placeholder can never be reached.
-	liveExportHook = liveExportVM
-}
-
-// liveExportVM streams the VM's primary VHDX file (real bytes) or returns a clear error.
-func liveExportVM(ctx context.Context, p *Provider, vm *hypervVM, requested vp.DiskFormat) (io.ReadCloser, *vp.ExportInfo, error) {
-	be, ok := p.live()
+// vhdMaxSize reads a VHD/VHDX virtual size (MaxInternalSize, bytes) through
+// Msvm_ImageManagementService.GetVirtualHardDiskSettingData.
+func (c *wmiConn) vhdMaxSize(path string) (int64, error) {
+	svc, err := c.service("Msvm_ImageManagementService")
+	if err != nil {
+		return 0, err
+	}
+	defer svc.Release()
+	rv, out, err := c.exec(svc, "GetVirtualHardDiskSettingData", []wmiProp{{"Path", path}})
+	if err != nil {
+		return 0, err
+	}
+	defer out.Release()
+	if rv != wmiCompleted {
+		return 0, wmiReturnError("GetVirtualHardDiskSettingData", rv)
+	}
+	v, ok := cimXMLProperty(prop(out, "SettingData"), "MaxInternalSize")
 	if !ok {
-		// Defensive: liveExportHook is only installed on the windows build alongside the
-		// live backend, so this should be unreachable. Never fabricate — hard error.
-		return nil, nil, fmt.Errorf("%w: hyperv export requires the live WMI backend", vp.ErrUnsupported)
+		return 0, errors.New("GetVirtualHardDiskSettingData returned no MaxInternalSize")
 	}
-
-	// Re-read the VM fresh so we have its current EnabledState + resolved VHDX paths
-	// (HostResource) directly from WMI rather than a possibly-stale cached copy.
-	fresh, found := be.getVM(vm.VMID)
-	if !found {
-		return nil, nil, vp.ErrNotFound
-	}
-
-	// A RUNNING or PAUSED VM holds an exclusive write lock on its active VHDX (vmwp.exe);
-	// streaming it directly would yield a torn/inconsistent image or fail to open. Per
-	// §7.4 we return a CLEAR, actionable error instead of a placeholder or a partial read.
-	switch fresh.State {
-	case enabledRunning, enabledPaused, enabledPausing:
-		return nil, nil, fmt.Errorf(
-			"%w: VM %q is %s; its VHDX is locked for write — stop the VM (or take a checkpoint) before exporting",
-			vp.ErrConflict, fresh.Name, normalizeState(fresh.State))
-	}
-
-	// Resolve the primary VHDX path from the real WMI-read disks (HostResource).
-	vhdxPath := ""
-	diskCount := 0
-	for _, d := range fresh.Disks {
-		pth := strings.TrimSpace(d.Path)
-		if pth == "" {
-			continue
-		}
-		diskCount++
-		if vhdxPath == "" {
-			vhdxPath = pth
-		}
-	}
-	if vhdxPath == "" {
-		return nil, nil, fmt.Errorf(
-			"%w: VM %q has no resolvable VHDX disk (no Msvm_StorageAllocationSettingData.HostResource)",
-			vp.ErrUnsupported, fresh.Name)
-	}
-
-	// Open the real disk image. The UniHV node runs on the Hyper-V host, so the
-	// HostResource path is a local (or CSV/SMB-mounted) file we can read directly.
-	f, err := os.Open(vhdxPath)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil, nil, fmt.Errorf("%w: VHDX %q not found on host", vp.ErrNotFound, vhdxPath)
-		}
-		// Could not open (e.g. still locked / permissions) — clear error, never a stub.
-		return nil, nil, fmt.Errorf("hyperv: open VHDX %q for export: %w", vhdxPath, err)
-	}
-
-	var size int64
-	if st, serr := f.Stat(); serr == nil {
-		size = st.Size()
-	}
-
-	// We stream the native VHDX bytes. Honest reporting: the on-disk format IS vhdx, so
-	// regardless of the requested format we declare Format=vhdx for the raw stream.
-	// (A qemu-img streaming conversion to the requested format is a possible future
-	// enhancement; until proven on the real host we do not silently mislabel the bytes.)
-	info := &vp.ExportInfo{
-		Format:     vp.DiskVHDX,
-		SizeBytes:  size,
-		DiskCount:  diskCount,
-		SourceVMID: fresh.VMID,
-		GuestOS:    fresh.GuestOS,
-		Firmware:   normalizeFirmware(fresh),
-	}
-	_ = requested // requested format intentionally not forced; see note above.
-	return f, info, nil
+	return strconv.ParseInt(strings.TrimSpace(v), 10, 64)
 }
 
-// compile-time assertions: the live (Windows) *Provider satisfies the extension
-// contracts in addition to the core HypervisorProvider.
-var (
-	_ vp.ConsoleProvider = (*Provider)(nil)
-	_ vp.NetworkWriter   = (*Provider)(nil)
-	_ vp.StorageProvider = (*Provider)(nil)
-)
+// fileExists checks a file on the HOST (works for a remote host too) through
+// CIM_DataFile; known is false when root\cimv2 could not answer.
+func (c *wmiConn) fileExists(path string) (exists, known bool) {
+	if c.cim == nil {
+		return false, false
+	}
+	objs, err := queryIn(c.cim, fmt.Sprintf("SELECT Name FROM CIM_DataFile WHERE Name='%s'", wqlEscape(path)))
+	if err != nil {
+		return false, false
+	}
+	defer releaseAll(objs)
+	return len(objs) > 0, true
+}
+
+var _ wmiBackend = (*liveBackend)(nil)

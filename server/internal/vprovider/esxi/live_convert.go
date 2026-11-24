@@ -8,6 +8,8 @@
 package esxi
 
 import (
+	"strings"
+
 	"github.com/vmware/govmomi/vim25/mo"
 	"github.com/vmware/govmomi/vim25/types"
 
@@ -37,6 +39,14 @@ func convertVM(vm *mo.VirtualMachine) *vsphereVM {
 		if vm.Config.CreateDate != nil {
 			out.Created = vm.Config.CreateDate.Unix()
 		}
+		out.Template = vm.Config.Template
+		out.Labels = labelsFromExtraConfig(vm.Config.ExtraConfig)
+		if out.Template {
+			if out.Labels == nil {
+				out.Labels = map[string]string{}
+			}
+			out.Labels[labelTemplate] = "true"
+		}
 		for _, dev := range vm.Config.Hardware.Device {
 			switch d := dev.(type) {
 			case *types.VirtualDisk:
@@ -47,7 +57,9 @@ func convertVM(vm *mo.VirtualMachine) *vsphereVM {
 				if d.DeviceInfo != nil {
 					disk.Label = d.DeviceInfo.GetDescription().Label
 				}
-				if be, ok := d.Backing.(*types.VirtualDiskFlatVer2BackingInfo); ok {
+				// Any file-backed disk (flat, seSparse, sparse, RDM mapping file...).
+				if fb, ok := d.Backing.(types.BaseVirtualDeviceFileBackingInfo); ok {
+					be := fb.GetVirtualDeviceFileBackingInfo()
 					disk.VMDKPath = be.FileName
 					if be.Datastore != nil {
 						disk.DatastoreID = be.Datastore.Value
@@ -77,10 +89,16 @@ func convertVM(vm *mo.VirtualMachine) *vsphereVM {
 		}
 	}
 	if vm.Guest != nil {
+		out.ToolsRunning = vm.Guest.ToolsRunningStatus == string(types.VirtualMachineToolsRunningStatusGuestToolsRunning)
 		for _, n := range vm.Guest.Net {
 			out.GuestIPs = append(out.GuestIPs, n.IpAddress...)
 		}
 	}
+	snaps := 0
+	if vm.Snapshot != nil {
+		snaps = countSnapshots(vm.Snapshot.RootSnapshotList)
+	}
+	out.SnapCount = &snaps
 	return out
 }
 
@@ -129,6 +147,8 @@ func convertHost(h *mo.HostSystem) *vsphereHost {
 	if out.Version == "" && h.Summary.Config.Product != nil {
 		out.Version = h.Summary.Config.Product.FullName
 	}
+	n := len(h.Vm)
+	out.VMCount = &n
 	return out
 }
 
@@ -168,9 +188,57 @@ func convertDatastore(d *mo.Datastore) *vsphereDatastore {
 
 // convertNetwork maps a mo.Network -> vsphereNetwork.
 func convertNetwork(n *mo.Network) *vsphereNetwork {
+	kind := "portgroup"
+	switch n.Self.Type {
+	case "DistributedVirtualPortgroup":
+		kind = "dvportgroup"
+	case "OpaqueNetwork":
+		kind = "opaque"
+	}
 	return &vsphereNetwork{
 		MoRef: n.Self.Value,
 		Name:  n.Name,
-		Type:  "portgroup",
+		Type:  kind,
 	}
+}
+
+// labelTemplate is the label a TEMPLATE VM carries (same token the KVM provider and
+// the API's template listing use).
+const labelTemplate = "unihv.template"
+
+// labelExtraConfigPrefix namespaces UniHV labels inside a VM's ExtraConfig (the .vmx
+// key/value store) — vSphere has no native free-form labels, and ExtraConfig is a
+// real, persistent per-VM store that survives restarts and vMotion.
+const labelExtraConfigPrefix = "unihv.label."
+
+// labelsFromExtraConfig extracts the UniHV labels persisted in ExtraConfig.
+func labelsFromExtraConfig(extra []types.BaseOptionValue) map[string]string {
+	var out map[string]string
+	for _, o := range extra {
+		if o == nil {
+			continue
+		}
+		ov := o.GetOptionValue()
+		if ov == nil || !strings.HasPrefix(ov.Key, labelExtraConfigPrefix) {
+			continue
+		}
+		val, _ := ov.Value.(string)
+		if val == "" {
+			continue
+		}
+		if out == nil {
+			out = map[string]string{}
+		}
+		out[strings.TrimPrefix(ov.Key, labelExtraConfigPrefix)] = val
+	}
+	return out
+}
+
+// countSnapshots counts every node of a snapshot tree.
+func countSnapshots(tree []types.VirtualMachineSnapshotTree) int {
+	n := 0
+	for i := range tree {
+		n += 1 + countSnapshots(tree[i].ChildSnapshotList)
+	}
+	return n
 }

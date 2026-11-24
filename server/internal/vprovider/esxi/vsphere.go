@@ -76,6 +76,17 @@ type vsphereVM struct {
 	Labels    map[string]string
 	Protected bool  // e.g. vCLS/system VM the UI must not delete
 	Created   int64 // unix seconds (config.createDate)
+
+	// --- populated by the LIVE backend only (zero on the in-memory simulator) ---
+
+	// ToolsRunning reports guest.toolsRunningStatus == guestToolsRunning; it decides
+	// whether a graceful stop can use ShutdownGuest.
+	ToolsRunning bool
+	// Template is config.template (a template cannot be powered on).
+	Template bool
+	// SnapCount, when non-nil, is the snapshot count already read with the VM (it
+	// spares one snapshot round-trip per VM when listing).
+	SnapCount *int
 }
 
 // vsphereDisk subsets a VirtualDisk device backed by a .vmdk on a datastore.
@@ -108,6 +119,9 @@ type vsphereHost struct {
 	MemoryBytes     int64   // hardware.memorySize
 	MemUsedMB       int64   // summary.quickStats.overallMemoryUsage
 	Version         string  // config.product.fullName
+
+	// VMCount, when non-nil, is len(HostSystem.vm) read with the host (LIVE backend).
+	VMCount *int
 }
 
 // vsphereCluster subsets a ClusterComputeResource managed object.
@@ -181,7 +195,11 @@ func (p *Provider) normalizeVM(vm *vsphereVM) vp.VM {
 			Connected: n.Connected,
 		})
 	}
-	v.SnapshotCount = len(p.backend.listSnapshots(vm.MoRef))
+	if vm.SnapCount != nil {
+		v.SnapshotCount = *vm.SnapCount
+	} else {
+		v.SnapshotCount = len(p.backend.listSnapshots(vm.MoRef))
+	}
 	return v
 }
 
@@ -206,7 +224,7 @@ func (p *Provider) normalizeHost(h *vsphereHost) vp.Host {
 		CPUMHz:     h.CPUMHz,
 		MemoryMB:   h.MemoryBytes / (1 << 20),
 		MemUsedMB:  h.MemUsedMB,
-		VMCount:    p.backend.vmsOnHost(h.MoRef),
+		VMCount:    p.hostVMCount(h),
 		Version:    h.Version,
 	}
 }
@@ -256,4 +274,13 @@ func (p *Provider) hostNodeState(h *vsphereHost) vp.NodeState {
 		VMCount:   nh.VMCount,
 		UpdatedAt: nowUTC(),
 	}
+}
+
+// hostVMCount returns the number of VMs placed on h: the count read together with
+// the host on the live backend, else the simulator's own tally.
+func (p *Provider) hostVMCount(h *vsphereHost) int {
+	if h.VMCount != nil {
+		return *h.VMCount
+	}
+	return p.backend.vmsOnHost(h.MoRef)
 }

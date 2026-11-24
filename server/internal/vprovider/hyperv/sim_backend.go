@@ -2,6 +2,7 @@
 package hyperv
 
 import (
+	"context"
 	"fmt"
 	"sync"
 
@@ -155,7 +156,7 @@ func (b *simBackend) getHost(hostID string) (*hypervHost, bool) {
 	return &cp, true
 }
 
-func (b *simBackend) listVMs() []*hypervVM {
+func (b *simBackend) listVMs() ([]*hypervVM, error) {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
 	out := make([]*hypervVM, 0, len(b.vms))
@@ -165,14 +166,17 @@ func (b *simBackend) listVMs() []*hypervVM {
 			out = append(out, vm)
 		}
 	}
-	return out
+	return out, nil
 }
 
-func (b *simBackend) getVM(vmID string) (*hypervVM, bool) {
+func (b *simBackend) getVM(vmID string) (*hypervVM, error) {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
 	vm, ok := b.vms[vmID]
-	return vm, ok
+	if !ok {
+		return nil, vp.ErrNotFound
+	}
+	return vm, nil
 }
 
 func (b *simBackend) listClusters() []*hypervCluster {
@@ -203,24 +207,30 @@ func (b *simBackend) listStorage() []*hypervStorage {
 	return append([]*hypervStorage(nil), b.storage...)
 }
 
-func (b *simBackend) listSwitches() []*hypervSwitch {
+func (b *simBackend) listSwitches() ([]*hypervSwitch, error) {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
-	return append([]*hypervSwitch(nil), b.switches...)
+	return append([]*hypervSwitch(nil), b.switches...), nil
 }
 
-func (b *simBackend) createVM(vm *hypervVM) {
+// createVM registers the model VM the Provider built from the spec (the simulator
+// has no disks or switches to provision, so spec is not consulted).
+func (b *simBackend) createVM(_ context.Context, vm *hypervVM, _ vp.VMSpec) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if _, exists := b.vms[vm.VMID]; !exists {
 		b.order = append(b.order, vm.VMID)
 	}
 	b.vms[vm.VMID] = vm
+	return nil
 }
 
-func (b *simBackend) destroyVM(vmID string) {
+func (b *simBackend) destroyVM(_ context.Context, vmID string, _ vp.DeleteOptions) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if _, ok := b.vms[vmID]; !ok {
+		return vp.ErrNotFound
+	}
 	delete(b.vms, vmID)
 	delete(b.snapshots, vmID)
 	for i, id := range b.order {
@@ -229,14 +239,71 @@ func (b *simBackend) destroyVM(vmID string) {
 			break
 		}
 	}
+	return nil
 }
 
-func (b *simBackend) setState(vmID string, s enabledState) {
+// powerOp applies the model state transition: start / resume / reset -> Enabled,
+// stop -> Disabled, suspend -> Saved.
+func (b *simBackend) powerOp(_ context.Context, vmID string, op vp.PowerOp) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if vm, ok := b.vms[vmID]; ok {
-		vm.State = s
+	vm, ok := b.vms[vmID]
+	if !ok {
+		return vp.ErrNotFound
 	}
+	switch op {
+	case vp.PowerStart, vp.PowerResume, vp.PowerReset:
+		vm.State = enabledRunning
+	case vp.PowerStop:
+		vm.State = enabledStopped
+	case vp.PowerSuspend:
+		vm.State = enabledSaved
+	default:
+		return vp.ErrInvalidSpec
+	}
+	return nil
+}
+
+func (b *simBackend) reconfigureVM(_ context.Context, vmID string, spec vp.VMReconfigureSpec) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	vm, ok := b.vms[vmID]
+	if !ok {
+		return vp.ErrNotFound
+	}
+	if spec.VCPUs != nil {
+		vm.VCPUs = *spec.VCPUs
+	}
+	if spec.MemoryMB != nil {
+		vm.MemoryMB = *spec.MemoryMB
+	}
+	for i, d := range spec.AddDisks {
+		vm.Disks = append(vm.Disks, hypervDisk{
+			Index:     len(vm.Disks),
+			Label:     fmt.Sprintf("Hard Drive %d", len(vm.Disks)),
+			Path:      fmt.Sprintf("%s\\%s\\%s_add%d.vhdx", csvOrDefault(d.StorageID), vm.Name, vm.Name, i),
+			StorageID: d.StorageID,
+			Format:    diskFormatOrDefault(d.Format),
+			SizeBytes: int64(d.CapacityGB * bytesPerGB),
+		})
+	}
+	for _, n := range spec.AddNICs {
+		vm.NICs = append(vm.NICs, hypervNIC{
+			Index:     len(vm.NICs),
+			MAC:       n.MAC,
+			SwitchID:  n.NetworkID,
+			Connected: true,
+		})
+	}
+	if spec.Labels != nil {
+		if vm.Labels == nil {
+			vm.Labels = map[string]string{}
+		}
+		for k, val := range spec.Labels {
+			vm.Labels[k] = val
+		}
+	}
+	return nil
 }
 
 func (b *simBackend) vmsOnHost(hostID string) int {
@@ -251,36 +318,75 @@ func (b *simBackend) vmsOnHost(hostID string) int {
 	return n
 }
 
-func (b *simBackend) listSnapshots(vmID string) []vp.Snapshot {
+func (b *simBackend) listSnapshots(vmID string) ([]vp.Snapshot, error) {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
 	src := b.snapshots[vmID]
 	out := make([]vp.Snapshot, len(src))
 	copy(out, src)
-	return out
+	return out, nil
 }
 
-func (b *simBackend) createSnapshot(vmID string, snap vp.Snapshot) {
+// createSnapshot appends a checkpoint as a child of the current one and makes it
+// current.
+func (b *simBackend) createSnapshot(_ context.Context, vmID string, snap vp.Snapshot, _ vp.SnapshotOptions) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	for i := range b.snapshots[vmID] {
+		if b.snapshots[vmID][i].IsCurrent {
+			snap.ParentID = b.snapshots[vmID][i].ID
+		}
 		b.snapshots[vmID][i].IsCurrent = false
 	}
 	b.snapshots[vmID] = append(b.snapshots[vmID], snap)
+	return nil
 }
 
-func (b *simBackend) setCurrentSnapshot(vmID, snapID string) bool {
+func (b *simBackend) applySnapshot(_ context.Context, vmID, snapID string) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	found := false
 	for i := range b.snapshots[vmID] {
-		isCur := b.snapshots[vmID][i].ID == snapID
-		b.snapshots[vmID][i].IsCurrent = isCur
-		if isCur {
+		if b.snapshots[vmID][i].ID == snapID {
 			found = true
 		}
 	}
-	return found
+	if !found {
+		return vp.ErrNotFound
+	}
+	for i := range b.snapshots[vmID] {
+		b.snapshots[vmID][i].IsCurrent = b.snapshots[vmID][i].ID == snapID
+	}
+	return nil
+}
+
+// deleteSnapshot removes one checkpoint and re-parents its children onto its parent.
+func (b *simBackend) deleteSnapshot(_ context.Context, vmID, snapID string) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	snaps := b.snapshots[vmID]
+	idx := -1
+	for i := range snaps {
+		if snaps[i].ID == snapID {
+			idx = i
+		}
+	}
+	if idx < 0 {
+		return vp.ErrNotFound
+	}
+	gone := snaps[idx]
+	out := make([]vp.Snapshot, 0, len(snaps)-1)
+	for i, s := range snaps {
+		if i == idx {
+			continue
+		}
+		if s.ParentID == gone.ID {
+			s.ParentID = gone.ParentID
+		}
+		out = append(out, s)
+	}
+	b.snapshots[vmID] = out
+	return nil
 }
 
 // compile-time assertion: *simBackend satisfies wmiBackend.

@@ -51,26 +51,33 @@ type wmiBackend interface {
 	// HARD-ERROR on a live host rather than fabricate a placeholder artifact.
 	isLive() bool
 
-	// inventory (WMI-native)
+	// inventory (WMI-native). listVMs / getVM report a failed read as an error: an
+	// unreadable host must never look like an empty one. getVM returns vp.ErrNotFound
+	// for an unknown id.
 	listHosts() []*hypervHost
 	getHost(hostID string) (*hypervHost, bool)
-	listVMs() []*hypervVM
-	getVM(vmID string) (*hypervVM, bool)
+	listVMs() ([]*hypervVM, error)
+	getVM(vmID string) (*hypervVM, error)
 	listClusters() []*hypervCluster
 	getCluster(clusterID string) (*hypervCluster, bool)
 	listStorage() []*hypervStorage
-	listSwitches() []*hypervSwitch
+	listSwitches() ([]*hypervSwitch, error)
 
-	// lifecycle
-	createVM(vm *hypervVM) // New-VM / register
-	destroyVM(vmID string) // Remove-VM
-	setState(vmID string, s enabledState)
+	// lifecycle. Every call either did the work on the hypervisor or returns an error.
+	// createVM realizes vm (with the disks and NICs of spec) and stores the id the
+	// hypervisor assigned in vm.VMID.
+	createVM(ctx context.Context, vm *hypervVM, spec vp.VMSpec) error
+	destroyVM(ctx context.Context, vmID string, opts vp.DeleteOptions) error
+	powerOp(ctx context.Context, vmID string, op vp.PowerOp) error
+	reconfigureVM(ctx context.Context, vmID string, spec vp.VMReconfigureSpec) error
 	vmsOnHost(hostID string) int
 
-	// checkpoints (Hyper-V snapshots)
-	listSnapshots(vmID string) []vp.Snapshot
-	createSnapshot(vmID string, snap vp.Snapshot)
-	setCurrentSnapshot(vmID, snapID string) bool
+	// checkpoints (Hyper-V snapshots). applySnapshot / deleteSnapshot return
+	// vp.ErrNotFound when snapID is not a checkpoint of vmID.
+	listSnapshots(vmID string) ([]vp.Snapshot, error)
+	createSnapshot(ctx context.Context, vmID string, snap vp.Snapshot, opts vp.SnapshotOptions) error
+	applySnapshot(ctx context.Context, vmID, snapID string) error
+	deleteSnapshot(ctx context.Context, vmID, snapID string) error
 }
 
 // Provider is the Microsoft Hyper-V HypervisorProvider. The core is CGO-free; the
@@ -82,6 +89,10 @@ type Provider struct {
 
 	backend wmiBackend
 	tracker *vp.TaskTracker
+
+	// storageRoots are extra host directories (beyond the host's Hyper-V defaults) the
+	// live storage operations may work in. See WithStorageRoots.
+	storageRoots []string
 
 	mu     sync.Mutex
 	seq    int64
@@ -98,6 +109,13 @@ func WithCaps(c vp.CapabilityMatrix) Option { return func(p *Provider) { p.caps 
 // WithBackend injects a wmiBackend (default in the default build: a seeded in-memory
 // WMI fake). Live Windows transport is injected via the windows build.
 func WithBackend(b wmiBackend) Option { return func(p *Provider) { p.backend = b } }
+
+// WithStorageRoots adds host directories in which the live backend may create, list
+// and delete virtual disks / ISOs, in addition to the host's own Hyper-V default
+// paths. File operations outside the known storage directories are refused.
+func WithStorageRoots(dirs ...string) Option {
+	return func(p *Provider) { p.storageRoots = append(p.storageRoots, dirs...) }
+}
 
 // New constructs a Hyper-V provider. With no WithBackend option it uses the seeded
 // in-memory WMI fake so it can be constructed in tests without a Hyper-V host (and
@@ -175,7 +193,10 @@ func (p *Provider) ListVMs(ctx context.Context, opts vp.ListOptions) ([]vp.VM, e
 	if !p.caps.Has(vp.CapListVMs) {
 		return nil, vp.ErrUnsupported
 	}
-	vms := p.backend.listVMs()
+	vms, err := p.backend.listVMs()
+	if err != nil {
+		return nil, err
+	}
 	out := make([]vp.VM, 0, len(vms))
 	for _, vm := range vms {
 		v := p.normalizeVM(vm)
@@ -200,9 +221,9 @@ func (p *Provider) GetVM(ctx context.Context, id string) (*vp.VMDetail, error) {
 	if !p.caps.Has(vp.CapGetVM) {
 		return nil, vp.ErrUnsupported
 	}
-	vm, ok := p.backend.getVM(id)
-	if !ok {
-		return nil, vp.ErrNotFound
+	vm, err := p.backend.getVM(id)
+	if err != nil {
+		return nil, err
 	}
 	v := p.normalizeVM(vm)
 	// Raw mirrors what a Hyper-V WMI inspect would surface (Msvm_ComputerSystem +
@@ -211,7 +232,7 @@ func (p *Provider) GetVM(ctx context.Context, id string) (*vp.VMDetail, error) {
 		"__class":      "Msvm_ComputerSystem",
 		"Name":         vm.VMID,
 		"ElementName":  vm.Name,
-		"EnabledState": int(vm.State),
+		"EnabledState": rawEnabledState(vm),
 		"VirtualQuantityCPU": vm.VCPUs,
 		"MemoryMB":     vm.MemoryMB,
 		"Generation":   vm.Generation,
@@ -250,7 +271,10 @@ func (p *Provider) ListNetworks(ctx context.Context) ([]vp.Network, error) {
 	if !p.caps.Has(vp.CapListNetworks) {
 		return nil, vp.ErrUnsupported
 	}
-	sws := p.backend.listSwitches()
+	sws, err := p.backend.listSwitches()
+	if err != nil {
+		return nil, err
+	}
 	out := make([]vp.Network, 0, len(sws))
 	for _, s := range sws {
 		out = append(out, p.normalizeSwitch(s))
@@ -304,8 +328,12 @@ func (p *Provider) CreateVM(ctx context.Context, spec vp.VMSpec) (*vp.Task, erro
 			Connected: true,
 		})
 	}
-	p.backend.createVM(vm)
-	return p.finishTask("createVM", vmID), nil
+	// The backend either realized the VM with its disks and NICs or returns the error;
+	// on a live host it replaces the provisional id with the one Hyper-V assigned.
+	if err := p.backend.createVM(ctx, vm, spec); err != nil {
+		return nil, err
+	}
+	return p.finishTask("createVM", vm.VMID), nil
 }
 
 func (p *Provider) PowerOp(ctx context.Context, vmID string, op vp.PowerOp) (*vp.Task, error) {
@@ -315,19 +343,12 @@ func (p *Provider) PowerOp(ctx context.Context, vmID string, op vp.PowerOp) (*vp
 	if !p.caps.Has(vp.PowerOpCapability(op)) {
 		return nil, vp.ErrUnsupported
 	}
-	if _, ok := p.backend.getVM(vmID); !ok {
-		return nil, vp.ErrNotFound
+	if _, err := p.backend.getVM(vmID); err != nil {
+		return nil, err
 	}
-	switch op {
-	case vp.PowerStart, vp.PowerResume, vp.PowerReset:
-		// Start-VM / resume from Saved / Restart-VM -> Enabled (running).
-		p.backend.setState(vmID, enabledRunning)
-	case vp.PowerStop:
-		// Stop-VM (guest shutdown) / power off -> Disabled (stopped).
-		p.backend.setState(vmID, enabledStopped)
-	case vp.PowerSuspend:
-		// Suspend-VM / Save-VM -> Saved (memory state saved to disk).
-		p.backend.setState(vmID, enabledSaved)
+	// The backend returns only once the VM is in the requested state, or an error.
+	if err := p.backend.powerOp(ctx, vmID, op); err != nil {
+		return nil, err
 	}
 	return p.finishTask("powerOp", vmID), nil
 }
@@ -336,9 +357,9 @@ func (p *Provider) DeleteVM(ctx context.Context, vmID string, opts vp.DeleteOpti
 	if !p.caps.Has(vp.CapDeleteVM) {
 		return nil, vp.ErrUnsupported
 	}
-	vm, ok := p.backend.getVM(vmID)
-	if !ok {
-		return nil, vp.ErrNotFound
+	vm, err := p.backend.getVM(vmID)
+	if err != nil {
+		return nil, err
 	}
 	if vm.Protected {
 		return nil, vp.ErrConflict
@@ -346,11 +367,11 @@ func (p *Provider) DeleteVM(ctx context.Context, vmID string, opts vp.DeleteOpti
 	if normalizeState(vm.State) == vp.StateRunning && !opts.Force {
 		return nil, vp.ErrConflict
 	}
-	// Force on a running VM stops it first (Stop-VM -Force).
-	if normalizeState(vm.State) == vp.StateRunning && opts.Force {
-		p.backend.setState(vmID, enabledStopped)
+	// Force on a running VM powers it off first (Stop-VM -TurnOff); the backend does
+	// both and reports any failure.
+	if err := p.backend.destroyVM(ctx, vmID, opts); err != nil {
+		return nil, err
 	}
-	p.backend.destroyVM(vmID)
 	return p.finishTask("deleteVM", vmID), nil
 }
 
@@ -358,47 +379,19 @@ func (p *Provider) ReconfigureVM(ctx context.Context, vmID string, spec vp.VMRec
 	if !p.caps.Has(vp.CapReconfigureVM) {
 		return nil, vp.ErrUnsupported
 	}
-	vm, ok := p.backend.getVM(vmID)
-	if !ok {
-		return nil, vp.ErrNotFound
+	if _, err := p.backend.getVM(vmID); err != nil {
+		return nil, err
 	}
-	if spec.VCPUs != nil {
-		if *spec.VCPUs <= 0 {
-			return nil, vp.ErrInvalidSpec
-		}
-		vm.VCPUs = *spec.VCPUs
+	if spec.VCPUs != nil && *spec.VCPUs <= 0 {
+		return nil, vp.ErrInvalidSpec
 	}
-	if spec.MemoryMB != nil {
-		if *spec.MemoryMB <= 0 {
-			return nil, vp.ErrInvalidSpec
-		}
-		vm.MemoryMB = *spec.MemoryMB
+	if spec.MemoryMB != nil && *spec.MemoryMB <= 0 {
+		return nil, vp.ErrInvalidSpec
 	}
-	for i, d := range spec.AddDisks {
-		vm.Disks = append(vm.Disks, hypervDisk{
-			Index:     len(vm.Disks) + i,
-			Label:     fmt.Sprintf("Hard Drive %d", len(vm.Disks)+i),
-			Path:      fmt.Sprintf("%s\\%s\\%s_add%d.vhdx", csvOrDefault(d.StorageID), vm.Name, vm.Name, i),
-			StorageID: d.StorageID,
-			Format:    diskFormatOrDefault(d.Format),
-			SizeBytes: int64(d.CapacityGB * bytesPerGB),
-		})
-	}
-	for i, n := range spec.AddNICs {
-		vm.NICs = append(vm.NICs, hypervNIC{
-			Index:     len(vm.NICs) + i,
-			MAC:       n.MAC,
-			SwitchID:  n.NetworkID,
-			Connected: true,
-		})
-	}
-	if spec.Labels != nil {
-		if vm.Labels == nil {
-			vm.Labels = map[string]string{}
-		}
-		for k, val := range spec.Labels {
-			vm.Labels[k] = val
-		}
+	// The backend applies the change on the hypervisor (the simulator on its model)
+	// or returns the error.
+	if err := p.backend.reconfigureVM(ctx, vmID, spec); err != nil {
+		return nil, err
 	}
 	return p.finishTask("reconfigureVM", vmID), nil
 }
@@ -409,11 +402,12 @@ func (p *Provider) Snapshot(ctx context.Context, vmID string, opts vp.SnapshotOp
 	if !p.caps.Has(vp.CapSnapshot) {
 		return nil, vp.ErrUnsupported
 	}
-	if _, ok := p.backend.getVM(vmID); !ok {
-		return nil, vp.ErrNotFound
+	if _, err := p.backend.getVM(vmID); err != nil {
+		return nil, err
 	}
-	// Checkpoint-VM: a running VM produces a "production" or "standard" checkpoint
-	// (HasMemory true when including live memory state).
+	// Checkpoint-VM. opts.Quiesce asks for a production checkpoint (guest quiesced via
+	// VSS, no memory); opts.Memory for a standard one (includes memory). The id below
+	// is the simulator's; a live host assigns its own.
 	snap := vp.Snapshot{
 		ID:          p.nextID("checkpoint"),
 		VMID:        vmID,
@@ -423,7 +417,9 @@ func (p *Provider) Snapshot(ctx context.Context, vmID string, opts vp.SnapshotOp
 		IsCurrent:   true,
 		CreatedAt:   time.Now().UTC(),
 	}
-	p.backend.createSnapshot(vmID, snap)
+	if err := p.backend.createSnapshot(ctx, vmID, snap, opts); err != nil {
+		return nil, err
+	}
 	return p.finishTask("snapshot", vmID), nil
 }
 
@@ -431,12 +427,12 @@ func (p *Provider) RevertSnapshot(ctx context.Context, vmID, snapID string) (*vp
 	if !p.caps.Has(vp.CapRevertSnapshot) {
 		return nil, vp.ErrUnsupported
 	}
-	if _, ok := p.backend.getVM(vmID); !ok {
-		return nil, vp.ErrNotFound
+	if _, err := p.backend.getVM(vmID); err != nil {
+		return nil, err
 	}
 	// Restore-VMSnapshot to the named checkpoint.
-	if !p.backend.setCurrentSnapshot(vmID, snapID) {
-		return nil, vp.ErrNotFound
+	if err := p.backend.applySnapshot(ctx, vmID, snapID); err != nil {
+		return nil, err
 	}
 	return p.finishTask("revertSnapshot", vmID), nil
 }
@@ -445,19 +441,34 @@ func (p *Provider) ListSnapshots(ctx context.Context, vmID string) ([]vp.Snapsho
 	if !p.caps.Has(vp.CapSnapshot) {
 		return nil, vp.ErrUnsupported
 	}
-	if _, ok := p.backend.getVM(vmID); !ok {
-		return nil, vp.ErrNotFound
+	if _, err := p.backend.getVM(vmID); err != nil {
+		return nil, err
 	}
-	return p.backend.listSnapshots(vmID), nil
+	return p.backend.listSnapshots(vmID)
+}
+
+// DeleteSnapshot removes one checkpoint of a VM (vp.SnapshotManager). Hyper-V
+// re-parents the children and merges the checkpoint's differencing disks.
+func (p *Provider) DeleteSnapshot(ctx context.Context, vmID, snapID string) (*vp.Task, error) {
+	if !p.caps.Has(vp.CapSnapshot) {
+		return nil, vp.ErrUnsupported
+	}
+	if _, err := p.backend.getVM(vmID); err != nil {
+		return nil, err
+	}
+	if err := p.backend.deleteSnapshot(ctx, vmID, snapID); err != nil {
+		return nil, err
+	}
+	return p.finishTask("deleteSnapshot", vmID), nil
 }
 
 func (p *Provider) Clone(ctx context.Context, vmID string, spec vp.CloneSpec) (*vp.Task, error) {
 	if !p.caps.Has(vp.CapClone) {
 		return nil, vp.ErrUnsupported
 	}
-	src, ok := p.backend.getVM(vmID)
-	if !ok {
-		return nil, vp.ErrNotFound
+	src, err := p.backend.getVM(vmID)
+	if err != nil {
+		return nil, err
 	}
 	if strings.TrimSpace(spec.Name) == "" {
 		return nil, vp.ErrInvalidSpec
@@ -485,8 +496,10 @@ func (p *Provider) Clone(ctx context.Context, vmID string, spec vp.CloneSpec) (*
 	clone.Disks = append([]hypervDisk(nil), src.Disks...)
 	clone.NICs = append([]hypervNIC(nil), src.NICs...)
 	clone.GuestIPs = append([]string(nil), src.GuestIPs...)
-	p.backend.createVM(&clone)
-	return p.finishTask("clone", newID), nil
+	if err := p.backend.createVM(ctx, &clone, vp.VMSpec{}); err != nil {
+		return nil, err
+	}
+	return p.finishTask("clone", clone.VMID), nil
 }
 
 // --- migration ---
@@ -495,9 +508,9 @@ func (p *Provider) MigrateVM(ctx context.Context, vmID, targetHost string, opts 
 	if !p.caps.Has(vp.CapMigrate) {
 		return nil, vp.ErrUnsupported
 	}
-	vm, ok := p.backend.getVM(vmID)
-	if !ok {
-		return nil, vp.ErrNotFound
+	vm, err := p.backend.getVM(vmID)
+	if err != nil {
+		return nil, err
 	}
 	if _, ok := p.backend.getHost(targetHost); !ok {
 		return nil, vp.ErrInvalidSpec
@@ -527,9 +540,9 @@ func (p *Provider) ExportVM(ctx context.Context, vmID string, format vp.DiskForm
 	if !format.Valid() {
 		return nil, nil, vp.ErrInvalidSpec
 	}
-	vm, ok := p.backend.getVM(vmID)
-	if !ok {
-		return nil, nil, vp.ErrNotFound
+	vm, err := p.backend.getVM(vmID)
+	if err != nil {
+		return nil, nil, err
 	}
 	// LIVE path: a real WMI/Hyper-V connection is attached. Delegate to the REAL
 	// VHDX-streaming exporter implemented in the windows-tagged live backend
@@ -575,7 +588,11 @@ func (p *Provider) GetClusterTopology(ctx context.Context, clusterID string) (*v
 			top.Nodes = append(top.Nodes, p.hostNodeState(h))
 		}
 	}
-	for _, vm := range p.backend.listVMs() {
+	vms, err := p.backend.listVMs()
+	if err != nil {
+		return nil, err
+	}
+	for _, vm := range vms {
 		if vm.ClusterID == clusterID {
 			top.Placement[vm.VMID] = vm.HostID
 		}
@@ -601,10 +618,10 @@ func (p *Provider) GetMetrics(ctx context.Context, entityID string, window vp.Me
 	if !p.caps.Has(vp.CapMetrics) {
 		return nil, vp.ErrUnsupported
 	}
-	_, vmOK := p.backend.getVM(entityID)
-	_, hostOK := p.backend.getHost(entityID)
-	if !vmOK && !hostOK {
-		return nil, vp.ErrNotFound
+	if _, hostOK := p.backend.getHost(entityID); !hostOK {
+		if _, err := p.backend.getVM(entityID); err != nil {
+			return nil, err
+		}
 	}
 	// LIVE Hyper-V: there is no WMI metrics collector yet. The ramp below is
 	// simulator data; serving it for a real VM would show invented figures.
@@ -648,7 +665,15 @@ func (p *Provider) StreamEvents(ctx context.Context) (<-chan vp.Event, error) {
 	go func() {
 		defer close(ch)
 		now := time.Now().UTC()
-		vms := p.backend.listVMs()
+		vms, err := p.backend.listVMs()
+		if err != nil {
+			select {
+			case ch <- vp.Event{Kind: vp.EventAlert, ProviderID: p.id,
+				Message: "event stream: reading the VM inventory failed: " + err.Error(), Timestamp: now}:
+			case <-ctx.Done():
+			}
+			return
+		}
 		if len(vms) == 0 {
 			select {
 			case ch <- vp.Event{Kind: vp.EventAlert, ProviderID: p.id,
@@ -708,5 +733,19 @@ func itoa(i int) string         { return strconv.Itoa(i) }
 func unixUTC(s int64) time.Time { return time.Unix(s, 0).UTC() }
 func nowUTC() time.Time         { return time.Now().UTC() }
 
-// compile-time assertion: *Provider satisfies the contract.
-var _ vp.HypervisorProvider = (*Provider)(nil)
+// rawEnabledState is the EnabledState number the hypervisor reported for a VM.
+func rawEnabledState(vm *hypervVM) int {
+	if vm.StateRaw != "" {
+		if n, err := strconv.Atoi(vm.StateRaw); err == nil {
+			return n
+		}
+	}
+	return int(vm.State)
+}
+
+// compile-time assertions: *Provider satisfies the contract and can delete a single
+// checkpoint.
+var (
+	_ vp.HypervisorProvider = (*Provider)(nil)
+	_ vp.SnapshotManager    = (*Provider)(nil)
+)

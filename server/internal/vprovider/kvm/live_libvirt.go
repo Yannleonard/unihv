@@ -31,6 +31,7 @@ package kvm
 
 import (
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -48,6 +49,12 @@ import (
 // liveBackend is the real, pure-Go libvirt RPC backend.
 type liveBackend struct {
 	endpoint string
+	// driverURI is the libvirt driver URI opened on the connection ("" = the default
+	// qemu:///system). "test:///default" selects libvirt's official in-memory TEST
+	// driver, which implements the full API without a hypervisor.
+	driverURI string
+	// virtType is the <domain type='...'> this driver accepts ("kvm", or "test").
+	virtType string
 
 	mu      sync.RWMutex
 	l       *libvirt.Libvirt
@@ -100,18 +107,35 @@ const LiveCaps = (FullCaps &^ vp.CapMigrate) | vp.CapConsole | vp.CapNetworkWrit
 // newLiveBackend dials libvirt and runs the RPC handshake (the official
 // New(conn)+Connect() sequence).
 func newLiveBackend(endpoint string) (*liveBackend, error) {
+	// "<transport>#<driver uri>" opens a specific libvirt driver on the connection,
+	// e.g. "tcp://host:16509#test:///default" for libvirt's test driver.
+	driverURI := ""
+	if i := strings.Index(endpoint, "#"); i >= 0 {
+		driverURI = strings.TrimSpace(endpoint[i+1:])
+		endpoint = endpoint[:i]
+	}
 	network, addr := parseEndpoint(endpoint)
 	conn, err := net.DialTimeout(network, addr, 15*time.Second)
 	if err != nil {
 		return nil, fmt.Errorf("kvm: dial libvirt %s://%s: %w", network, addr, err)
 	}
 	l := libvirt.New(conn)
-	if err := l.Connect(); err != nil {
+	virtType := "kvm"
+	connect := l.Connect
+	if driverURI != "" {
+		connect = func() error { return l.ConnectToURI(libvirt.ConnectURI(driverURI)) }
+		if strings.HasPrefix(driverURI, "test:") {
+			virtType = "test"
+		}
+	}
+	if err := connect(); err != nil {
 		_ = conn.Close()
 		return nil, fmt.Errorf("kvm: libvirt Connect handshake: %w", err)
 	}
 	be := &liveBackend{
 		endpoint:    endpoint,
+		driverURI:   driverURI,
+		virtType:    virtType,
 		l:           l,
 		conn:        conn,
 		healthOK:    true,
@@ -234,7 +258,10 @@ func (b *liveBackend) close() error {
 		_ = l.Disconnect()
 	}
 	if conn != nil {
-		return conn.Close()
+		// Disconnect already closes the socket; a second close is not an error.
+		if err := conn.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+			return err
+		}
 	}
 	return nil
 }
@@ -540,6 +567,7 @@ func (b *liveBackend) defineDomain(d *libvirtDomain) error {
 		}
 		d.SysprepISO = seed
 	}
+	d.VirtType = b.virtType
 	xmlDesc := renderDomainXML(d)
 	dom, err := l.DomainDefineXML(xmlDesc)
 	if err != nil {
@@ -580,7 +608,16 @@ func (b *liveBackend) undefineDomain(uuid string) error {
 	flags := libvirt.DomainUndefineManagedSave |
 		libvirt.DomainUndefineSnapshotsMetadata |
 		libvirt.DomainUndefineNvram
-	if err := l.DomainUndefineFlags(dom, flags); err != nil {
+	err := l.DomainUndefineFlags(dom, flags)
+	if err != nil {
+		// A driver that does not know some of these flags (older libvirt, the test
+		// driver) rejects the call outright. Retry with the snapshot flag only, then
+		// with a plain undefine, before giving up.
+		if err = l.DomainUndefineFlags(dom, libvirt.DomainUndefineSnapshotsMetadata); err != nil {
+			err = l.DomainUndefine(dom)
+		}
+	}
+	if err != nil {
 		b.fail(err)
 		return mapLibvirtErr(err)
 	}
@@ -693,6 +730,14 @@ func (b *liveBackend) reconfigureDomain(uuid string, vcpus *int, memMB *int64) e
 			if running {
 				return fmt.Errorf("%w: cannot raise memory above the maximum %d KiB while the domain is running (stop it first)", vp.ErrConflict, maxMem)
 			}
+			if err := l.DomainSetMemoryFlags(dom, memKiB, uint32(libvirt.DomainMemConfig|libvirt.DomainMemMaximum)); err != nil {
+				b.fail(err)
+				return mapLibvirtErr(err)
+			}
+		} else if err == nil && memKiB < maxMem && !running {
+			// SHRINKING a stopped VM: lower the maximum too. Otherwise the domain
+			// keeps its old <memory> and only the balloon target changes, so the VM
+			// is still configured (and reported) with the old size.
 			if err := l.DomainSetMemoryFlags(dom, memKiB, uint32(libvirt.DomainMemConfig|libvirt.DomainMemMaximum)); err != nil {
 				b.fail(err)
 				return mapLibvirtErr(err)
@@ -1163,12 +1208,17 @@ func mapLibvirtErr(err error) error {
 		// Duplicate-name / already-exists and "operation invalid in this state"
 		// are conflicts (HTTP 409). libvirt returns ErrNetworkExist (37) for a
 		// duplicate network name on NetworkDefineXML/NetworkCreate.
-		return vp.ErrConflict
+		return fmt.Errorf("%w: %s", vp.ErrConflict, le.Message)
 	case libvirt.ErrInvalidArg, libvirt.ErrXMLError, libvirt.ErrXMLDetail,
 		libvirt.ErrConfigUnsupported:
 		// Bad spec / unacceptable config (e.g. "requested vcpus is greater than
 		// max allowable", or a diskless internal-snapshot request) -> 422.
-		return vp.ErrInvalidSpec
+		// The libvirt message is kept: without it the operator only sees "invalid
+		// specification" with no way to know what to change.
+		return fmt.Errorf("%w: %s", vp.ErrInvalidSpec, le.Message)
+	case libvirt.ErrNoSupport:
+		// The hypervisor driver has no implementation of this call.
+		return fmt.Errorf("%w: %s", vp.ErrUnsupported, le.Message)
 	case libvirt.ErrOperationFailed:
 		// ErrOperationFailed (9) is generic; disambiguate on the message and surface
 		// an actionable 409 instead of an opaque 500 where we can.
@@ -1435,6 +1485,14 @@ func (b *liveBackend) poolHandle(id string) (libvirt.StoragePool, error) {
 	}
 	p, err := l.StoragePoolLookupByName(id)
 	if err != nil {
+		// "default" is only a convention: a host may have no pool of that name
+		// (libvirt's test driver calls it "default-pool"). Fall back to the first
+		// ACTIVE pool rather than failing every disk operation.
+		if id == "default" {
+			if pools, _, lerr := l.ConnectListAllStoragePools(1, libvirt.ConnectListStoragePoolsActive); lerr == nil && len(pools) > 0 {
+				return pools[0], nil
+			}
+		}
 		b.fail(err)
 		return libvirt.StoragePool{}, mapLibvirtErr(err)
 	}
@@ -2698,7 +2756,11 @@ func renderDomainXML(d *libvirtDomain) string {
 		vcpu = n
 	}
 	var sb strings.Builder
-	fmt.Fprintf(&sb, "<domain type='kvm'>\n")
+	virtType := d.VirtType
+	if virtType == "" {
+		virtType = "kvm"
+	}
+	fmt.Fprintf(&sb, "<domain type='%s'>\n", xmlEscape(virtType))
 	fmt.Fprintf(&sb, "  <name>%s</name>\n", xmlEscape(d.Name))
 	// Template metadata (Lot 4A): UniHV marks golden-image domains with a custom
 	// <unihv:template> element. Emitted at create time when IsTemplate is set; the
