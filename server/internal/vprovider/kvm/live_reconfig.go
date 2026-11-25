@@ -178,7 +178,7 @@ func (b *liveBackend) attachNIC(uuid string, spec vp.NICSpec) error {
 		}
 		return vp.ErrNotFound
 	}
-	if err := l.DomainAttachDeviceFlags(dom, renderNICXML(nicFromSpec(spec), ""), b.modifyFlags(l, dom)); err != nil {
+	if err := l.DomainAttachDeviceFlags(dom, renderNICXML(b.resolveNICNetwork(nicFromSpec(spec)), ""), b.modifyFlags(l, dom)); err != nil {
 		b.fail(err)
 		return mapLibvirtErr(err)
 	}

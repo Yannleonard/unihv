@@ -8,18 +8,19 @@
 // kvm.go / libvirt.go is reused verbatim against a real libvirtd.
 //
 // Official libvirt API surface used (via go-libvirt, 1:1 with libvirt's C API):
-//   connection : New + Connect / Disconnect, ConnectGetLibVersion
-//   host       : ConnectGetHostname, NodeGetInfo
-//   inventory  : ConnectListAllDomains, DomainGetState, DomainGetInfo,
-//                DomainGetXMLDesc (parsed for vCPU/mem/disks/NICs/firmware),
-//                ConnectListAllStoragePools + StoragePoolGetInfo +
-//                StoragePoolGetXMLDesc, ConnectListAllNetworks + NetworkGetXMLDesc
-//   lifecycle  : DomainCreate, DomainShutdown/DomainDestroy, DomainReset,
-//                DomainSuspend, DomainResume, DomainDefineXML, DomainUndefineFlags,
-//                DomainSetVcpusFlags, DomainSetMemoryFlags
-//   snapshots  : DomainSnapshotCreateXML, DomainListAllSnapshots,
-//                DomainRevertToSnapshot
-//   migrate    : DomainMigratePerform3Params (URI-based live/offline migration)
+//
+//	connection : New + Connect / Disconnect, ConnectGetLibVersion
+//	host       : ConnectGetHostname, NodeGetInfo
+//	inventory  : ConnectListAllDomains, DomainGetState, DomainGetInfo,
+//	             DomainGetXMLDesc (parsed for vCPU/mem/disks/NICs/firmware),
+//	             ConnectListAllStoragePools + StoragePoolGetInfo +
+//	             StoragePoolGetXMLDesc, ConnectListAllNetworks + NetworkGetXMLDesc
+//	lifecycle  : DomainCreate, DomainShutdown/DomainDestroy, DomainReset,
+//	             DomainSuspend, DomainResume, DomainDefineXML, DomainUndefineFlags,
+//	             DomainSetVcpusFlags, DomainSetMemoryFlags
+//	snapshots  : DomainSnapshotCreateXML, DomainListAllSnapshots,
+//	             DomainRevertToSnapshot
+//	migrate    : DomainMigratePerform3Params (URI-based live/offline migration)
 //
 // The libvirtBackend seam methods are synchronous and DO NOT return errors (they
 // mirror an in-memory model). The live backend therefore performs the RPC eagerly,
@@ -74,13 +75,13 @@ type liveBackend struct {
 	capsMu    sync.Mutex
 	capsCache map[string]*domCaps
 
-	mu      sync.RWMutex
-	l       *libvirt.Libvirt
-	conn    net.Conn
-	ver     string
-	nodeID  string // logical host id == hostname (KVM has no native host id)
+	mu       sync.RWMutex
+	l        *libvirt.Libvirt
+	conn     net.Conn
+	ver      string
+	nodeID   string // logical host id == hostname (KVM has no native host id)
 	healthOK bool
-	lastErr error
+	lastErr  error
 
 	// handle cache: UUID(string) -> libvirt native handle, refreshed on list.
 	domHandles  map[string]libvirt.Domain
@@ -2050,4 +2051,36 @@ func xmlEscape(s string) string {
 	var sb strings.Builder
 	_ = xml.EscapeText(&sb, []byte(s))
 	return sb.String()
+}
+
+// networkName turns a NIC's network reference into the NAME libvirt wants in
+// <source network='…'>. ListNetworks identifies a network by its UUID, so that is
+// what an API caller sends back; libvirt only resolves the name there, and a domain
+// defined with the UUID is accepted but can never start ("no network with matching
+// name"). A reference that is not the UUID of a known network is returned as it is
+// (it is then a name, and libvirt reports it if it does not exist).
+func (b *liveBackend) networkName(ref string) string {
+	u, err := parseUUID(ref)
+	if err != nil {
+		return ref
+	}
+	b.mu.RLock()
+	l := b.l
+	b.mu.RUnlock()
+	if l == nil {
+		return ref
+	}
+	n, err := l.NetworkLookupByUUID(u)
+	if err != nil || n.Name == "" {
+		return ref
+	}
+	return n.Name
+}
+
+// resolveNICNetwork applies networkName to a NIC attached to a libvirt network.
+func (b *liveBackend) resolveNICNetwork(n libvirtNIC) libvirtNIC {
+	if (n.SrcType == "" || n.SrcType == "network") && n.Network != "" {
+		n.Network = b.networkName(n.Network)
+	}
+	return n
 }

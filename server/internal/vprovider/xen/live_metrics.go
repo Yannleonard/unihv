@@ -16,9 +16,9 @@
 package xen
 
 import (
-	"errors"
 	"context"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
 	"math"

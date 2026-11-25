@@ -445,6 +445,9 @@ func (b *liveBackend) defineDomain(d *libvirtDomain) error {
 			return err
 		}
 	}
+	for i := range d.NICs {
+		d.NICs[i] = b.resolveNICNetwork(d.NICs[i])
+	}
 	xmlDesc := renderDomainXML(d)
 	if seeds := renderSeedsMetadata(d.SeedVolumes); seeds != "" {
 		xmlDesc = injectMetadata(xmlDesc, seeds)

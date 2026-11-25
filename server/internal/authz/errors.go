@@ -2,6 +2,7 @@ package authz
 
 import (
 	"encoding/json"
+	"log"
 	"net/http"
 )
 
@@ -62,10 +63,15 @@ func WithExtra(base *APIError, extra map[string]any) *APIError {
 // are mapped to a generic 500 (their detail is not leaked to the client).
 func WriteError(w http.ResponseWriter, r *http.Request, err error) {
 	ae, ok := err.(*APIError)
+	reqID := RequestIDFromContext(r.Context())
 	if !ok || ae == nil {
+		// The client only gets a generic message; the real cause goes to the server
+		// log with the request id, or a 500 cannot be diagnosed at all.
+		if err != nil {
+			log.Printf("api: internal error (request %s) %s %s: %v", reqID, r.Method, r.URL.Path, err)
+		}
 		ae = ErrInternal
 	}
-	reqID := RequestIDFromContext(r.Context())
 
 	body := map[string]any{
 		"error": map[string]any{
