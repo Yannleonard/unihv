@@ -1,51 +1,56 @@
 // ui/src/views/Dashboard.tsx
 //
-// BI dashboard for the selected host: a row of KPI tiles (running containers,
-// CPU%, memory, images, volumes, networks) over a grid of Recharts cards
-// (container-state donut, top-N by CPU / memory, CPU/RAM gauges, orchestrator
-// counts) plus the recent-audit feed. KPI/aggregate numbers come from GET
-// /hosts/{id}/dashboard/metrics (useDashboardMetrics); the host list + degraded
-// banner come from /hosts; orchestrator availability from /providers; recent
-// activity from /audit (only when the caller can read it).
+// Hypervisor-first overview. Top to bottom:
+//   1. headline tiles — VMs, hypervisors, hosts, clusters, datastores
+//   2. VM power states + aggregate capacity (host memory, datastores, vCPU)
+//   3. per-hypervisor summary table, then the hypervisor hosts
+//   4. containers — only if a container engine is reachable; otherwise one calm
+//      "no container engine connected" line (not an incident for this product)
+//   5. recent activity (audit), when the caller may read it
+//
+// Every figure is derived from live API data: GET /inventory (useInventory),
+// GET /vm/connections (useHvConnections), GET /hosts (useHosts),
+// GET /hosts/{id}/dashboard/metrics (useDashboardMetrics) and GET /audit.
+// Nothing is estimated: a value the hypervisors do not report is shown as
+// "not reported", never filled in.
 
 import { useMemo, type ReactNode } from "react";
 import { useNavigate } from "react-router-dom";
-import {
-  ResponsiveContainer,
-  PieChart,
-  Pie,
-  Cell,
-  BarChart,
-  Bar,
-  XAxis,
-  YAxis,
-  CartesianGrid,
-  Tooltip,
-  type TooltipProps,
-} from "recharts";
-import { useAuth } from "../lib/auth";
-import { useDashboardMetrics, useHosts, useProviders, useInventory } from "../lib/hooks";
-import { useSelectedHost } from "../lib/hostStore";
 import { useQuery } from "@tanstack/react-query";
+import { useAuth } from "../lib/auth";
 import { api } from "../lib/api";
+import { useDashboardMetrics, useHosts, useHvConnections, useInventory } from "../lib/hooks";
+import { useSelectedHost } from "../lib/hostStore";
 import { PageHeader } from "../components/PageHeader";
-import { OrchestratorBadge } from "../components/OrchestratorBadge";
 import { StatCard } from "../components/StatCard";
 import { StatusDot } from "../components/StatusDot";
 import { LoadingFill } from "../components/Spinner";
+import { QueryError } from "../components/QueryError";
 import { EmptyState } from "../components/EmptyState";
+import { DataTable, type Column } from "../components/DataTable";
+import { ResourceGauge } from "../components/ResourceGauge";
+import { ActionButton } from "../components/ActionButton";
 import {
-  IconWorkloads,
-  IconHosts,
-  IconImages,
-  IconNetworks,
-  IconVolumes,
-  IconStats,
+  IconAlert,
   IconAudit,
+  IconCpu,
+  IconDisk,
+  IconHosts,
+  IconMemory,
+  IconNetworks,
+  IconPlus,
   IconVM,
+  IconVolumes,
+  IconWorkloads,
 } from "../components/icons";
-import { formatBytes, formatPct, timeAgo } from "../lib/format";
-import type { AuditResult, DashboardTopContainer } from "../lib/types";
+import { formatBytes, formatPct, humanizeAction, timeAgo } from "../lib/format";
+import type {
+  AuditResult,
+  DashboardTopContainer,
+  HvConn,
+  VMHost,
+  VMState,
+} from "../lib/types";
 
 const RESULT_COLOR: Record<AuditResult, string> = {
   success: "var(--success)",
@@ -53,44 +58,122 @@ const RESULT_COLOR: Record<AuditResult, string> = {
   error: "var(--danger)",
 };
 
-/** Read a chart-palette CSS variable into a concrete hex (so Recharts, which
- *  cannot consume `var(--x)` in SVG fills, gets a real color). */
-function cssVar(name: string, fallback: string): string {
-  if (typeof window === "undefined") return fallback;
-  const v = getComputedStyle(document.documentElement).getPropertyValue(name).trim();
-  return v || fallback;
+const MB = 1024 * 1024;
+const GB = 1024 * MB;
+
+/* VM power states, in display order, with their token colour. */
+const VM_STATES: { state: VMState; label: string; color: string }[] = [
+  { state: "running", label: "Running", color: "var(--state-running)" },
+  { state: "paused", label: "Paused", color: "var(--state-paused)" },
+  { state: "suspended", label: "Suspended", color: "var(--state-pending)" },
+  { state: "stopped", label: "Stopped", color: "var(--state-stopped)" },
+  { state: "unknown", label: "Unknown", color: "var(--border-strong)" },
+];
+
+/* Human names for the hypervisor kind tokens the API uses. Unknown tokens are
+   shown verbatim. */
+const KIND_LABEL: Record<string, string> = {
+  kvm: "KVM",
+  libvirt: "KVM",
+  hyperv: "Hyper-V",
+  "hyper-v": "Hyper-V",
+  vmware: "VMware",
+  vsphere: "VMware",
+  esxi: "VMware",
+  xen: "Xen",
+  xcpng: "Xen",
+  proxmox: "Proxmox",
+};
+const kindLabel = (kind: string | undefined) => (kind ? (KIND_LABEL[kind.toLowerCase()] ?? kind) : "—");
+
+/** GET /inventory `degraded` is a list of "hypervisor:<id>" / "container-host:<id>"
+ *  strings; tolerate the object shape the TS type declares as well. */
+function degradedIds(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const out: string[] = [];
+  for (const d of raw) {
+    if (typeof d === "string") out.push(d);
+    else if (d && typeof d === "object" && typeof (d as { id?: unknown }).id === "string") {
+      out.push((d as { id: string }).id);
+    }
+  }
+  return out;
 }
 
-/** State -> palette color, matching the StatusDot --state-* mapping. */
-function stateColor(state: string, chart: Record<string, string>): string {
-  switch (state) {
-    case "running":
-      return chart.teal;
-    case "paused":
-      return chart.amber;
-    case "restarting":
-      return chart.blue;
-    case "pending":
-      return chart.violet;
-    case "stopped":
-    case "unknown":
-    default:
-      return chart.stopped;
+interface HvRow {
+  id: string;
+  name: string;
+  kind?: string;
+  endpoint?: string;
+  conn?: HvConn;
+  /** provider is live in the inventory (it answered this poll) */
+  live: boolean;
+  /** provider answered, but at least one of its reads failed */
+  partial: boolean;
+  hosts: number;
+  vms: number;
+  vmsRunning: number;
+}
+
+function HvStatus({ row }: { row: HvRow }) {
+  const c = row.conn;
+  if (c && !c.enabled) return <span className="pill neutral">Disabled</span>;
+  if (c?.status === "error") {
+    return (
+      <span className="pill err" title={c.lastError || "Connection failed"}>
+        <StatusDot color="var(--danger)" pulse={false} />
+        Unreachable
+      </span>
+    );
   }
+  if (row.partial) {
+    return (
+      <span className="pill warn" title="Some inventory reads failed on the last poll; figures may be incomplete.">
+        <StatusDot color="var(--warning)" pulse={false} />
+        Partial data
+      </span>
+    );
+  }
+  if (c?.status === "pending" && !row.live) {
+    return (
+      <span className="pill neutral">
+        <StatusDot color="var(--state-pending)" pulse />
+        Connecting
+      </span>
+    );
+  }
+  if (row.live || c?.status === "connected") {
+    return (
+      <span className="pill ok">
+        <StatusDot color="var(--success)" pulse={false} />
+        Connected
+      </span>
+    );
+  }
+  return <span className="pill neutral">Unknown</span>;
 }
 
 export function Dashboard() {
   const navigate = useNavigate();
   const hostId = useSelectedHost();
-  const { can, user } = useAuth();
+  const { can } = useAuth();
 
-  const hostsQ = useHosts();
-  const metricsQ = useDashboardMetrics(hostId);
-  const providersQ = useProviders();
-  // Unified single-pane snapshot (VMs + containers across every provider).
-  const inventoryQ = useInventory();
-
+  const canInventory = can("inventory.read");
+  const canVm = can("vm.read");
+  const canVmCreate = can("vm.create");
   const canAudit = can("audit.read");
+
+  const inventoryQ = useInventory({ enabled: canInventory });
+  const hvQ = useHvConnections({ enabled: canVm });
+  const hostsQ = useHosts();
+
+  const containerHosts = hostsQ.data ?? [];
+  const connectedEngines = containerHosts.filter((h) => h.status === "connected");
+  const selectedEngine = containerHosts.find((h) => h.id === hostId);
+  const engineReady = selectedEngine?.status === "connected";
+  // Only ask for container metrics when the selected engine is actually reachable.
+  const metricsQ = useDashboardMetrics(hostId, { enabled: engineReady });
+
   const auditQ = useQuery({
     queryKey: ["audit", "recent"],
     queryFn: () => api.audit({ limit: 8 }),
@@ -98,507 +181,676 @@ export function Dashboard() {
     refetchInterval: 15000,
   });
 
-  // Resolve the chart palette once per render from the design tokens.
-  const chart = useMemo(
-    () => ({
-      blue: cssVar("--chart-1", "#2496ED"),
-      teal: cssVar("--chart-2", "#13A688"),
-      k8s: cssVar("--chart-3", "#326CE5"),
-      beaver: cssVar("--chart-4", "#8B5E3C"),
-      violet: cssVar("--chart-5", "#7C6BD0"),
-      amber: cssVar("--chart-6", "#E08A00"),
-      grid: cssVar("--chart-grid", "#E8EEF6"),
-      axis: cssVar("--chart-axis", "#7C93AC"),
-      stopped: cssVar("--state-stopped", "#93A6BC"),
-      surface: cssVar("--bg-surface", "#FFFFFF"),
-      accentSoft: cssVar("--accent-soft", "rgba(36,150,237,0.10)"),
-    }),
-    [],
-  );
+  const inv = inventoryQ.data;
+  const conns = hvQ.data;
 
-  const m = metricsQ.data;
-  const anyDegraded = (hostsQ.data ?? []).some((h) => h.degraded || h.status !== "connected");
+  /* ---- derived figures (all from the live inventory snapshot) ---- */
+  const d = useMemo(() => {
+    const vms = inv?.vms ?? [];
+    const hosts = inv?.hosts ?? [];
+    const storage = inv?.storage ?? [];
+    const degraded = degradedIds(inv?.degraded);
+    const hvDegraded = new Set(
+      degraded.filter((x) => x.startsWith("hypervisor:")).map((x) => x.slice("hypervisor:".length)),
+    );
 
-  if (metricsQ.isLoading && !m) {
-    return <LoadingFill label="Loading dashboard…" />;
+    const byState = new Map<VMState, number>();
+    for (const vm of vms) byState.set(vm.state, (byState.get(vm.state) ?? 0) + 1);
+
+    // capacity sums — only over objects that actually report the value.
+    let memTotalMb = 0;
+    let memUsedMb = 0;
+    let memHosts = 0;
+    let cores = 0;
+    let coreHosts = 0;
+    for (const h of hosts) {
+      if (h.memoryMb && h.memoryMb > 0 && h.memUsedMb !== undefined && h.memUsedMb !== null) {
+        memTotalMb += h.memoryMb;
+        memUsedMb += h.memUsedMb;
+        memHosts++;
+      }
+      if (h.cpuCores && h.cpuCores > 0) {
+        cores += h.cpuCores;
+        coreHosts++;
+      }
+    }
+    let capGb = 0;
+    let freeGb = 0;
+    let stores = 0;
+    for (const s of storage) {
+      if (s.capacityGb && s.capacityGb > 0 && s.freeGb !== undefined && s.freeGb !== null) {
+        capGb += s.capacityGb;
+        freeGb += s.freeGb;
+        stores++;
+      }
+    }
+    let runningVcpus = 0;
+    for (const vm of vms) if (vm.state === "running") runningVcpus += vm.vcpus || 0;
+
+    // per-hypervisor rollup: registered connections ∪ providers seen in the inventory.
+    const rows = new Map<string, HvRow>();
+    const row = (id: string): HvRow => {
+      let r = rows.get(id);
+      if (!r) {
+        r = { id, name: id, live: false, partial: hvDegraded.has(id), hosts: 0, vms: 0, vmsRunning: 0 };
+        rows.set(id, r);
+      }
+      return r;
+    };
+    for (const c of conns ?? []) {
+      const r = row(c.id);
+      r.name = c.name || c.id;
+      r.kind = c.kind;
+      r.endpoint = c.endpoint;
+      r.conn = c;
+    }
+    for (const h of hosts) {
+      const r = row(h.providerId);
+      r.live = true;
+      r.hosts++;
+      r.kind ??= h.kind;
+    }
+    for (const vm of vms) {
+      const r = row(vm.providerId);
+      r.live = true;
+      r.vms++;
+      if (vm.state === "running") r.vmsRunning++;
+      r.kind ??= vm.kind;
+    }
+    for (const id of hvDegraded) row(id).live = true;
+
+    const hvRows = [...rows.values()].sort((a, b) => a.name.localeCompare(b.name));
+    return {
+      vms,
+      hosts,
+      storage,
+      byState,
+      hvRows,
+      hvPartial: hvDegraded.size,
+      mem: memHosts > 0 ? { used: memUsedMb * MB, total: memTotalMb * MB, n: memHosts } : null,
+      disk: stores > 0 ? { used: (capGb - freeGb) * GB, total: capGb * GB, n: stores } : null,
+      cpu: coreHosts > 0 ? { cores, vcpus: runningVcpus, n: coreHosts } : null,
+    };
+  }, [inv, conns]);
+
+  const counts = inv?.counts;
+  const hvTotal = d.hvRows.length;
+  const hvErrors = d.hvRows.filter((r) => r.conn?.enabled && r.conn.status === "error").length;
+  const hvConnected = d.hvRows.filter((r) => r.live || r.conn?.status === "connected").length;
+  const providerName = (id: string) => d.hvRows.find((r) => r.id === id)?.name ?? id;
+
+  if (canInventory && inventoryQ.isLoading && !inv) {
+    return <LoadingFill label="Loading overview…" />;
   }
 
-  const c = m?.containers;
-  const stopped = c ? c.stopped : 0;
-  const cpuPct = m?.cpu.usedPercent ?? 0;
-  const memPct = m?.memory.usedPercent ?? 0;
+  const noHypervisors = canInventory && !!inv && hvTotal === 0 && (!canVm || hvQ.isSuccess);
 
-  // donut data: only states with a positive count.
-  const stateData = (m?.stateBreakdown ?? [])
-    .filter((b) => b.count > 0)
-    .map((b) => ({ state: b.state, count: b.count, color: stateColor(b.state, chart) }));
-  const stateTotal = stateData.reduce((acc, d) => acc + d.count, 0);
+  const subtitle = !canInventory
+    ? "Your role does not include the infrastructure inventory."
+    : inv
+      ? `${hvTotal} hypervisor${hvTotal === 1 ? "" : "s"} · ${d.hosts.length} host${d.hosts.length === 1 ? "" : "s"} · ${d.vms.length} virtual machine${d.vms.length === 1 ? "" : "s"} · updated ${timeAgo(inv.generatedAt)}`
+      : "Virtual infrastructure at a glance.";
+
+  const hvColumns: Column<HvRow>[] = [
+    {
+      key: "name",
+      header: "Hypervisor",
+      sortValue: (r) => r.name,
+      cell: (r) => (
+        <div className="col" style={{ gap: 2 }}>
+          <span className="truncate" style={{ fontWeight: 500 }}>
+            {r.name}
+          </span>
+          {r.endpoint ? <span className="text-xs muted mono truncate">{r.endpoint}</span> : null}
+        </div>
+      ),
+    },
+    { key: "kind", header: "Type", sortValue: (r) => kindLabel(r.kind), cell: (r) => <span className="badge">{kindLabel(r.kind)}</span> },
+    { key: "status", header: "Status", cell: (r) => <HvStatus row={r} /> },
+    { key: "hosts", header: "Hosts", align: "right", sortValue: (r) => r.hosts, cell: (r) => <span className="tnum">{r.live ? r.hosts : "—"}</span> },
+    {
+      key: "vms",
+      header: "VMs",
+      align: "right",
+      sortValue: (r) => r.vms,
+      cell: (r) => <span className="tnum">{r.live ? r.vms : "—"}</span>,
+    },
+    {
+      key: "running",
+      header: "Running",
+      align: "right",
+      sortValue: (r) => r.vmsRunning,
+      cell: (r) => <span className="tnum">{r.live ? r.vmsRunning : "—"}</span>,
+    },
+  ];
+
+  const hostColumns: Column<VMHost>[] = [
+    {
+      key: "name",
+      header: "Host",
+      sortValue: (h) => h.name,
+      cell: (h) => (
+        <div className="col" style={{ gap: 2 }}>
+          <span className="truncate" style={{ fontWeight: 500 }}>
+            {h.name}
+          </span>
+          {h.version ? <span className="text-xs muted truncate">{h.version}</span> : null}
+        </div>
+      ),
+    },
+    { key: "provider", header: "Hypervisor", sortValue: (h) => providerName(h.providerId), cell: (h) => <span className="truncate">{providerName(h.providerId)}</span> },
+    { key: "state", header: "State", sortValue: (h) => h.state ?? "", cell: (h) => (h.state ? <span className="badge">{h.state}</span> : <span className="muted">—</span>) },
+    { key: "cpu", header: "CPU cores", align: "right", sortValue: (h) => h.cpuCores ?? -1, cell: (h) => <span className="tnum">{h.cpuCores ?? "—"}</span> },
+    {
+      key: "mem",
+      header: "Memory",
+      width: "220px",
+      sortValue: (h) => (h.memoryMb && h.memUsedMb !== undefined ? h.memUsedMb / h.memoryMb : -1),
+      cell: (h) => <MemCell host={h} />,
+    },
+    { key: "vms", header: "VMs", align: "right", sortValue: (h) => h.vmCount ?? -1, cell: (h) => <span className="tnum">{h.vmCount ?? "—"}</span> },
+  ];
 
   return (
     <div className="page">
       <PageHeader
-        title={`Welcome back, ${user?.username ?? ""}`.trim()}
-        subtitle={`Live analytics for ${hostId}${m?.engine.version ? ` · Docker ${m.engine.version}` : ""}`}
+        title="Overview"
+        subtitle={subtitle}
+        actions={
+          canVmCreate ? (
+            <>
+              <ActionButton onClick={() => navigate("/vm/connections")}>
+                <IconHosts size={15} />
+                Hypervisors
+              </ActionButton>
+              <ActionButton variant="primary" onClick={() => navigate("/vms/new")} disabled={hvConnected === 0} tooltip={hvConnected === 0 ? "Connect a hypervisor first" : undefined}>
+                <IconPlus size={15} />
+                New VM
+              </ActionButton>
+            </>
+          ) : undefined
+        }
       />
 
-      {anyDegraded ? (
-        <div className="banner warning">
-          <IconHosts size={16} />
-          <span>
-            One or more hosts or providers are degraded. Cached data may be stale.{" "}
-            <a href="/hosts" onClick={(e) => { e.preventDefault(); navigate("/hosts"); }}>
-              Review hosts
-            </a>
-            .
+      {inventoryQ.isError ? (
+        <div className="banner danger" role="alert">
+          <IconAlert size={16} />
+          <span style={{ flex: 1 }}>
+            The infrastructure inventory could not be loaded
+            {inventoryQ.error instanceof Error ? `: ${inventoryQ.error.message}` : "."}
           </span>
+          <button type="button" className="btn btn-sm" onClick={() => inventoryQ.refetch()}>
+            Retry
+          </button>
         </div>
       ) : null}
 
-      {/* ---- unified single-pane headline (VMs + containers side by side) ---- */}
-      {(() => {
-        const inv = inventoryQ.data;
-        const counts = inv?.counts;
-        return (
-          <div
-            style={{
-              display: "grid",
-              gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))",
-              gap: "var(--sp-4)",
-            }}
-          >
+      {hvErrors > 0 ? (
+        <div className="banner warning" role="status">
+          <IconAlert size={16} />
+          <span style={{ flex: 1 }}>
+            {hvErrors} hypervisor connection{hvErrors === 1 ? " is" : "s are"} unreachable. Their virtual machines are
+            not included below.
+          </span>
+          <button type="button" className="btn btn-sm" onClick={() => navigate("/vm/connections")}>
+            Review connections
+          </button>
+        </div>
+      ) : null}
+
+      {canInventory ? (
+        <>
+          {/* ---- headline tiles ---- */}
+          <div className="dash-tiles">
             <StatCard
               label="Virtual machines"
-              icon={<IconVM size={18} />}
-              accent="var(--accent)"
+              icon={<IconVM size={17} />}
               value={counts ? counts.vms : "—"}
-              sub={counts ? `${counts.vmsRunning} running` : "across hypervisors"}
-              onClick={() => navigate("/vms")}
+              sub={counts ? `${counts.vmsRunning} running` : undefined}
+              onClick={canVm ? () => navigate("/vms") : undefined}
             />
             <StatCard
-              label="Containers"
-              icon={<IconWorkloads size={18} />}
-              accent="var(--success)"
-              value={counts ? counts.containers : "—"}
-              sub={counts ? `${counts.containersUp} up` : "across orchestrators"}
-              onClick={() => navigate("/workloads")}
+              label="Hypervisors"
+              icon={<IconHosts size={17} />}
+              value={inv ? hvTotal : "—"}
+              sub={inv ? (hvErrors > 0 ? `${hvConnected} connected · ${hvErrors} unreachable` : `${hvConnected} connected`) : undefined}
+              onClick={canVm ? () => navigate("/vm/connections") : undefined}
             />
             <StatCard
-              label="Hypervisor hosts"
-              icon={<IconHosts size={18} />}
+              label="Hosts"
+              icon={<IconCpu size={17} />}
               value={counts ? counts.hosts : "—"}
-              sub={counts ? `${counts.hypervisorProviders} hypervisors` : "physical nodes"}
+              sub={d.cpu ? `${d.cpu.cores} CPU cores` : inv ? "physical nodes" : undefined}
             />
             <StatCard
               label="Clusters"
-              icon={<IconNetworks size={18} />}
+              icon={<IconNetworks size={17} />}
               value={counts ? counts.clusters : "—"}
-              sub="HA / DRS domains"
-              onClick={() => navigate("/vm-clusters")}
+              sub={inv ? "HA / DRS domains" : undefined}
+              onClick={canVm ? () => navigate("/vm-clusters") : undefined}
             />
             <StatCard
-              label="Container hosts"
-              icon={<IconHosts size={18} />}
-              value={counts ? counts.containerHosts : "—"}
-              sub="engine endpoints"
-              onClick={() => navigate("/hosts")}
+              label="Datastores"
+              icon={<IconDisk size={17} />}
+              value={inv ? d.storage.length : "—"}
+              sub={d.disk ? `${formatBytes(d.disk.total - d.disk.used, 0)} free` : inv ? "storage pools" : undefined}
+              onClick={canVm ? () => navigate("/vm-storage") : undefined}
             />
           </div>
-        );
-      })()}
 
-      {(inventoryQ.data?.degraded ?? []).length > 0 ? (
-        <div className="banner warning">
-          <IconHosts size={16} />
-          <span>
-            {inventoryQ.data!.degraded.length} provider(s) degraded in the unified inventory — some VM or
-            container data may be incomplete.
-          </span>
-        </div>
-      ) : null}
-
-      {/* ---- KPI row ---- */}
-      <div className="dash-kpis">
-        <Kpi
-          label="Running"
-          icon={<IconWorkloads size={18} />}
-          value={c ? c.running : "—"}
-          onClick={() => navigate("/workloads")}
-          sub={
-            <span className="dash-kpi-sub">
-              <span className="dot" style={{ background: "var(--state-stopped)" }} />
-              {stopped} stopped · {c ? c.total : 0} total
-            </span>
-          }
-        />
-        <Kpi
-          label="CPU usage"
-          icon={<IconStats size={18} />}
-          accent="var(--chart-1)"
-          value={
-            <>
-              {formatPct(cpuPct).replace("%", "")}
-              <span className="unit">%</span>
-            </>
-          }
-          sub={
-            <span className="dash-kpi-sub">
-              across {m?.cpu.cores ?? m?.engine.ncpu ?? 0} cores
-            </span>
-          }
-        />
-        <Kpi
-          label="Memory used"
-          icon={<IconStats size={18} />}
-          accent="var(--success)"
-          value={formatBytes(m?.memory.usedBytes)}
-          sub={
-            <span className="dash-kpi-sub">
-              {m && m.memory.totalBytes > 0
-                ? `${formatPct(memPct)} of ${formatBytes(m.memory.totalBytes)}`
-                : "capacity unknown"}
-            </span>
-          }
-        />
-        <Kpi
-          label="Images"
-          icon={<IconImages size={18} />}
-          value={m ? m.images : "—"}
-          onClick={() => navigate("/images")}
-          sub={<span className="dash-kpi-sub">pulled on host</span>}
-        />
-        <Kpi
-          label="Volumes"
-          icon={<IconVolumes size={18} />}
-          value={m ? m.volumes : "—"}
-          onClick={() => navigate("/volumes")}
-          sub={<span className="dash-kpi-sub">persistent data</span>}
-        />
-        <Kpi
-          label="Networks"
-          icon={<IconNetworks size={18} />}
-          value={m ? m.networks : "—"}
-          onClick={() => navigate("/networks")}
-          sub={<span className="dash-kpi-sub">docker networks</span>}
-        />
-      </div>
-
-      {/* ---- chart cards ---- */}
-      <div className="dash-charts">
-        {/* container state donut */}
-        <ChartCard title="Container states" hint={`${stateTotal} total`}>
-          {stateData.length === 0 ? (
-            <EmptyState icon={<IconWorkloads size={28} />} title="No containers" />
+          {noHypervisors ? (
+            <div className="card">
+              <EmptyState
+                icon={<IconHosts size={22} />}
+                title="No hypervisor connected yet"
+                message="Connect a KVM, Hyper-V, VMware or Xen host to see its virtual machines, hosts and storage here."
+                action={
+                  canVmCreate ? (
+                    <ActionButton variant="primary" onClick={() => navigate("/vm/connections")}>
+                      <IconPlus size={15} />
+                      Connect a hypervisor
+                    </ActionButton>
+                  ) : undefined
+                }
+              />
+            </div>
           ) : (
             <>
-              <div className="dash-chart-frame dash-donut-wrap">
-                <ResponsiveContainer width="100%" height="100%">
-                  <PieChart>
-                    <Pie
-                      data={stateData}
-                      dataKey="count"
-                      nameKey="state"
-                      cx="50%"
-                      cy="50%"
-                      innerRadius="62%"
-                      outerRadius="92%"
-                      paddingAngle={stateData.length > 1 ? 2 : 0}
-                      stroke={chart.surface}
-                      strokeWidth={2}
-                    >
-                      {stateData.map((d) => (
-                        <Cell key={d.state} fill={d.color} />
-                      ))}
-                    </Pie>
-                    <Tooltip content={<CountTip />} />
-                  </PieChart>
-                </ResponsiveContainer>
-                <div className="dash-donut-center">
-                  <span className="big">{c ? c.running : 0}</span>
-                  <span className="small">running</span>
-                </div>
+              {/* ---- VM states + capacity ---- */}
+              <div className="dash-two">
+                <Card title="Virtual machines by state" hint={inv ? `${d.vms.length} total` : undefined}>
+                  {d.vms.length === 0 ? (
+                    <EmptyState icon={<IconVM size={22} />} title="No virtual machines" message="The connected hypervisors report no virtual machines." />
+                  ) : (
+                    <StateBreakdown byState={d.byState} total={d.vms.length} />
+                  )}
+                </Card>
+
+                <Card title="Capacity" hint="as reported by the hypervisors">
+                  <div className="gauge-stack">
+                    {d.mem ? (
+                      <ResourceGauge
+                        label="Host memory"
+                        icon={<IconMemory size={15} />}
+                        percent={d.mem.total > 0 ? (d.mem.used / d.mem.total) * 100 : 0}
+                        usedLabel={`${formatBytes(d.mem.used)} used`}
+                        capacityLabel={`${formatBytes(d.mem.total)} on ${d.mem.n} host${d.mem.n === 1 ? "" : "s"}`}
+                      />
+                    ) : (
+                      <NotReported label="Host memory" icon={<IconMemory size={15} />} />
+                    )}
+                    {d.disk ? (
+                      <ResourceGauge
+                        label="Datastores"
+                        icon={<IconDisk size={15} />}
+                        percent={d.disk.total > 0 ? (d.disk.used / d.disk.total) * 100 : 0}
+                        usedLabel={`${formatBytes(d.disk.used)} used`}
+                        capacityLabel={`${formatBytes(d.disk.total)} on ${d.disk.n} datastore${d.disk.n === 1 ? "" : "s"}`}
+                      />
+                    ) : (
+                      <NotReported label="Datastores" icon={<IconDisk size={15} />} />
+                    )}
+                    {d.cpu ? (
+                      <div className="gauge">
+                        <div className="gauge-top">
+                          <span className="gauge-label">
+                            <IconCpu size={15} />
+                            vCPU allocation
+                          </span>
+                          <span className="gauge-pct">
+                            {d.cpu.vcpus} : {d.cpu.cores}
+                          </span>
+                        </div>
+                        <div className="gauge-foot">
+                          <span>{d.cpu.vcpus} vCPUs on running VMs</span>
+                          <span>
+                            {d.cpu.cores} physical core{d.cpu.cores === 1 ? "" : "s"}
+                          </span>
+                        </div>
+                      </div>
+                    ) : (
+                      <NotReported label="vCPU allocation" icon={<IconCpu size={15} />} />
+                    )}
+                  </div>
+                </Card>
               </div>
-              <div className="dash-legend">
-                {stateData.map((d) => (
-                  <span key={d.state} className="dash-legend-item">
-                    <span className="swatch" style={{ background: d.color }} />
-                    {d.state} <b>{d.count}</b>
-                  </span>
-                ))}
-              </div>
+
+              {/* ---- per-hypervisor summary ---- */}
+              <section className="dash-section" aria-labelledby="dash-hv">
+                <SectionHead
+                  id="dash-hv"
+                  title="Hypervisors"
+                  hint={d.hvPartial > 0 ? `${d.hvPartial} returned partial data on the last poll` : undefined}
+                  link={canVm ? { label: "Manage connections", to: "/vm/connections" } : undefined}
+                />
+                <DataTable
+                  columns={hvColumns}
+                  rows={d.hvRows}
+                  rowKey={(r) => r.id}
+                  onRowClick={canVm ? () => navigate("/vm/connections") : undefined}
+                  defaultSortKey="name"
+                  emptyTitle="No hypervisors"
+                />
+              </section>
+
+              {d.hosts.length > 0 ? (
+                <section className="dash-section" aria-labelledby="dash-hosts">
+                  <SectionHead id="dash-hosts" title="Hosts" hint={`${d.hosts.length} physical node${d.hosts.length === 1 ? "" : "s"}`} />
+                  <DataTable columns={hostColumns} rows={d.hosts} rowKey={(h) => `${h.providerId}/${h.id}`} defaultSortKey="name" />
+                </section>
+              ) : null}
             </>
           )}
-        </ChartCard>
+        </>
+      ) : null}
 
-        {/* resource gauges */}
-        <ChartCard title="Resource utilization" hint="live sample">
-          <div className="dash-gauges">
-            <Gauge label="CPU" valueText={formatPct(cpuPct)} pct={cpuPct} cap={100 * (m?.cpu.cores || 1)} color={chart.blue}
-              foot={`${m?.cpu.cores ?? 0} cores`} />
-            <Gauge label="Memory" valueText={m && m.memory.totalBytes > 0 ? formatPct(memPct) : formatBytes(m?.memory.usedBytes)} pct={memPct} cap={100} color={chart.teal}
-              foot={m && m.memory.totalBytes > 0 ? `${formatBytes(m.memory.usedBytes)} / ${formatBytes(m.memory.totalBytes)}` : "limit unknown"} />
+      {/* ---- containers ---- */}
+      <section className="dash-section" aria-labelledby="dash-containers">
+        <SectionHead
+          id="dash-containers"
+          title="Containers"
+          hint={
+            engineReady && metricsQ.data?.engine.version
+              ? `${selectedEngine?.name ?? hostId} · Docker ${metricsQ.data.engine.version}`
+              : undefined
+          }
+          link={connectedEngines.length > 0 ? { label: "Workloads", to: "/workloads" } : undefined}
+        />
+        {hostsQ.isLoading ? (
+          <div className="card">
+            <LoadingFill label="Checking container engines…" />
           </div>
-        </ChartCard>
-
-        {/* top by CPU */}
-        <ChartCard title="Top containers by CPU" hint="%">
-          <TopBar data={m?.topByCpu ?? []} metric="cpu" color={chart.blue} axis={chart.axis} grid={chart.grid} cursor={chart.accentSoft} />
-        </ChartCard>
-
-        {/* top by memory */}
-        <ChartCard title="Top containers by memory" hint="bytes">
-          <TopBar data={m?.topByMem ?? []} metric="mem" color={chart.teal} axis={chart.axis} grid={chart.grid} cursor={chart.accentSoft} />
-        </ChartCard>
-      </div>
-
-      {/* ---- orchestrators + recent activity ---- */}
-      <div className="dash-split">
-        <div className="dash-card">
-          <div className="dash-card-head">
-            <span className="dash-card-title">Orchestrators</span>
-            {m ? (
-              <span className="dash-card-hint">
-                {m.swarmServices} svc · {m.swarmTasks} tasks · {m.k8sPods} pods
+        ) : hostsQ.isError && !hostsQ.data ? (
+          <QueryError what="the container hosts" error={hostsQ.error} onRetry={() => hostsQ.refetch()} />
+        ) : connectedEngines.length === 0 ? (
+          <div className="dash-quiet">
+            <span className="dash-quiet-icon" aria-hidden>
+              <IconWorkloads size={18} />
+            </span>
+            <div className="dash-quiet-text">
+              <strong>No container engine connected</strong>
+              <span>
+                {selectedEngine?.engineMessage ||
+                  "Container workloads, images and volumes appear here once a Docker engine is reachable from this server. Virtual machine management is not affected."}
               </span>
-            ) : null}
+            </div>
+            <button type="button" className="btn btn-sm" onClick={() => navigate("/hosts")}>
+              Container hosts
+            </button>
           </div>
-          <div className="dash-card-body">
-            {providersQ.isLoading ? (
-              <LoadingFill />
-            ) : (
-              <div className="dash-orch">
-                {(providersQ.data ?? []).map((p) => (
-                  <div key={p.id} className="dash-orch-row">
-                    <div className="row" style={{ gap: "var(--sp-2)" }}>
-                      <StatusDot color="var(--success)" pulse />
-                      <OrchestratorBadge kind={p.kind} readonly={p.capabilities.includes("readonly")} />
-                      <span className="text-xs muted mono truncate">{p.id}</span>
-                    </div>
-                    <span className="dash-orch-count">
-                      {p.kind === "swarm"
-                        ? (m?.swarmTasks ?? 0)
-                        : p.kind === "kubernetes"
-                          ? (m?.k8sPods ?? 0)
-                          : (m?.containers.running ?? 0)}
-                    </span>
-                  </div>
-                ))}
-                {(providersQ.data ?? []).length === 0 ? (
-                  <span className="muted text-sm">No orchestrators connected.</span>
-                ) : null}
-              </div>
-            )}
+        ) : !engineReady ? (
+          <div className="dash-quiet">
+            <span className="dash-quiet-icon" aria-hidden>
+              <IconWorkloads size={18} />
+            </span>
+            <div className="dash-quiet-text">
+              <strong>{selectedEngine?.name ?? hostId} is not connected</strong>
+              <span>Pick another container host in the top bar to see its figures.</span>
+            </div>
           </div>
-        </div>
+        ) : metricsQ.isLoading ? (
+          <div className="card">
+            <LoadingFill label="Loading container metrics…" />
+          </div>
+        ) : metricsQ.isError || !metricsQ.data ? (
+          <div className="banner neutral">
+            <IconAlert size={16} />
+            <span>
+              Container metrics are unavailable for {selectedEngine?.name ?? hostId}
+              {metricsQ.error instanceof Error ? `: ${metricsQ.error.message}` : "."}
+            </span>
+          </div>
+        ) : (
+          <ContainerPanel m={metricsQ.data} onOpen={(to) => navigate(to)} />
+        )}
+      </section>
 
-        <div className="dash-card">
-          <div className="dash-card-head">
-            <span className="dash-card-title">Recent activity</span>
-            {canAudit ? (
-              <a href="/audit" onClick={(e) => { e.preventDefault(); navigate("/audit"); }} className="text-sm">
-                View all
-              </a>
-            ) : null}
-          </div>
-          <div className="dash-card-body">
-            {!canAudit ? (
-              <span className="muted text-sm">You do not have permission to view the audit log.</span>
-            ) : auditQ.isLoading ? (
-              <LoadingFill />
-            ) : (auditQ.data?.items ?? []).length === 0 ? (
-              <EmptyState icon={<IconAudit size={32} />} title="No activity yet" />
-            ) : (
-              <div className="dash-activity">
-                {(auditQ.data?.items ?? []).map((a) => (
-                  <div key={a.id} className="dash-activity-row">
-                    <StatusDot color={RESULT_COLOR[a.result]} />
-                    <span className="dash-activity-main">
-                      <strong>{a.actorName || a.actorId}</strong>{" "}
-                      <span className="muted">·</span> <span className="mono text-xs">{a.action}</span>{" "}
-                      {a.targetName ? <span className="muted">→ {a.targetName}</span> : null}
-                    </span>
-                    <span className="dash-activity-time">{timeAgo(a.tsEpoch)}</span>
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
-        </div>
-      </div>
+      {/* ---- recent activity ---- */}
+      {canAudit ? (
+        <Card
+          title="Recent activity"
+          action={
+            <a
+              href="/audit"
+              className="text-sm"
+              onClick={(e) => {
+                e.preventDefault();
+                navigate("/audit");
+              }}
+            >
+              View audit log
+            </a>
+          }
+        >
+          {auditQ.isLoading ? (
+            <LoadingFill />
+          ) : auditQ.isError ? (
+            <span className="muted text-sm">The audit log could not be loaded.</span>
+          ) : (auditQ.data?.items ?? []).length === 0 ? (
+            <EmptyState icon={<IconAudit size={22} />} title="No activity yet" />
+          ) : (
+            <ul className="dash-activity">
+              {(auditQ.data?.items ?? []).map((a) => (
+                <li key={a.id} className="dash-activity-row">
+                  <StatusDot color={RESULT_COLOR[a.result]} pulse={false} title={a.result} />
+                  <span className="dash-activity-main" title={a.action}>
+                    <strong>{a.actorName || a.actorId || "system"}</strong> {humanizeAction(a.action)}
+                    {a.targetName ? <span className="muted"> · {a.targetName}</span> : null}
+                  </span>
+                  {a.result !== "success" ? <span className={`badge ${a.result === "error" ? "err" : "warn"}`}>{a.result}</span> : null}
+                  <span className="dash-activity-time">{timeAgo(a.tsEpoch)}</span>
+                </li>
+              ))}
+            </ul>
+          )}
+        </Card>
+      ) : null}
     </div>
   );
 }
 
-/* ============================ small building blocks ============================ */
+/* ============================ building blocks ============================ */
 
-function Kpi({
-  label,
-  value,
-  sub,
-  icon,
-  accent = "var(--accent)",
-  onClick,
-}: {
-  label: string;
-  value: ReactNode;
-  sub?: ReactNode;
-  icon?: ReactNode;
-  accent?: string;
-  onClick?: () => void;
-}) {
-  return (
-    <div
-      className={onClick ? "dash-kpi is-click" : "dash-kpi"}
-      onClick={onClick}
-      role={onClick ? "button" : undefined}
-    >
-      <div className="dash-kpi-top">
-        <span className="dash-kpi-label">{label}</span>
-        {icon ? (
-          <span className="dash-kpi-icon" style={{ color: accent, background: "var(--accent-soft)" }}>
-            {icon}
-          </span>
-        ) : null}
-      </div>
-      <div className="dash-kpi-value">{value}</div>
-      {sub ?? <span className="dash-kpi-sub" />}
-    </div>
-  );
-}
-
-function ChartCard({
+function Card({
   title,
   hint,
+  action,
   children,
 }: {
   title: string;
   hint?: string;
+  action?: ReactNode;
   children: ReactNode;
 }) {
   return (
     <div className="dash-card">
       <div className="dash-card-head">
-        <span className="dash-card-title">{title}</span>
-        {hint ? <span className="dash-card-hint">{hint}</span> : null}
+        <h2 className="dash-card-title">{title}</h2>
+        {action ?? (hint ? <span className="dash-card-hint">{hint}</span> : null)}
       </div>
       <div className="dash-card-body">{children}</div>
     </div>
   );
 }
 
-function Gauge({
-  label,
-  valueText,
-  pct,
-  cap,
-  color,
-  foot,
+function SectionHead({
+  id,
+  title,
+  hint,
+  link,
 }: {
-  label: string;
-  valueText: string;
-  pct: number;
-  cap: number;
-  color: string;
-  foot: string;
+  id: string;
+  title: string;
+  hint?: string;
+  link?: { label: string; to: string };
 }) {
-  const width = Math.max(0, Math.min(100, cap > 0 ? (pct / cap) * 100 : 0));
+  const navigate = useNavigate();
   return (
-    <div>
-      <div className="dash-gauge-label">
-        <span className="name">{label}</span>
-        <span className="val">{valueText}</span>
-      </div>
-      <div className="dash-gauge-track">
-        <span className="dash-gauge-fill" style={{ width: `${width}%`, background: color }} />
-      </div>
-      <div className="dash-gauge-foot">{foot}</div>
+    <div className="dash-section-head">
+      <h2 className="dash-section-title" id={id}>
+        {title}
+      </h2>
+      {hint ? <span className="dash-card-hint truncate">{hint}</span> : null}
+      <span className="spacer" />
+      {link ? (
+        <a
+          href={link.to}
+          className="text-sm nowrap"
+          onClick={(e) => {
+            e.preventDefault();
+            navigate(link.to);
+          }}
+        >
+          {link.label}
+        </a>
+      ) : null}
     </div>
   );
 }
 
-function TopBar({
-  data,
-  metric,
-  color,
-  axis,
-  grid,
-  cursor,
-}: {
-  data: DashboardTopContainer[];
-  metric: "cpu" | "mem";
-  color: string;
-  axis: string;
-  grid: string;
-  cursor: string;
-}) {
-  if (data.length === 0) {
-    return <EmptyState icon={<IconStats size={28} />} title="No live samples" />;
-  }
-  // shorten container names for the y-axis; keep full name for the tooltip.
-  const rows = data.map((d) => ({
-    name: d.name.length > 18 ? `${d.name.slice(0, 17)}…` : d.name,
-    full: d.name,
-    value: metric === "cpu" ? d.cpuPercent : d.memBytes,
+/** One segmented bar + legend: the share of VMs in each power state. */
+function StateBreakdown({ byState, total }: { byState: Map<VMState, number>; total: number }) {
+  const known = new Set<string>(VM_STATES.map((s) => s.state));
+  // Any state token the UI does not know is counted with "unknown", never dropped.
+  let extra = 0;
+  for (const [state, n] of byState) if (!known.has(state)) extra += n;
+  const rows = VM_STATES.map((s) => ({
+    ...s,
+    count: (byState.get(s.state) ?? 0) + (s.state === "unknown" ? extra : 0),
   }));
+  const summary = rows
+    .filter((r) => r.count > 0)
+    .map((r) => `${r.count} ${r.label.toLowerCase()}`)
+    .join(", ");
   return (
-    <div className="dash-chart-frame" style={{ height: Math.max(160, rows.length * 38 + 24) }}>
-      <ResponsiveContainer width="100%" height="100%">
-        <BarChart data={rows} layout="vertical" margin={{ top: 4, right: 16, bottom: 4, left: 4 }}>
-          <CartesianGrid horizontal={false} stroke={grid} />
-          <XAxis
-            type="number"
-            tick={{ fill: axis, fontSize: 11 }}
-            tickLine={false}
-            axisLine={{ stroke: grid }}
-            tickFormatter={(v: number) => (metric === "cpu" ? `${v.toFixed(0)}%` : formatBytes(v, 0))}
-          />
-          <YAxis
-            type="category"
-            dataKey="name"
-            width={120}
-            tick={{ fill: axis, fontSize: 11 }}
-            tickLine={false}
-            axisLine={{ stroke: grid }}
-          />
-          <Tooltip cursor={{ fill: cursor }} content={<TopTip metric={metric} />} />
-          <Bar dataKey="value" fill={color} radius={[0, 4, 4, 0]} maxBarSize={22} />
-        </BarChart>
-      </ResponsiveContainer>
+    <div className="seg">
+      <div className="seg-bar" role="img" aria-label={`Virtual machines by state: ${summary}`}>
+        {rows
+          .filter((r) => r.count > 0)
+          .map((r) => (
+            <span key={r.state} className="seg-part" style={{ flexGrow: r.count, background: r.color }} title={`${r.label}: ${r.count}`} />
+          ))}
+      </div>
+      <dl className="seg-legend">
+        {rows.map((r) => (
+          <div key={r.state} className={`seg-legend-item${r.count === 0 ? " is-zero" : ""}`}>
+            <dt>
+              <span className="seg-swatch" style={{ background: r.color }} aria-hidden />
+              {r.label}
+            </dt>
+            <dd>
+              <span className="seg-count">{r.count}</span>
+              <span className="seg-pct">{total > 0 ? `${Math.round((r.count / total) * 100)}%` : "—"}</span>
+            </dd>
+          </div>
+        ))}
+      </dl>
     </div>
   );
 }
 
-/* ----- tooltips (typed to recharts' TooltipProps) ----- */
-
-function CountTip({ active, payload }: TooltipProps<number, string>) {
-  if (!active || !payload || payload.length === 0) return null;
-  const p = payload[0]!;
-  const color = (p.payload as { color?: string }).color ?? "var(--accent)";
+function NotReported({ label, icon }: { label: string; icon: ReactNode }) {
   return (
-    <div className="dash-tip">
-      <div className="dash-tip-name">{p.name}</div>
-      <div className="dash-tip-row">
-        <span className="swatch" style={{ background: color }} />
-        {p.value} container{p.value === 1 ? "" : "s"}
+    <div className="gauge">
+      <div className="gauge-top">
+        <span className="gauge-label">
+          {icon}
+          {label}
+        </span>
+        <span className="text-xs muted">not reported</span>
       </div>
     </div>
   );
 }
 
-function TopTip({
-  active,
-  payload,
-  metric,
-}: TooltipProps<number, string> & { metric: "cpu" | "mem" }) {
-  if (!active || !payload || payload.length === 0) return null;
-  const p = payload[0]!;
-  const row = p.payload as { full: string; value: number };
+function MemCell({ host }: { host: VMHost }) {
+  if (!host.memoryMb || host.memoryMb <= 0) return <span className="muted">—</span>;
+  const total = host.memoryMb * MB;
+  if (host.memUsedMb === undefined || host.memUsedMb === null) {
+    return <span className="tnum">{formatBytes(total, 0)}</span>;
+  }
+  const pct = Math.max(0, Math.min(100, (host.memUsedMb / host.memoryMb) * 100));
+  const color = pct >= 90 ? "var(--danger)" : pct >= 75 ? "var(--warning)" : "var(--accent)";
   return (
-    <div className="dash-tip">
-      <div className="dash-tip-name">{row.full}</div>
-      <div className="dash-tip-row">
-        <span className="swatch" style={{ background: (p.color as string) ?? "var(--accent)" }} />
-        {metric === "cpu" ? formatPct(row.value) : formatBytes(row.value)}
+    <div className="mini-meter" title={`${formatBytes(host.memUsedMb * MB)} of ${formatBytes(total)} used`}>
+      <div className="mini-meter-track" role="meter" aria-valuenow={Math.round(pct)} aria-valuemin={0} aria-valuemax={100} aria-label={`Memory used on ${host.name}`}>
+        <span style={{ width: `${pct}%`, background: color }} />
       </div>
+      <span className="mini-meter-text tnum">
+        {Math.round(pct)}% of {formatBytes(total, 0)}
+      </span>
     </div>
+  );
+}
+
+/* ---- containers (shown only when an engine is connected) ---- */
+
+function ContainerPanel({
+  m,
+  onOpen,
+}: {
+  m: NonNullable<ReturnType<typeof useDashboardMetrics>["data"]>;
+  onOpen: (to: string) => void;
+}) {
+  const c = m.containers;
+  const cores = m.cpu.cores || m.engine.ncpu || 0;
+  return (
+    <>
+      <div className="dash-tiles">
+        <StatCard
+          label="Containers"
+          icon={<IconWorkloads size={17} />}
+          value={c.total}
+          sub={`${c.running} running · ${c.stopped} stopped`}
+          onClick={() => onOpen("/workloads")}
+        />
+        <StatCard
+          label="CPU"
+          icon={<IconCpu size={17} />}
+          value={formatPct(m.cpu.usedPercent)}
+          sub={cores > 0 ? `across ${cores} core${cores === 1 ? "" : "s"}` : undefined}
+        />
+        <StatCard
+          label="Memory"
+          icon={<IconMemory size={17} />}
+          value={formatBytes(m.memory.usedBytes)}
+          sub={m.memory.totalBytes > 0 ? `${formatPct(m.memory.usedPercent)} of ${formatBytes(m.memory.totalBytes)}` : "capacity not reported"}
+        />
+        <StatCard label="Images" icon={<IconVolumes size={17} />} value={m.images} onClick={() => onOpen("/images")} />
+        <StatCard label="Volumes" icon={<IconDisk size={17} />} value={m.volumes} onClick={() => onOpen("/volumes")} />
+        <StatCard label="Networks" icon={<IconNetworks size={17} />} value={m.networks} onClick={() => onOpen("/networks")} />
+      </div>
+      {m.topByCpu.length > 0 || m.topByMem.length > 0 ? (
+        <div className="dash-two">
+          <Card title="Top containers by CPU" hint="live sample">
+            <TopList data={m.topByCpu} metric="cpu" />
+          </Card>
+          <Card title="Top containers by memory" hint="live sample">
+            <TopList data={m.topByMem} metric="mem" />
+          </Card>
+        </div>
+      ) : null}
+    </>
+  );
+}
+
+function TopList({ data, metric }: { data: DashboardTopContainer[]; metric: "cpu" | "mem" }) {
+  if (data.length === 0) return <span className="muted text-sm">No live samples.</span>;
+  const value = (r: DashboardTopContainer) => (metric === "cpu" ? r.cpuPercent : r.memBytes);
+  const max = Math.max(...data.map(value), 0);
+  return (
+    <ul className="bar-list">
+      {data.map((r) => (
+        <li key={r.name} className="bar-list-row">
+          <span className="bar-list-name truncate" title={r.name}>
+            {r.name}
+          </span>
+          <span className="bar-list-track" aria-hidden>
+            <span style={{ width: `${max > 0 ? (value(r) / max) * 100 : 0}%` }} />
+          </span>
+          <span className="bar-list-val tnum">{metric === "cpu" ? formatPct(r.cpuPercent) : formatBytes(r.memBytes)}</span>
+        </li>
+      ))}
+    </ul>
   );
 }

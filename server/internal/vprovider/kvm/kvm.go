@@ -219,9 +219,9 @@ func (p *Provider) finishTask(kind, entityID string) *vp.Task {
 
 // --- identity / health ---
 
-func (p *Provider) Kind() vp.HypervisorKind            { return p.kind }
-func (p *Provider) ID() string                         { return p.id }
-func (p *Provider) Capabilities() vp.CapabilityMatrix  { return p.caps }
+func (p *Provider) Kind() vp.HypervisorKind           { return p.kind }
+func (p *Provider) ID() string                        { return p.id }
+func (p *Provider) Capabilities() vp.CapabilityMatrix { return p.caps }
 
 func (p *Provider) HealthCheck(ctx context.Context) (vp.HealthStatus, error) {
 	p.mu.Lock()
@@ -313,14 +313,14 @@ func (p *Provider) GetVM(ctx context.Context, id string) (*vp.VMDetail, error) {
 	v := p.normalizeDomain(d)
 	// Raw mirrors what a libvirt inspect would surface (domain XML-ish view).
 	raw, _ := json.Marshal(map[string]any{
-		"uuid":     d.UUID,
-		"name":     d.Name,
-		"stateInt": int(d.State),
-		"state":    d.State.raw(),
-		"vcpu":     d.VCPUs,
+		"uuid":      d.UUID,
+		"name":      d.Name,
+		"stateInt":  int(d.State),
+		"state":     d.State.raw(),
+		"vcpu":      d.VCPUs,
 		"memoryKiB": d.MemoryKB,
-		"osType":   d.OSType,
-		"firmware": d.Firmware,
+		"osType":    d.OSType,
+		"firmware":  d.Firmware,
 	})
 	return &vp.VMDetail{VM: v, Raw: raw}, nil
 }
@@ -435,7 +435,7 @@ func (p *Provider) CreateVM(ctx context.Context, spec vp.VMSpec) (*vp.Task, erro
 		// CloudInit is consumed by the LIVE backend's defineDomain, which builds the
 		// NoCloud 'cidata' seed ISO and attaches it as an extra cdrom. The sim backend
 		// ignores it (cloud-init is a live-only feature; the create still succeeds).
-		CloudInit:  spec.CloudInit,
+		CloudInit: spec.CloudInit,
 		// CPU topology/model (Lot 4A): when set, renderDomainXML emits <cpu> + a
 		// <topology> and computes <vcpu> = sockets*cores*threads.
 		CPU: spec.CPU,
@@ -516,6 +516,13 @@ func (p *Provider) PowerOp(ctx context.Context, vmID string, op vp.PowerOp) (*vp
 		// ACPI-then-destroy behavior via setDomainState.
 		if e, ok := p.ext(); ok && p.caps.Has(vp.CapGuestAgent) {
 			_, err = e.guestShutdown(vmID)
+		} else {
+			err = p.backend.setDomainState(vmID, domShutoff)
+		}
+	case vp.PowerOff:
+		// Hard power-off: destroy the domain, the guest is not asked.
+		if f, ok := p.backend.(interface{ forceOff(string) error }); ok {
+			err = f.forceOff(vmID)
 		} else {
 			err = p.backend.setDomainState(vmID, domShutoff)
 		}
@@ -1231,7 +1238,7 @@ func cloneLabels(in map[string]string) map[string]string {
 	return out
 }
 
-func itoa(i int) string      { return strconv.Itoa(i) }
+func itoa(i int) string         { return strconv.Itoa(i) }
 func unixUTC(s int64) time.Time { return time.Unix(s, 0).UTC() }
 
 // ext returns the backend's extension surface if it implements one (i.e. the live
@@ -1625,16 +1632,16 @@ var _ vp.HypervisorProvider = (*Provider)(nil)
 // *Provider also satisfies the extension contracts; whether a given instance
 // actually services them depends on the backend (live vs sim) + capability bits.
 var (
-	_ vp.ConsoleProvider     = (*Provider)(nil)
-	_ vp.NetworkWriter       = (*Provider)(nil)
-	_ vp.StorageProvider     = (*Provider)(nil)
-	_ vp.DeviceManager       = (*Provider)(nil)
-	_ vp.GuestAgentProvider  = (*Provider)(nil)
-	_ vp.SnapshotManager     = (*Provider)(nil)
-	_ vp.DiskResizer         = (*Provider)(nil)
-	_ vp.TemplateManager     = (*Provider)(nil)
-	_ vp.ResourceController  = (*Provider)(nil)
-	_ vp.DiskQoSManager      = (*Provider)(nil)
-	_ vp.StorageMigrator     = (*Provider)(nil)
-	_ vp.DiskImporter        = (*Provider)(nil)
+	_ vp.ConsoleProvider    = (*Provider)(nil)
+	_ vp.NetworkWriter      = (*Provider)(nil)
+	_ vp.StorageProvider    = (*Provider)(nil)
+	_ vp.DeviceManager      = (*Provider)(nil)
+	_ vp.GuestAgentProvider = (*Provider)(nil)
+	_ vp.SnapshotManager    = (*Provider)(nil)
+	_ vp.DiskResizer        = (*Provider)(nil)
+	_ vp.TemplateManager    = (*Provider)(nil)
+	_ vp.ResourceController = (*Provider)(nil)
+	_ vp.DiskQoSManager     = (*Provider)(nil)
+	_ vp.StorageMigrator    = (*Provider)(nil)
+	_ vp.DiskImporter       = (*Provider)(nil)
 )

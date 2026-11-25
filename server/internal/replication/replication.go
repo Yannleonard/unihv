@@ -79,7 +79,7 @@ type Cycle struct {
 type State struct {
 	Policy           Policy    `json:"policy"`
 	Status           Status    `json:"status"`
-	LastSyncAt       time.Time `json:"lastSyncAt,omitempty"`
+	LastSyncAt       time.Time `json:"lastSyncAt,omitzero"`
 	LastDurationMs   int64     `json:"lastDurationMs"`
 	BytesTransferred int64     `json:"bytesTransferred"` // cumulative across cycles
 	ReplicaVMID      string    `json:"replicaVmId,omitempty"`
@@ -189,6 +189,38 @@ func (e *Engine) Upsert(p Policy) State {
 	st := j.policy
 	e.mu.Unlock()
 	return st
+}
+
+// Durable is the last-known per-policy summary read back from the store at boot.
+type Durable struct {
+	Status      Status
+	ReplicaVMID string
+	LastSyncAt  time.Time
+	LastError   string
+}
+
+// Restore registers a policy like Upsert, first seeding its runtime state from the
+// durable summary when the engine does not know the policy yet (i.e. after a
+// restart). Without it a restart forgot the replica: the next cycle created a
+// second replica and never removed the first, the policy showed "no replica", and
+// a failed-over policy could be replicated again. Live state already held by the
+// engine is never overwritten. A persisted transient status ("syncing") comes back
+// as idle: no cycle survives a restart.
+func (e *Engine) Restore(p Policy, d Durable) State {
+	e.mu.Lock()
+	if _, ok := e.jobs[p.ID]; !ok {
+		st := State{Status: StatusIdle, ReplicaVMID: d.ReplicaVMID, LastSyncAt: d.LastSyncAt}
+		switch d.Status {
+		case StatusFailedOver, StatusDegraded:
+			st.Status = d.Status
+		case StatusError:
+			st.Status = d.Status
+			st.LastError = d.LastError
+		}
+		e.jobs[p.ID] = &job{policy: st}
+	}
+	e.mu.Unlock()
+	return e.Upsert(p)
 }
 
 // Remove stops and forgets a policy (durable deletion is the caller's job).

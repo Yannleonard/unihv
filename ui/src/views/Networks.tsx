@@ -11,6 +11,7 @@ import { useSelectedHost } from "../lib/hostStore";
 import { PageHeader } from "../components/PageHeader";
 import { DataTable, type Column } from "../components/DataTable";
 import { LoadingFill } from "../components/Spinner";
+import { QueryError } from "../components/QueryError";
 import { ActionButton } from "../components/ActionButton";
 import { CapabilityGate } from "../components/CapabilityGate";
 import { ConfirmDestructiveDialog } from "../components/ConfirmDestructiveDialog";
@@ -134,16 +135,19 @@ export function Networks() {
         </div>
       </div>
 
+      {query.isError ? <QueryError what="the networks" error={query.error} onRetry={() => query.refetch()} /> : null}
+
       {query.isLoading ? (
         <LoadingFill label="Loading networks…" />
-      ) : (
+      ) : query.isError && !query.data ? null : (
         <DataTable
           columns={columns}
           rows={filtered}
           rowKey={(n) => n.id}
           defaultSortKey="name"
           emptyIcon={<IconNetworks size={40} />}
-          emptyTitle="No networks"
+          emptyTitle={networks.length === 0 ? "No networks" : "No matching networks"}
+          emptyMessage={networks.length === 0 ? undefined : "Try a different search term."}
         />
       )}
 

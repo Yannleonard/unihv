@@ -1,205 +1,203 @@
 // ui/src/components/ConsolePanel.tsx
 //
-// INTEGRATED interactive graphical console — renders a real, live screen (not a
-// connection-info panel) for both Linux (VNC) and Windows (RDP) guests via
-// guacamole-common-js over a same-origin websocket.
+// INTEGRATED interactive graphical console — a real, live screen of the VM.
 //
-// The backend bridges GET /vm/providers/{pid}/vms/{vmId}/console/ws to guacd,
-// which speaks VNC/RDP to the VM. The browser side speaks the Guacamole protocol:
-// a Guacamole.WebSocketTunnel feeds a Guacamole.Client, whose Display element we
-// mount into a container div; Guacamole.Mouse + Guacamole.Keyboard make it
-// interactive (keyboard + mouse → guacd → VM).
+// Two transports, chosen by the server (GET /vm/console/status?providerId=):
+//
+//   native ("rfb")   noVNC over the console/rfb WebSocket: the server bridges the
+//                    socket straight to the VM's VNC display (KVM, Xen). No guacd.
+//   guacd            guacamole-common-js over the console/ws WebSocket, relayed
+//                    to guacd, which speaks VNC/RDP. Used when the hypervisor's
+//                    console is RDP (Hyper-V).
+//
+// When neither can work the server's explanation is shown (for instance: the
+// Hyper-V console needs the guacd proxy, which is not configured).
 //
 // This component is mounted ONLY when the Console tab is active (see
 // VirtualMachineDetail), so no socket opens in the background. It tears the
-// client + listeners down on unmount.
+// session down on unmount.
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import Guacamole, { type Client as GuacClient, type Keyboard as GuacKeyboard, type MouseState as GuacMouseState } from "guacamole-common-js";
 import { ActionButton } from "./ActionButton";
 import { IconRefresh, IconAlert } from "./icons";
+import {
+  consoleStatusUrl,
+  decideConsole,
+  guacConsoleUrl,
+  rfbConsoleUrl,
+  type ConsoleEvents,
+  type ConsoleMode,
+  type ConsoleSession,
+  type ConsoleStatus,
+} from "../lib/console";
 
 interface Props {
   pid: string;
   vmId: string;
 }
 
-// Guacamole.Client.onstatechange numeric states.
-const STATE_IDLE = 0;
-const STATE_CONNECTING = 1;
-const STATE_WAITING = 2;
-const STATE_CONNECTED = 3;
-const STATE_DISCONNECTING = 4;
-const STATE_DISCONNECTED = 5;
-
 type Phase = "connecting" | "connected" | "disconnected" | "error";
 
-// Build the same-origin websocket URL (mirrors Terminal.tsx's ws:// vs wss://
-// selection from location). The session cookie is sent automatically.
-// buildWsUrl returns the tunnel base URL WITHOUT a query string. guacamole-common-js
-// appends "?<connectString>" itself, so the w/h/dpi params are passed via
-// client.connect(buildConnectString(...)) — putting them here too would produce a
-// double "?" and a broken socket.
-function buildWsUrl(pid: string, vmId: string): string {
-  const proto = window.location.protocol === "https:" ? "wss" : "ws";
-  return (
-    `${proto}://${window.location.host}/api/v1/vm/providers/${encodeURIComponent(pid)}` +
-    `/vms/${encodeURIComponent(vmId)}/console/ws`
-  );
-}
-
-// buildConnectString is the query guacamole appends after "?": "w=..&h=..&dpi=96".
-function buildConnectString(w: number, h: number): string {
-  return `w=${w}&h=${h}&dpi=96`;
+// Read how this provider's console is opened. Any failure to read it is an
+// error shown to the user: a console is never opened on a guess.
+async function fetchConsoleStatus(pid: string, signal: AbortSignal): Promise<ConsoleStatus> {
+  const res = await fetch(consoleStatusUrl(pid), {
+    credentials: "include",
+    cache: "no-store",
+    headers: { Accept: "application/json" },
+    signal,
+  });
+  if (!res.ok) {
+    let message = `The console status could not be read (HTTP ${res.status}).`;
+    try {
+      const body = (await res.json()) as { error?: { message?: string }; message?: string };
+      message = body?.error?.message || body?.message || message;
+    } catch {
+      /* keep the generic message */
+    }
+    throw new Error(message);
+  }
+  return (await res.json()) as ConsoleStatus;
 }
 
 export function ConsolePanel({ pid, vmId }: Props) {
   const containerRef = useRef<HTMLDivElement>(null);
   const displayHostRef = useRef<HTMLDivElement>(null);
-  const clientRef = useRef<GuacClient | null>(null);
-  const keyboardRef = useRef<GuacKeyboard | null>(null);
+  const sessionRef = useRef<ConsoleSession | null>(null);
+  const fitRef = useRef(true);
 
   const [phase, setPhase] = useState<Phase>("connecting");
-  const [errorMsg, setErrorMsg] = useState<string>("");
+  const [message, setMessage] = useState<string>("");
+  const [mode, setMode] = useState<ConsoleMode | null>(null);
   const [fullscreen, setFullscreen] = useState(false);
+  const [fit, setFit] = useState(true);
+  const [notice, setNotice] = useState<string>("");
   // Bumping this re-runs the connect effect (Reconnect button).
   const [attempt, setAttempt] = useState(0);
 
   const reconnect = useCallback(() => {
-    setErrorMsg("");
+    setMessage("");
+    setNotice("");
     setPhase("connecting");
     setAttempt((n) => n + 1);
   }, []);
 
+  const disconnect = useCallback(() => {
+    sessionRef.current?.disconnect();
+    sessionRef.current = null;
+    setMessage("Console disconnected.");
+    setPhase("disconnected");
+  }, []);
+
   useEffect(() => {
     const host = displayHostRef.current;
-    const container = containerRef.current;
-    if (!host || !container) return;
+    if (!host) return;
 
+    let cancelled = false;
+    const abort = new AbortController();
     setPhase("connecting");
-    setErrorMsg("");
+    setMessage("");
+    setMode(null);
 
-    const rect = container.getBoundingClientRect();
-    const w = Math.max(640, Math.round(rect.width) || 1024);
-    const h = Math.max(480, Math.round(rect.height) || 768);
-
-    const tunnel = new Guacamole.WebSocketTunnel(buildWsUrl(pid, vmId));
-    const client = new Guacamole.Client(tunnel);
-    clientRef.current = client;
-
-    const display = client.getDisplay();
-    const displayEl = display.getElement();
-    host.appendChild(displayEl);
-
-    // ---- scale the remote display to fit the container without overflow ----
-    const fit = () => {
-      const dw = display.getWidth();
-      const dh = display.getHeight();
-      if (!dw || !dh) return;
-      const cw = host.clientWidth || w;
-      const ch = host.clientHeight || h;
-      const scale = Math.min(cw / dw, ch / dh, 1);
-      display.scale(scale > 0 ? scale : 1);
+    const events: ConsoleEvents = {
+      onConnected: () => {
+        if (cancelled) return;
+        setPhase("connected");
+      },
+      onEnded: (end) => {
+        if (cancelled) return;
+        sessionRef.current = null;
+        setMessage(end.message);
+        setPhase(end.phase);
+      },
     };
-    display.onresize = () => fit();
-
-    // ---- client lifecycle ----
-    client.onstatechange = (state: number) => {
-      switch (state) {
-        case STATE_IDLE:
-        case STATE_CONNECTING:
-        case STATE_WAITING:
-          setPhase("connecting");
-          break;
-        case STATE_CONNECTED:
-          setPhase("connected");
-          fit();
-          break;
-        case STATE_DISCONNECTING:
-        case STATE_DISCONNECTED:
-          setPhase((p) => (p === "error" ? p : "disconnected"));
-          break;
-        default:
-          break;
-      }
-    };
-
-    client.onerror = (status) => {
-      setErrorMsg(status?.message || `Console error (code ${status?.code ?? "?"})`);
+    const fail = (err: unknown, fallback: string) => {
+      if (cancelled || (err as DOMException)?.name === "AbortError") return;
+      setMessage(err instanceof Error && err.message ? err.message : fallback);
       setPhase("error");
+    };
+
+    (async () => {
+      let decision;
       try {
-        client.disconnect();
-      } catch {
-        /* already gone */
+        decision = decideConsole(await fetchConsoleStatus(pid, abort.signal));
+      } catch (err) {
+        fail(err, "The console status could not be read from the server.");
+        return;
       }
-    };
-
-    // ---- interactivity: mouse over the display, keyboard on the document ----
-    const mouse = new Guacamole.Mouse(displayEl);
-    const sendMouse = (state: GuacMouseState) => {
-      // Translate from CSS pixels to the unscaled remote coordinate space.
-      const scale = display.getScale() || 1;
-      client.sendMouseState({
-        ...state,
-        x: state.x / scale,
-        y: state.y / scale,
-      });
-    };
-    mouse.onmousedown = sendMouse;
-    mouse.onmouseup = sendMouse;
-    mouse.onmousemove = sendMouse;
-
-    const keyboard = new Guacamole.Keyboard(document);
-    keyboardRef.current = keyboard;
-    keyboard.onkeydown = (keysym: number) => {
-      client.sendKeyEvent(1, keysym);
-    };
-    keyboard.onkeyup = (keysym: number) => {
-      client.sendKeyEvent(0, keysym);
-    };
-
-    const onWindowResize = () => fit();
-    const ro = new ResizeObserver(() => fit());
-    ro.observe(host);
-    window.addEventListener("resize", onWindowResize);
-
-    try {
-      // guacamole-common-js builds the tunnel URL as `<tunnelURL>?<connectString>`.
-      // Calling connect() with no arg appended the literal "?undefined" to the URL,
-      // producing ".../console/ws?w=..&dpi=96?undefined" — the socket closed at once
-      // and the UI hung on "Opening interactive console". We now pass the params via
-      // the connect string so the URL is exactly ".../console/ws?w=..&h=..&dpi=96".
-      client.connect(buildConnectString(w, h));
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : "Failed to open console socket");
-      setPhase("error");
-    }
+      if (cancelled) return;
+      if (decision.kind === "unavailable") {
+        setMessage(decision.message);
+        setPhase("error");
+        return;
+      }
+      setMode(decision.mode);
+      try {
+        let session: ConsoleSession;
+        if (decision.mode === "rfb") {
+          // Loaded on demand: noVNC is only downloaded when a console is opened.
+          const { startRfbConsole } = await import("../lib/rfbConsole");
+          if (cancelled) return;
+          session = startRfbConsole(host, rfbConsoleUrl(window.location, pid, vmId), fitRef.current, events);
+        } else {
+          const { startGuacConsole } = await import("../lib/guacConsole");
+          if (cancelled) return;
+          session = startGuacConsole(host, guacConsoleUrl(window.location, pid, vmId), fitRef.current, events);
+        }
+        sessionRef.current = session;
+      } catch (err) {
+        fail(err, "Failed to open the console.");
+      }
+    })();
 
     return () => {
-      ro.disconnect();
-      window.removeEventListener("resize", onWindowResize);
-      mouse.onmousedown = null;
-      mouse.onmouseup = null;
-      mouse.onmousemove = null;
-      keyboard.onkeydown = null;
-      keyboard.onkeyup = null;
-      try {
-        keyboard.reset();
-      } catch {
-        /* ignore */
-      }
-      keyboardRef.current = null;
-      try {
-        client.disconnect();
-      } catch {
-        /* ignore */
-      }
-      clientRef.current = null;
-      if (displayEl.parentNode === host) host.removeChild(displayEl);
+      cancelled = true;
+      abort.abort();
+      sessionRef.current?.disconnect();
+      sessionRef.current = null;
     };
     // pid/vmId define the target; attempt forces a manual reconnect.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pid, vmId, attempt]);
+
+  const toggleFit = useCallback(() => {
+    setFit((f) => {
+      const next = !f;
+      fitRef.current = next;
+      sessionRef.current?.setFit(next);
+      return next;
+    });
+  }, []);
+
+  const sendCtrlAltDel = useCallback(() => {
+    sessionRef.current?.sendCtrlAltDel();
+    sessionRef.current?.focus();
+  }, []);
+
+  // Put the local clipboard text on the guest clipboard; the user then pastes
+  // inside the guest. Reading the clipboard needs a secure context + permission.
+  const sendClipboard = useCallback(async () => {
+    const session = sessionRef.current;
+    if (!session?.sendClipboard) return;
+    setNotice("");
+    try {
+      if (!navigator.clipboard?.readText) {
+        throw new Error("no clipboard access");
+      }
+      const text = await navigator.clipboard.readText();
+      if (!text) {
+        setNotice("The clipboard holds no text.");
+        return;
+      }
+      session.sendClipboard(text);
+      setNotice("Clipboard text sent to the VM: paste it inside the guest.");
+    } catch {
+      setNotice("The browser did not allow reading the clipboard (it needs HTTPS or localhost, and your permission).");
+    }
+    session.focus();
+  }, []);
+
+  const connected = phase === "connected";
+  const canSendClipboard = connected && mode === "rfb";
 
   const statusLabel =
     phase === "connecting"
@@ -224,6 +222,7 @@ export function ConsolePanel({ pid, vmId }: Props) {
           Console
           <span
             className="text-xs"
+            role="status"
             style={{
               display: "inline-flex",
               alignItems: "center",
@@ -243,8 +242,45 @@ export function ConsolePanel({ pid, vmId }: Props) {
             />
             {statusLabel}
           </span>
+          {mode ? (
+            <span className="text-xs muted" title="How this console reaches the VM display">
+              {mode === "rfb" ? "VNC (direct)" : "via guacd"}
+            </span>
+          ) : null}
         </span>
-        <div className="row" style={{ gap: "var(--sp-2)" }}>
+        <div className="row" style={{ gap: "var(--sp-2)", flexWrap: "wrap" }}>
+          <ActionButton
+            size="sm"
+            variant="ghost"
+            onClick={sendCtrlAltDel}
+            disabled={!connected}
+            tooltip={connected ? "Send Ctrl+Alt+Del to the VM" : "Available once the console is connected"}
+          >
+            Ctrl+Alt+Del
+          </ActionButton>
+          {mode === "rfb" ? (
+            <ActionButton
+              size="sm"
+              variant="ghost"
+              onClick={sendClipboard}
+              disabled={!canSendClipboard}
+              tooltip={
+                canSendClipboard
+                  ? "Send your clipboard text to the VM clipboard"
+                  : "Available once the console is connected"
+              }
+            >
+              Send clipboard
+            </ActionButton>
+          ) : null}
+          <ActionButton
+            size="sm"
+            variant="ghost"
+            onClick={toggleFit}
+            tooltip={fit ? "Show the VM screen at its real size" : "Scale the VM screen to fit the window"}
+          >
+            {fit ? "Actual size" : "Fit to window"}
+          </ActionButton>
           <ActionButton
             size="sm"
             variant="ghost"
@@ -253,12 +289,24 @@ export function ConsolePanel({ pid, vmId }: Props) {
           >
             {fullscreen ? "Exit fullscreen" : "Fullscreen"}
           </ActionButton>
-          <ActionButton size="sm" variant="ghost" onClick={reconnect} tooltip="Reconnect">
-            <IconRefresh size={14} />
-            Reconnect
-          </ActionButton>
+          {connected ? (
+            <ActionButton size="sm" variant="ghost" onClick={disconnect} tooltip="Close the console session">
+              Disconnect
+            </ActionButton>
+          ) : (
+            <ActionButton size="sm" variant="ghost" onClick={reconnect} tooltip="Reconnect">
+              <IconRefresh size={14} />
+              Reconnect
+            </ActionButton>
+          )}
         </div>
       </div>
+
+      {notice ? (
+        <div className="text-xs muted" role="status" style={{ padding: "var(--sp-2) var(--sp-4)" }}>
+          {notice}
+        </div>
+      ) : null}
 
       <div className="card-body" style={{ padding: 0 }}>
         <div
@@ -279,20 +327,25 @@ export function ConsolePanel({ pid, vmId }: Props) {
                 }
           }
         >
-          {/* The Guacamole display element is appended here. */}
+          {/* The remote screen (noVNC canvas / Guacamole display) is mounted here. */}
           <div
             ref={displayHostRef}
             tabIndex={0}
-            style={{
-              position: "absolute",
-              inset: 0,
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "center",
-              outline: "none",
-              cursor: phase === "connected" ? "none" : "default",
-              overflow: "hidden",
-            }}
+            style={
+              mode === "rfb"
+                ? // noVNC sizes and centres its own screen inside the target.
+                  { position: "absolute", inset: 0, outline: "none", overflow: "hidden" }
+                : {
+                    position: "absolute",
+                    inset: 0,
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "center",
+                    outline: "none",
+                    cursor: connected ? "none" : "default",
+                    overflow: fit ? "hidden" : "auto",
+                  }
+            }
           />
 
           {fullscreen ? (
@@ -306,7 +359,7 @@ export function ConsolePanel({ pid, vmId }: Props) {
             </ActionButton>
           ) : null}
 
-          {phase !== "connected" ? (
+          {!connected ? (
             <div
               style={{
                 position: "absolute",
@@ -327,9 +380,13 @@ export function ConsolePanel({ pid, vmId }: Props) {
                 <span className="text-sm muted">Opening interactive console…</span>
               ) : phase === "error" ? (
                 <>
-                  <span className="row" style={{ gap: "var(--sp-2)", color: "var(--danger, #E5484D)" }}>
+                  <span
+                    className="row"
+                    role="alert"
+                    style={{ gap: "var(--sp-2)", color: "var(--danger, #E5484D)", maxWidth: 720 }}
+                  >
                     <IconAlert size={16} />
-                    <span className="text-sm">{errorMsg || "Console connection failed."}</span>
+                    <span className="text-sm">{message || "Console connection failed."}</span>
                   </span>
                   <ActionButton size="sm" variant="primary" onClick={reconnect}>
                     <IconRefresh size={14} />
@@ -338,7 +395,7 @@ export function ConsolePanel({ pid, vmId }: Props) {
                 </>
               ) : (
                 <>
-                  <span className="text-sm muted">Console disconnected.</span>
+                  <span className="text-sm muted">{message || "Console disconnected."}</span>
                   <ActionButton size="sm" variant="primary" onClick={reconnect}>
                     <IconRefresh size={14} />
                     Reconnect

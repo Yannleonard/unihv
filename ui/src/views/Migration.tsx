@@ -9,7 +9,7 @@
 // A recent-jobs table (GET /v2v/jobs) sits below, polled live.
 
 import { useMemo, useState } from "react";
-import { useVMProviders, useVMs, useV2VJobs } from "../lib/hooks";
+import { useInventory, useVMProviders, useVMs, useV2VJobs } from "../lib/hooks";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "../lib/api";
 import { PageHeader } from "../components/PageHeader";
@@ -20,9 +20,13 @@ import { LoadingFill } from "../components/Spinner";
 import { EmptyState } from "../components/EmptyState";
 import { StatusDot } from "../components/StatusDot";
 import { IconMigrate, IconRefresh, IconCheck, IconAlert } from "../components/icons";
-import { toastError } from "../lib/toast";
+import { toast, toastError } from "../lib/toast";
 import { timeAgo } from "../lib/format";
 import type { V2VPreflightResult, V2VProgress } from "../lib/types";
+import { ProviderOptions, VMRef } from "../components/ProviderName";
+import { QueryError } from "../components/QueryError";
+import { isRealTime } from "../lib/vmNames";
+import { resolveVmById, sortJobsNewestFirst } from "../lib/vmForms";
 
 // Terminal phases: stop polling the single-job query once reached.
 function isTerminal(phase: string): boolean {
@@ -55,6 +59,8 @@ export function Migration() {
   const sourceVms = sourceVmsQ.data ?? [];
 
   const jobsQ = useV2VJobs(true);
+  // The server lists jobs in no particular order: newest first here.
+  const jobs = useMemo(() => sortJobsNewestFirst(jobsQ.data), [jobsQ.data]);
 
   // Poll the active job until terminal.
   const activeJobQ = useQuery<V2VProgress>({
@@ -75,7 +81,9 @@ export function Migration() {
     [sourceProviderId, sourceVmId, targetProviderId, targetName, powerOn],
   );
 
-  const formValid = !!sourceProviderId && !!sourceVmId && !!targetProviderId;
+  const sourceVmName = sourceVms.find((v) => v.id === sourceVmId)?.name;
+
+  const formValid = !!sourceProviderId && !!sourceVmId && !!targetProviderId && targetProviderId !== sourceProviderId;
 
   const runPreflight = async () => {
     if (!formValid) return;
@@ -97,6 +105,7 @@ export function Migration() {
     try {
       const res = await api.v2vMigrate(request);
       setActiveJobId(res.id);
+      toast.success("Migration started", `Job ${res.id}`);
       queryClient.invalidateQueries({ queryKey: ["v2v", "jobs"] });
     } catch (err) {
       toastError("Migration failed", err);
@@ -122,12 +131,12 @@ export function Migration() {
     {
       key: "source",
       header: "Source",
-      cell: (j) => <span className="mono text-xs muted truncate" style={{ maxWidth: 220, display: "inline-block" }}>{j.sourceProviderId ? `${j.sourceProviderId}/${j.sourceVmId ?? ""}` : j.sourceVmId ?? "—"}</span>,
+      cell: (j) => <JobVM vmId={j.sourceVmId} />,
     },
     {
       key: "target",
       header: "Target",
-      cell: (j) => <span className="mono text-xs muted truncate" style={{ maxWidth: 220, display: "inline-block" }}>{j.targetProviderId ? `${j.targetProviderId}/${j.targetVmId ?? ""}` : j.targetVmId ?? "—"}</span>,
+      cell: (j) => <JobVM vmId={j.targetVmId} />,
     },
     {
       key: "phase",
@@ -147,10 +156,16 @@ export function Migration() {
       cell: (j) => <ProgressBar percent={j.percent} color={phaseColor(j.phase)} />,
     },
     {
+      key: "started",
+      header: "Started",
+      sortValue: (j) => (isRealTime(j.startedAt) ? Date.parse(j.startedAt as string) : 0),
+      cell: (j) => <span className="text-xs muted nowrap">{isRealTime(j.startedAt) ? timeAgo(j.startedAt) : "—"}</span>,
+    },
+    {
       key: "updated",
       header: "Updated",
-      sortValue: (j) => j.updatedAt ?? "",
-      cell: (j) => <span className="text-xs muted nowrap">{j.updatedAt ? timeAgo(j.updatedAt) : "—"}</span>,
+      sortValue: (j) => (isRealTime(j.updatedAt) ? Date.parse(j.updatedAt as string) : 0),
+      cell: (j) => <span className="text-xs muted nowrap">{isRealTime(j.updatedAt) ? timeAgo(j.updatedAt) : "—"}</span>,
     },
   ];
 
@@ -172,15 +187,17 @@ export function Migration() {
           <span className="card-title">New migration</span>
         </div>
         <div className="card-body col" style={{ gap: "var(--sp-4)" }}>
+          {providersQ.isError ? (
+            <QueryError what="the hypervisors" error={providersQ.error} onRetry={() => providersQ.refetch()} />
+          ) : null}
+          {sourceProviderId && sourceVmsQ.isError ? (
+            <QueryError what="the VMs of the source hypervisor" error={sourceVmsQ.error} onRetry={() => sourceVmsQ.refetch()} />
+          ) : null}
           <div className="row-wrap" style={{ gap: "var(--sp-4)", alignItems: "flex-start" }}>
             <div style={{ flex: "1 1 240px" }}>
               <SelectField label="Source hypervisor" value={sourceProviderId} onChange={(e) => onSourceProvider(e.target.value)}>
-                <option value="">Select a provider…</option>
-                {providers.map((p) => (
-                  <option key={p.id} value={p.id}>
-                    {p.id} ({p.kind})
-                  </option>
-                ))}
+                <option value="">{providersQ.isLoading ? "Loading…" : "Select a provider…"}</option>
+                <ProviderOptions providers={providers} role="source" />
               </SelectField>
             </div>
             <div style={{ flex: "1 1 240px" }}>
@@ -211,13 +228,7 @@ export function Migration() {
                 }}
               >
                 <option value="">Select a provider…</option>
-                {providers
-                  .filter((p) => p.id !== sourceProviderId)
-                  .map((p) => (
-                    <option key={p.id} value={p.id}>
-                      {p.id} ({p.kind})
-                    </option>
-                  ))}
+                <ProviderOptions providers={providers} role="target" excludeId={sourceProviderId} />
               </SelectField>
             </div>
           </div>
@@ -226,7 +237,8 @@ export function Migration() {
             <div style={{ flex: "1 1 240px" }}>
               <TextField
                 label="Target VM name (optional)"
-                placeholder="Defaults to the source name"
+                placeholder={sourceVmName ? `${sourceVmName}-migrated` : "<source name>-migrated"}
+                hint="Left blank, the new VM takes the source name with “-migrated” appended."
                 value={targetName}
                 onChange={(e) => setTargetName(e.target.value)}
               />
@@ -258,30 +270,40 @@ export function Migration() {
       </div>
 
       {/* ---- active job progress ---- */}
+      {activeJobId && activeJobQ.isError ? (
+        <QueryError what={`migration job ${activeJobId}`} error={activeJobQ.error} onRetry={() => activeJobQ.refetch()} />
+      ) : null}
       {activeJobId && activeJobQ.data ? <ActiveJobCard job={activeJobQ.data} /> : null}
 
       {/* ---- recent jobs ---- */}
       <div className="card">
         <div className="card-header">
           <span className="card-title">Recent jobs</span>
-          <span className="text-xs muted">{(jobsQ.data ?? []).length}</span>
+          {jobsQ.data ? <span className="text-xs muted">{jobs.length}</span> : null}
         </div>
         <div className="card-body" style={{ padding: 0 }}>
+          {jobsQ.isError ? (
+            <div style={{ padding: "var(--sp-3)" }}>
+              <QueryError what="the migration jobs" error={jobsQ.error} onRetry={() => jobsQ.refetch()}>
+                {jobsQ.data ? " Showing the last list that loaded." : null}
+              </QueryError>
+            </div>
+          ) : null}
           {jobsQ.isLoading ? (
             <LoadingFill label="Loading jobs…" />
-          ) : (
+          ) : jobsQ.data ? (
             <DataTable
               columns={jobColumns}
-              rows={jobsQ.data ?? []}
+              rows={jobs}
               rowKey={(j) => j.id}
-              defaultSortKey="updated"
+              defaultSortKey="started"
               defaultSortDir="desc"
               onRowClick={(j) => setActiveJobId(j.id)}
               emptyIcon={<IconMigrate size={32} />}
               emptyTitle="No migration jobs yet"
-              emptyMessage="Run a migration above to see its progress here."
+              emptyMessage="Run a migration above to see its progress here. Jobs are held in memory: the list starts empty after a UniHV server restart."
             />
-          )}
+          ) : null}
         </div>
       </div>
     </div>
@@ -290,7 +312,24 @@ export function Migration() {
 
 /* ============================ building blocks ============================ */
 
+// A job reports only VM ids, never the provider. The VM is named (with its
+// hypervisor) when exactly one inventory VM carries that id; otherwise the raw id
+// is shown rather than a guessed provider.
+function JobVM({ vmId }: { vmId?: string }) {
+  const inventoryQ = useInventory();
+  if (!vmId) return <span className="muted">—</span>;
+  const vm = resolveVmById(inventoryQ.data?.vms, vmId);
+  if (vm) return <VMRef providerId={vm.providerId} vmId={vm.id} />;
+  return (
+    <span className="mono text-xs truncate" style={{ maxWidth: 260, display: "inline-block" }} title={vmId}>
+      {vmId}
+    </span>
+  );
+}
+
 function PreflightResult({ result }: { result: V2VPreflightResult }) {
+  // A passing preflight carries issues: null (not []).
+  const issues = result.issues ?? [];
   return (
     <div className={`banner ${result.ok ? "success" : "warning"}`}>
       <span style={{ color: result.ok ? "var(--success)" : "var(--warning)" }}>
@@ -308,9 +347,9 @@ function PreflightResult({ result }: { result: V2VPreflightResult }) {
             {result.sourceFormat || "?"} → {result.targetFormat || "?"}
           </span>
         </div>
-        {result.issues.length ? (
+        {issues.length ? (
           <ul style={{ margin: 0, paddingLeft: "var(--sp-4)" }}>
-            {result.issues.map((issue, i) => (
+            {issues.map((issue, i) => (
               <li key={i} className="text-sm">
                 {issue}
               </li>
@@ -346,7 +385,14 @@ function ActiveJobCard({ job }: { job: V2VProgress }) {
           </div>
         ) : null}
         {job.phase === "done" ? (
-          <EmptyState icon={<IconCheck size={28} />} title="Migration complete" message={job.targetVmId ? `Imported as ${job.targetVmId}.` : undefined} />
+          <div className="col" style={{ gap: "var(--sp-2)", alignItems: "center" }}>
+            <EmptyState icon={<IconCheck size={28} />} title="Migration complete" />
+            {job.targetVmId ? (
+              <span className="text-sm secondary">
+                Imported as <JobVM vmId={job.targetVmId} />
+              </span>
+            ) : null}
+          </div>
         ) : null}
       </div>
     </div>

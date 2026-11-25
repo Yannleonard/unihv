@@ -12,10 +12,14 @@ interface Props {
 export function EmptyState({ icon, title, message, action }: Props) {
   return (
     <div className="empty">
-      {icon ? <div className="empty-icon">{icon}</div> : null}
+      {icon ? (
+        <div className="empty-icon" aria-hidden>
+          {icon}
+        </div>
+      ) : null}
       <div className="empty-title">{title}</div>
       {message ? <div className="empty-msg">{message}</div> : null}
-      {action ? <div style={{ marginTop: "var(--sp-2)" }}>{action}</div> : null}
+      {action ? <div className="empty-action">{action}</div> : null}
     </div>
   );
 }

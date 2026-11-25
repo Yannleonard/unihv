@@ -96,7 +96,7 @@ func PowerOpCapability(op PowerOp) CapabilityMatrix {
 	switch op {
 	case PowerStart:
 		return CapPowerStart
-	case PowerStop:
+	case PowerStop, PowerOff:
 		return CapPowerStop
 	case PowerReset:
 		return CapPowerReset

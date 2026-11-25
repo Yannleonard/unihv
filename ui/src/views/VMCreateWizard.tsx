@@ -1,12 +1,15 @@
 // ui/src/views/VMCreateWizard.tsx
 //
-// Multi-step "Create VM" wizard (route /vms/new). Steps:
-//   1. Basics    — name, provider, host/cluster, guest OS, firmware
-//   2. Compute   — vCPUs, memory (MB)
-//   3. Storage   — disk size + storage pool + format; optional boot ISO (picked
-//                  from the ISO volumes of a pool)
-//   4. Network   — pick a virtual network
-// then POST a VMSpec to /vm/providers/{pid}/vms and show the returned Task.
+// Multi-step "Create VM" wizard (route /vms/new). Steps (STEPS below):
+//   1. Basics        — name, hypervisor, host/cluster, guest OS, firmware
+//   2. Compute       — vCPUs, memory (MB), optional topology
+//   3. Storage       — disk size + storage pool + format (per hypervisor kind);
+//                      optional boot ISO (picked from the ISO volumes of a pool)
+//   4. Network       — pick a virtual network
+//   5. Security      — vTPM / Secure Boot (where the hypervisor supports them)
+//   6. Customization — cloud-init / sysprep (where the hypervisor supports them)
+// then POST a VMSpec to /vm/providers/{pid}/vms and show the returned Task. A
+// rejected create keeps the form and shows the server's message inline.
 //
 // The provider list comes from useVMCapabilityLookup; only providers advertising
 // "create_vm" are offered. Host/cluster/storage/network choices are loaded live
@@ -14,11 +17,13 @@
 
 import { useEffect, useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQueryClient } from "@tanstack/react-query";
 import { api } from "../lib/api";
 import { useAuth } from "../lib/auth";
 import {
   useVMCapabilityLookup,
+  useVMClusters,
+  useVMHosts,
   useVMStorage,
   useVMNetworks,
   useVMVolumes,
@@ -29,11 +34,25 @@ import { EmptyState } from "../components/EmptyState";
 import { ActionButton } from "../components/ActionButton";
 import { TextField, SelectField } from "../components/Field";
 import { IconVM, IconCheck } from "../components/icons";
-import { toast, toastError } from "../lib/toast";
+import { toast } from "../lib/toast";
 import { formatBytes } from "../lib/format";
-import type { VMHost, VMSpec, VMTask } from "../lib/types";
+import {
+  clusterDisplayName,
+  coerceDiskFormat,
+  createFeaturesForKind,
+  describeError,
+  diskFormatsForKind,
+  errorLine,
+  isUsableDiskPool,
+  kindLabel,
+  pickDefaultPool,
+  taskFailure,
+  type ErrorText,
+} from "../lib/vmNames";
+import type { VMSpec, VMTask } from "../lib/types";
+import { effectiveVcpus } from "../lib/vmForms";
+import { QueryError, UnavailableNotice } from "../components/QueryError";
 
-const FORMAT_OPTIONS = ["qcow2", "raw", "vmdk", "vhdx", "vdi"] as const;
 const STEPS = ["Basics", "Compute", "Storage", "Network", "Security", "Customization"] as const;
 type StepIndex = 0 | 1 | 2 | 3 | 4 | 5;
 
@@ -41,7 +60,7 @@ export function VMCreateWizard() {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const { permissions } = useAuth();
-  const { providers } = useVMCapabilityLookup();
+  const { providers, providerLabel, providerName, capsForProvider } = useVMCapabilityLookup();
 
   // Only providers that can create VMs are eligible targets.
   const eligible = useMemo(() => providers.filter((p) => hasVMCap(p.capabilities, "create_vm")), [providers]);
@@ -98,6 +117,9 @@ export function VMCreateWizard() {
 
   const [submitting, setSubmitting] = useState(false);
   const [task, setTask] = useState<VMTask | null>(null);
+  // The last rejected create (server message + requestId), shown inline until the
+  // next attempt so a failure can never look like "nothing happened".
+  const [submitError, setSubmitError] = useState<ErrorText | null>(null);
 
   // Default the provider to the first eligible one.
   useEffect(() => {
@@ -105,8 +127,15 @@ export function VMCreateWizard() {
   }, [eligible, pid]);
 
   // ---- live provider resources ----
-  const hostsQ = useVMHostsLite(pid);
+  const kind = providers.find((p) => p.id === pid)?.kind;
+  const caps = capsForProvider(pid);
+  const features = createFeaturesForKind(kind);
+  const formats = diskFormatsForKind(kind);
+  const canTemplate = hasVMCap(caps, "templates");
+  const hostsQ = useVMHosts(pid, hasVMCap(caps, "list_hosts"));
   const hosts = hostsQ.data ?? [];
+  const clustersQ = useVMClusters(pid, hasVMCap(caps, "list_clusters") && can(permissions, "vm.cluster.read"));
+  const clusters = clustersQ.data ?? [];
   const storageQ = useVMStorage(pid, !!pid);
   const pools = storageQ.data ?? [];
   const networksQ = useVMNetworks(pid, !!pid);
@@ -114,10 +143,31 @@ export function VMCreateWizard() {
   const isoVolsQ = useVMVolumes(pid, isoPoolId, !!pid && !!isoPoolId);
   const isos = useMemo(() => (isoVolsQ.data ?? []).filter((v) => v.isIso), [isoVolsQ.data]);
 
-  // Default storage pool once pools load.
+  // Default storage pool once pools load: the usable pool with the most free
+  // space — never a full / removable / ISO-only one (e.g. Xen "Removable storage").
+  // An empty selection is kept only when no pool is usable at all.
   useEffect(() => {
-    if (pools.length > 0 && !pools.some((p) => p.id === storageId)) setStorageId(pools[0]!.id);
+    if (pools.length === 0 || pools.some((p) => p.id === storageId)) return;
+    const def = pickDefaultPool(pools);
+    if (def !== storageId) setStorageId(def);
   }, [pools, storageId]);
+  const selectedPool = pools.find((p) => p.id === storageId);
+  const noUsablePool = pools.length > 0 && !pools.some(isUsableDiskPool);
+
+  // Keep the disk format valid for the selected hypervisor kind.
+  useEffect(() => {
+    const next = coerceDiskFormat(kind, diskFormat);
+    if (next !== diskFormat) setDiskFormat(next);
+  }, [kind, diskFormat]);
+
+  // Drop options the selected hypervisor cannot honour (they would be rejected).
+  useEffect(() => {
+    if (!features.tpm && tpm) setTpm(false);
+    if (!features.cloudInit && ciEnabled) setCiEnabled(false);
+    if (!features.sysprep && spEnabled) setSpEnabled(false);
+    if (!features.cpuModel && cpuModel) setCpuModel("");
+    if (!canTemplate && isTemplate) setIsTemplate(false);
+  }, [canTemplate, isTemplate, features.tpm, features.cloudInit, features.sysprep, features.cpuModel, tpm, ciEnabled, spEnabled, cpuModel]);
 
   const canCreate = can(permissions, "vm.create");
 
@@ -141,6 +191,8 @@ export function VMCreateWizard() {
   const step1Ok = cpuTopo
     ? topoOk && Number.isFinite(memNum) && memNum > 0
     : Number.isInteger(vcpusNum) && vcpusNum > 0 && Number.isFinite(memNum) && memNum > 0;
+  const diskTooBig =
+    !!selectedPool && selectedPool.freeGb !== undefined && Number.isFinite(diskNum) && diskNum > selectedPool.freeGb;
   const step2Ok = Number.isFinite(diskNum) && diskNum > 0;
   const step3Ok = networks.length === 0 || !!networkId;
   const step4Ok = true; // Security toggles are always optional.
@@ -156,11 +208,16 @@ export function VMCreateWizard() {
 
   const submit = async () => {
     if (!step0Ok || !step1Ok || !step2Ok) return;
+    // With an explicit topology the flat vCPU field is hidden: the count sent MUST
+    // be sockets × cores × threads (Hyper-V rejects a mismatch; Xen would silently
+    // use the stale flat value).
+    const vcpusToSend = effectiveVcpus(cpuTopo, vcpusNum, sNum, cNum, tNum);
+    if (vcpusToSend === undefined) return;
     const spec: VMSpec = {
       name: name.trim(),
       hostId: hostId.trim() || undefined,
       clusterId: clusterId.trim() || undefined,
-      vcpus: vcpusNum,
+      vcpus: vcpusToSend,
       memoryMb: memNum,
       guestOs: guestOs.trim() || undefined,
       firmware,
@@ -177,8 +234,8 @@ export function VMCreateWizard() {
       secureBoot: secureBoot || undefined,
       isTemplate: isTemplate || undefined,
     };
-    // CPU topology + model (Lot 4A): when enabled, send the explicit topology; the
-    // backend sets <vcpu> = sockets*cores*threads. Empty model => host-passthrough.
+    // CPU topology + model (Lot 4A): when enabled, send the explicit topology next
+    // to the matching vcpus count. Empty model => hypervisor default.
     if (cpuTopo && topoOk) {
       spec.cpu = {
         sockets: sNum,
@@ -210,14 +267,23 @@ export function VMCreateWizard() {
       };
     }
     setSubmitting(true);
+    setSubmitError(null);
     try {
       const t = await api.vmCreate(pid, spec);
+      // A 2xx can still carry a failed hypervisor task — that is not a success.
+      const failure = taskFailure(t);
+      if (failure) {
+        setSubmitError({ message: failure });
+        toast.error("Create failed", failure);
+        return;
+      }
       setTask(t ?? { id: "" });
       toast.success("VM creation requested", name.trim());
       queryClient.invalidateQueries({ queryKey: ["inventory"] });
       queryClient.invalidateQueries({ queryKey: ["vms", pid] });
     } catch (err) {
-      toastError("Create failed", err);
+      setSubmitError(describeError(err));
+      toast.error("Create failed", errorLine(err));
     } finally {
       setSubmitting(false);
     }
@@ -258,11 +324,20 @@ export function VMCreateWizard() {
         <div className="card card-pad col" style={{ gap: "var(--sp-4)" }}>
           <div className="row" style={{ gap: "var(--sp-2)", color: "var(--success)", fontWeight: 600 }}>
             <IconCheck size={18} />
-            VM creation requested
+            {task.state === "succeeded" ? "VM created" : "VM creation requested"}
           </div>
           <div className="text-sm secondary">
-            <strong className="mono">{name.trim()}</strong> is being created on <span className="mono">{pid}</span>. The
-            hypervisor is processing the task below; the VM will appear in the list once provisioning completes.
+            {task.state === "succeeded" ? (
+              <>
+                <strong className="mono">{name.trim()}</strong> was created on <strong>{providerLabel(pid)}</strong>. The
+                hypervisor reported the task below as succeeded.
+              </>
+            ) : (
+              <>
+                <strong className="mono">{name.trim()}</strong> is being created on <strong>{providerLabel(pid)}</strong>.
+                The hypervisor is processing the task below; the VM appears in the list once provisioning completes.
+              </>
+            )}
           </div>
           <dl className="dl">
             <dt>Task ID</dt>
@@ -288,8 +363,16 @@ export function VMCreateWizard() {
               </>
             ) : null}
           </dl>
-          <div className="row">
-            <ActionButton variant="primary" onClick={() => navigate("/vms")}>
+          <div className="row" style={{ gap: "var(--sp-2)" }}>
+            {task.entityId ? (
+              <ActionButton
+                variant="primary"
+                onClick={() => navigate(`/vms/${encodeURIComponent(pid)}/${encodeURIComponent(task.entityId as string)}`)}
+              >
+                Open the new VM
+              </ActionButton>
+            ) : null}
+            <ActionButton variant={task.entityId ? "ghost" : "primary"} onClick={() => navigate("/vms")}>
               Go to virtual machines
             </ActionButton>
           </div>
@@ -307,7 +390,7 @@ export function VMCreateWizard() {
             Create virtual machine
           </span>
         }
-        subtitle="Provision a new guest on a hypervisor in four steps."
+        subtitle={`Provision a new guest on a hypervisor in ${STEPS.length} steps.`}
         actions={
           <ActionButton variant="ghost" onClick={() => navigate("/vms")}>
             Cancel
@@ -346,11 +429,13 @@ export function VMCreateWizard() {
           <div className="col" style={{ gap: "var(--sp-3)" }}>
             <TextField label="Name" autoFocus value={name} onChange={(e) => setName(e.target.value)} placeholder="my-vm" />
             <SelectField
-              label="Hypervisor provider"
+              label="Hypervisor"
               value={pid}
               onChange={(e) => {
                 setPid(e.target.value);
                 setHostId("");
+                setClusterId("");
+                setSubmitError(null);
                 setStorageId("");
                 setNetworkId("");
                 setIsoPoolId("");
@@ -359,27 +444,52 @@ export function VMCreateWizard() {
             >
               {eligible.map((p) => (
                 <option key={p.id} value={p.id}>
-                  {p.id} ({p.kind})
+                  {providerLabel(p.id)}
                 </option>
               ))}
             </SelectField>
             <div className="row-wrap" style={{ gap: "var(--sp-3)" }}>
-              <SelectField label="Host (optional)" value={hostId} onChange={(e) => setHostId(e.target.value)}>
-                <option value="">Auto / any host</option>
+              <SelectField
+                label="Host (optional)"
+                value={hostId}
+                disabled={hostsQ.isLoading}
+                onChange={(e) => setHostId(e.target.value)}
+              >
+                <option value="">{hostsQ.isLoading ? "Loading hosts…" : "Auto / any host"}</option>
                 {hosts.map((h) => (
                   <option key={h.id} value={h.id}>
                     {h.name || h.id}
                   </option>
                 ))}
               </SelectField>
-              <TextField
-                label="Cluster ID (optional)"
-                mono
-                value={clusterId}
-                onChange={(e) => setClusterId(e.target.value)}
-                placeholder="leave blank for standalone"
-              />
+              {clustersQ.unavailableReason ? null : (
+                <SelectField
+                  label="Cluster (optional)"
+                  value={clusterId}
+                  disabled={clustersQ.isLoading}
+                  onChange={(e) => setClusterId(e.target.value)}
+                >
+                  <option value="">{clustersQ.isLoading ? "Loading clusters…" : "None / hypervisor default"}</option>
+                  {clusters.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {clusterDisplayName(c, (hid) => hosts.find((h) => h.id === hid)?.name || hid)}
+                    </option>
+                  ))}
+                </SelectField>
+              )}
             </div>
+            {hostsQ.isError ? (
+              <QueryError what="the hosts of this hypervisor" error={hostsQ.error} onRetry={() => hostsQ.refetch()}>
+                {" The VM can still be created with automatic host placement."}
+              </QueryError>
+            ) : null}
+            {clustersQ.unavailableReason ? (
+              <UnavailableNotice reason={`Clusters: ${clustersQ.unavailableReason}`} />
+            ) : clustersQ.isError ? (
+              <QueryError what="the clusters of this hypervisor" error={clustersQ.error} onRetry={() => clustersQ.refetch()}>
+                {" The VM can still be created without choosing a cluster."}
+              </QueryError>
+            ) : null}
             <div className="row-wrap" style={{ gap: "var(--sp-3)" }}>
               <TextField label="Guest OS (optional)" value={guestOs} onChange={(e) => setGuestOs(e.target.value)} placeholder="ubuntu64Guest" />
               <SelectField label="Firmware" value={firmware} onChange={(e) => setFirmware(e.target.value as "bios" | "uefi")}>
@@ -420,14 +530,16 @@ export function VMCreateWizard() {
                   <TextField label="Cores / socket" type="number" min={1} value={cpuCores} onChange={(e) => setCpuCores(e.target.value)} style={{ maxWidth: 150 }} />
                   <TextField label="Threads / core" type="number" min={1} value={cpuThreads} onChange={(e) => setCpuThreads(e.target.value)} style={{ maxWidth: 150 }} />
                 </div>
-                <SelectField label="CPU model" value={cpuModel} onChange={(e) => setCpuModel(e.target.value)} style={{ maxWidth: 280 }}>
-                  <option value="">host-passthrough (default — best performance)</option>
-                  <option value="host-model">host-model (migratable within identical CPUs)</option>
-                  <option value="Skylake-Server">Skylake-Server</option>
-                  <option value="Cascadelake-Server">Cascadelake-Server</option>
-                  <option value="EPYC">EPYC</option>
-                  <option value="Westmere">Westmere (broad compatibility)</option>
-                </SelectField>
+                {features.cpuModel ? (
+                  <SelectField label="CPU model" value={cpuModel} onChange={(e) => setCpuModel(e.target.value)} style={{ maxWidth: 280 }}>
+                    <option value="">host-passthrough (default — best performance)</option>
+                    <option value="host-model">host-model (migratable within identical CPUs)</option>
+                    <option value="Skylake-Server">Skylake-Server</option>
+                    <option value="Cascadelake-Server">Cascadelake-Server</option>
+                    <option value="EPYC">EPYC</option>
+                    <option value="Westmere">Westmere (broad compatibility)</option>
+                  </SelectField>
+                ) : null}
                 <span className="text-xs muted">
                   {topoOk ? `Total: ${topoTotal} vCPU${topoTotal === 1 ? "" : "s"}` : "Enter positive whole numbers for sockets, cores and threads."}
                 </span>
@@ -446,9 +558,9 @@ export function VMCreateWizard() {
 
             <div style={{ borderTop: "1px solid var(--border)", margin: "var(--sp-1) 0" }} />
 
-            {/* Mark as template (Lot 4A) */}
-            <label className="checkbox-row">
-              <input type="checkbox" checked={isTemplate} onChange={(e) => setIsTemplate(e.target.checked)} />
+            {/* Mark as template (Lot 4A) — only where the hypervisor supports templates */}
+            <label className="checkbox-row" style={canTemplate ? undefined : { opacity: 0.6, cursor: "not-allowed" }} title={canTemplate ? undefined : "This hypervisor does not support VM templates"}>
+              <input type="checkbox" checked={isTemplate} disabled={!canTemplate} onChange={(e) => setIsTemplate(e.target.checked)} />
               <span className="col" style={{ gap: 2 }}>
                 <span>Mark as template</span>
                 <span className="text-xs muted">Create this VM as a golden-image template — a source to deploy (clone) new VMs from, not run as-is.</span>
@@ -468,23 +580,50 @@ export function VMCreateWizard() {
                 onChange={(e) => setDiskGb(e.target.value)}
                 style={{ maxWidth: 160 }}
               />
-              <SelectField label="Format" value={diskFormat} onChange={(e) => setDiskFormat(e.target.value)}>
-                {FORMAT_OPTIONS.map((f) => (
-                  <option key={f} value={f}>
-                    {f}
-                  </option>
-                ))}
-              </SelectField>
+              {formats.length > 0 ? (
+                <SelectField label="Format" value={diskFormat} onChange={(e) => setDiskFormat(e.target.value)}>
+                  {formats.map((f) => (
+                    <option key={f} value={f}>
+                      {f}
+                    </option>
+                  ))}
+                </SelectField>
+              ) : null}
               <SelectField label="Storage pool" value={storageId} onChange={(e) => setStorageId(e.target.value)}>
-                {pools.length === 0 ? <option value="">No pools reported</option> : null}
+                {pools.length === 0 ? (
+                  <option value="">{storageQ.isLoading ? "Loading pools…" : "No pools reported"}</option>
+                ) : !storageId ? (
+                  <option value="">Select a pool…</option>
+                ) : null}
                 {pools.map((p) => (
-                  <option key={p.id} value={p.id}>
+                  <option key={p.id} value={p.id} disabled={!isUsableDiskPool(p)}>
                     {p.name}
-                    {p.freeGb !== undefined ? ` — ${formatBytes(p.freeGb * 1024 ** 3, 0)} free` : ""}
+                    {p.freeGb !== undefined ? ` — ${formatBytes(Math.max(0, p.freeGb) * 1024 ** 3, 0)} free` : ""}
+                    {!isUsableDiskPool(p) ? " (not usable for disks)" : ""}
                   </option>
                 ))}
               </SelectField>
             </div>
+            {storageQ.isError ? (
+              <QueryError what="the storage pools" error={storageQ.error} onRetry={() => storageQ.refetch()}>
+                {pools.length === 0 ? " No pool can be selected until they load." : null}
+              </QueryError>
+            ) : noUsablePool ? (
+              <div className="banner warning" role="status">
+                <span>
+                  None of the storage pools of this hypervisor has free space for a new disk. Free up or add storage
+                  before creating the VM.
+                </span>
+              </div>
+            ) : diskTooBig ? (
+              <div className="banner warning" role="status">
+                <span>
+                  The disk ({diskNum} GB) is larger than the free space of “{selectedPool!.name}” (
+                  {formatBytes(Math.max(0, selectedPool!.freeGb ?? 0) * 1024 ** 3, 0)}). The hypervisor may reject it
+                  or thin-provision it.
+                </span>
+              </div>
+            ) : null}
 
             <div style={{ borderTop: "1px solid var(--border)", margin: "var(--sp-1) 0" }} />
 
@@ -513,7 +652,17 @@ export function VMCreateWizard() {
                 onChange={(e) => setBootIso(e.target.value)}
                 disabled={!isoPoolId}
               >
-                <option value="">{!isoPoolId ? "Select a pool first" : isos.length === 0 ? "No ISOs in this pool" : "None"}</option>
+                <option value="">
+                  {!isoPoolId
+                    ? "Select a pool first"
+                    : isoVolsQ.isLoading
+                      ? "Loading…"
+                      : isoVolsQ.isError
+                        ? "Unavailable"
+                        : isos.length === 0
+                          ? "No ISOs in this pool"
+                          : "None"}
+                </option>
                 {isos.map((v) => (
                   <option key={v.id} value={v.path || v.id}>
                     {v.name}
@@ -521,6 +670,15 @@ export function VMCreateWizard() {
                 ))}
               </SelectField>
             </div>
+            {isoPoolId && isoVolsQ.isError ? (
+              <div className="banner warning" role="status">
+                <span>
+                  {describeError(isoVolsQ.error).status === 405
+                    ? `${providerName(pid)} does not expose the contents of this pool, so no ISO can be picked from it.`
+                    : `Could not list the ISOs of this pool: ${errorLine(isoVolsQ.error)}`}
+                </span>
+              </div>
+            ) : null}
             <span className="text-xs muted">
               Attach an ISO from the storage library to boot an installer. Upload ISOs on the VM Storage page.
             </span>
@@ -531,6 +689,10 @@ export function VMCreateWizard() {
           <div className="col" style={{ gap: "var(--sp-3)" }}>
             {networksQ.isLoading ? (
               <span className="text-sm muted">Loading networks…</span>
+            ) : networksQ.isError && networks.length === 0 ? (
+              <QueryError what="the networks" error={networksQ.error} onRetry={() => networksQ.refetch()}>
+                {" If you continue, the VM is created without a network adapter."}
+              </QueryError>
             ) : networks.length === 0 ? (
               <div className="banner" role="status">
                 This provider reports no virtual networks. The VM will be created without a NIC; you can attach one later, or
@@ -555,18 +717,22 @@ export function VMCreateWizard() {
             <span className="text-sm secondary">
               Security firmware for the guest. Windows 11 requires <strong>both</strong> a TPM 2.0 and UEFI Secure Boot.
             </span>
-            <label className="row" style={{ gap: "var(--sp-2)", alignItems: "flex-start", cursor: "pointer" }}>
-              <input type="checkbox" checked={tpm} onChange={(e) => setTpm(e.target.checked)} />
+            <label className="row" style={{ gap: "var(--sp-2)", alignItems: "flex-start", cursor: features.tpm ? "pointer" : "not-allowed" }}>
+              <input type="checkbox" checked={tpm} disabled={!features.tpm} onChange={(e) => setTpm(e.target.checked)} />
               <span className="col" style={{ gap: 2 }}>
                 <span style={{ fontWeight: 600 }}>TPM 2.0 (required for Windows 11)</span>
-                <span className="text-xs muted">Adds an emulated TPM 2.0 device (vTPM, swtpm-backed) for measured boot and BitLocker.</span>
+                <span className="text-xs muted">
+                  {features.tpm
+                    ? "Adds an emulated TPM 2.0 device (vTPM, swtpm-backed) for measured boot and BitLocker."
+                    : `Not available: UniHV cannot create a virtual TPM on ${kindLabel(kind)} hypervisors.`}
+                </span>
               </span>
             </label>
             <label className="row" style={{ gap: "var(--sp-2)", alignItems: "flex-start", cursor: "pointer" }}>
               <input type="checkbox" checked={secureBoot} onChange={(e) => setSecureBoot(e.target.checked)} />
               <span className="col" style={{ gap: 2 }}>
                 <span style={{ fontWeight: 600 }}>Secure Boot (UEFI)</span>
-                <span className="text-xs muted">Boots signed firmware only (OVMF with Microsoft keys + SMM). Forces UEFI firmware.</span>
+                <span className="text-xs muted">Boots signed firmware only. Forces UEFI firmware.</span>
               </span>
             </label>
             {secureBoot && firmware !== "uefi" ? (
@@ -581,7 +747,16 @@ export function VMCreateWizard() {
           </div>
         ) : null}
 
-        {step === 5 ? (
+        {step === 5 && !features.cloudInit && !features.sysprep ? (
+          <div className="banner info" role="status">
+            <span>
+              Guest customization (cloud-init / Windows sysprep) is only applied on KVM hypervisors. It is not available
+              on {providerLabel(pid)}; the VM will be created without it.
+            </span>
+          </div>
+        ) : null}
+
+        {step === 5 && (features.cloudInit || features.sysprep) ? (
           <div className="col" style={{ gap: "var(--sp-3)" }}>
             <label className="row" style={{ gap: "var(--sp-2)", alignItems: "flex-start", cursor: "pointer" }}>
               <input type="checkbox" checked={ciEnabled} onChange={(e) => setCiEnabled(e.target.checked)} />
@@ -673,13 +848,30 @@ export function VMCreateWizard() {
           </div>
         ) : null}
 
+        {submitError ? (
+          <div className="banner danger" role="alert">
+            <span>
+              <strong>The VM was not created.</strong> {submitError.message}
+              {submitError.status || submitError.requestId ? (
+                <span className="text-xs muted">
+                  {" "}
+                  ({[submitError.status ? `HTTP ${submitError.status}` : "", submitError.requestId ? `request ${submitError.requestId}` : ""]
+                    .filter(Boolean)
+                    .join(" · ")}
+                  )
+                </span>
+              ) : null}
+            </span>
+          </div>
+        ) : null}
+
         {/* Navigation */}
         <div className="row">
           <ActionButton variant="ghost" disabled={step === 0 || submitting} onClick={() => setStep((s) => (s - 1) as StepIndex)}>
             Back
           </ActionButton>
           <span className="spacer" />
-          {step < 5 ? (
+          {step < STEPS.length - 1 ? (
             <ActionButton
               variant="primary"
               disabled={!stepValid}
@@ -692,7 +884,7 @@ export function VMCreateWizard() {
             <ActionButton
               variant="primary"
               loading={submitting}
-              disabled={!step0Ok || !step1Ok || !step2Ok || !step3Ok}
+              disabled={submitting || !step0Ok || !step1Ok || !step2Ok || !step3Ok}
               onClick={submit}
             >
               Create VM
@@ -702,15 +894,4 @@ export function VMCreateWizard() {
       </div>
     </div>
   );
-}
-
-// useVMHostsLite loads a provider's hosts for the wizard's host picker. Inlined
-// here (rather than added to hooks.ts) since it is only used by the wizard.
-function useVMHostsLite(pid: string) {
-  return useQuery<VMHost[]>({
-    queryKey: ["vm", "hosts", pid],
-    queryFn: () => api.vmHosts(pid),
-    enabled: !!pid,
-    staleTime: 30_000,
-  });
 }

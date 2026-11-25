@@ -61,6 +61,9 @@ import type {
   HelmRollbackRequest,
   LoginResponse,
   MeResponse,
+  TotpVerifyResponse,
+  RoleBindingRecord,
+  SessionUser,
   CatalogInput,
   ProviderInfo,
   ProviderTestResult,
@@ -69,6 +72,7 @@ import type {
   RegistryInput,
   RegistryTestResult,
   RemoteCatalog,
+  RemoteTemplate,
   RestoreBackupRequest,
   RoleRecord,
   SettingsPatch,
@@ -128,6 +132,8 @@ import type {
   VMNetworkCreateRequest,
   Volume,
   VolumeCreateRequest,
+  Listing,
+  LogsResponse,
   ConsoleEndpoint,
   VMPowerOp,
   V2VRequest,
@@ -186,6 +192,28 @@ export function getCsrfToken(): string {
 
 const MUTATING = new Set(["POST", "PUT", "PATCH", "DELETE"]);
 
+// --- mutation listeners ---
+// Every successful mutating request is audited server-side, i.e. it produces a
+// row of the Recent Tasks bar. Listeners (that bar) are told so they can refresh
+// right away instead of waiting for their next poll.
+const mutationListeners = new Set<() => void>();
+/** Subscribe to "a mutating request just succeeded". Returns the unsubscribe. */
+export function onMutation(cb: () => void): () => void {
+  mutationListeners.add(cb);
+  return () => {
+    mutationListeners.delete(cb);
+  };
+}
+function notifyMutation(): void {
+  for (const cb of Array.from(mutationListeners)) {
+    try {
+      cb();
+    } catch {
+      /* a listener must never break a request */
+    }
+  }
+}
+
 function isAuthRoute(): boolean {
   const p = window.location.pathname;
   return p.startsWith("/login") || p.startsWith("/bootstrap") || p.startsWith("/totp");
@@ -206,7 +234,12 @@ interface RequestOpts {
   // override Accept (e.g. text/plain for raw logs)
   accept?: string;
   rawText?: boolean;
+  // out-param: filled with selected response headers of a successful response.
+  meta?: { unavailableReason?: string };
 }
+
+// Response header set on list reads the provider cannot serve (the body is []).
+export const UNAVAILABLE_HEADER = "X-UniHV-Unavailable";
 
 async function request<T>(path: string, opts: RequestOpts = {}): Promise<T> {
   const method = (opts.method || "GET").toUpperCase();
@@ -239,6 +272,8 @@ async function request<T>(path: string, opts: RequestOpts = {}): Promise<T> {
     throw new ApiError(0, "network_error", "Network request failed.", "");
   }
 
+  if (res.ok && MUTATING.has(method)) notifyMutation();
+
   // 204 No Content
   if (res.status === 204) {
     return undefined as unknown as T;
@@ -247,6 +282,10 @@ async function request<T>(path: string, opts: RequestOpts = {}): Promise<T> {
   const contentType = res.headers.get("content-type") || "";
 
   if (res.ok) {
+    if (opts.meta) {
+      const reason = (res.headers.get(UNAVAILABLE_HEADER) || "").trim();
+      if (reason) opts.meta.unavailableReason = reason;
+    }
     if (opts.rawText || (!contentType.includes("application/json"))) {
       return (await res.text()) as unknown as T;
     }
@@ -292,6 +331,38 @@ const put = <T>(p: string, body?: unknown, o?: RequestOpts) =>
   request<T>(p, { ...o, method: "PUT", body });
 const del = <T>(p: string, o?: RequestOpts) => request<T>(p, { ...o, method: "DELETE" });
 
+// Hypervisor mutations answer 2xx with a Task. A task that already FAILED (or was
+// cancelled) is a failed mutation: raise it as an ApiError (code "task_failed",
+// status 0) so every caller's error path reports it instead of a false success.
+function rejectFailedTask<T>(t: T): T {
+  const task = t as unknown as VMTask | undefined | null;
+  if (task && typeof task === "object") {
+    const state = String(task.state ?? "").toLowerCase();
+    if (state === "failed" || state === "error" || state === "cancelled") {
+      throw new ApiError(0, "task_failed", task.error || task.message || `The hypervisor task ${state}.`, "");
+    }
+  }
+  return t;
+}
+// A list read that may be answered "200 [] + X-UniHV-Unavailable: <reason>".
+// Returns the rows together with that reason so a view can say WHY the list is
+// empty instead of showing a bare empty table.
+async function getListing<T>(p: string): Promise<Listing<T>> {
+  const meta: { unavailableReason?: string } = {};
+  const body = await request<T[] | null>(p, { method: "GET", meta });
+  return toListing(body, meta.unavailableReason);
+}
+
+/** Normalize a list body + unavailable reason into a Listing (pure). */
+export function toListing<T>(body: T[] | null | undefined, reason?: string | null): Listing<T> {
+  const items = Array.isArray(body) ? body : [];
+  const r = (reason ?? "").trim();
+  return r ? { items, unavailableReason: r } : { items };
+}
+
+const postTask = (p: string, body?: unknown) => post<VMTask>(p, body).then(rejectFailedTask);
+const delTask = (p: string) => del<VMTask>(p).then(rejectFailedTask);
+
 function qs(params: Record<string, unknown>): string {
   const u = new URLSearchParams();
   for (const [k, v] of Object.entries(params)) {
@@ -302,8 +373,12 @@ function qs(params: Record<string, unknown>): string {
   return s ? `?${s}` : "";
 }
 
-// Workload ids may contain '/', encode the final path segment.
-const encId = (id: string) => encodeURIComponent(id);
+// Workload ids may contain '/', encode the final path segment. A literal ':' is
+// kept as-is: it is legal in a path segment (RFC 3986 pchar) and the backend
+// router matches the raw segment, so "OpaqueRef%3A…" (every Xen object id) was
+// answered 404 while "OpaqueRef:…" resolves.
+export const encodePathSegment = (id: string) => encodeURIComponent(id).replace(/%3A/gi, ":");
+const encId = encodePathSegment;
 
 // Parse a "filename=..." out of a Content-Disposition header (best effort).
 function filenameFromDisposition(header: string | null, fallback: string): string {
@@ -445,12 +520,16 @@ export const api = {
     post<LoginResponse>("/auth/ldap/login", body, { noAuthRedirect: true }),
   logout: () => post<void>("/auth/logout"),
   me: (o?: RequestOpts) => get<MeResponse>("/auth/me", o),
-  totpVerify: (code: string) => post<MeResponse>("/auth/totp/verify", { code }, { noAuthRedirect: true }),
+  totpVerify: (code: string) => post<TotpVerifyResponse>("/auth/totp/verify", { code }, { noAuthRedirect: true }),
   totpEnroll: () => post<TotpEnrollResponse>("/auth/totp/enroll"),
-  totpConfirm: (code: string) => post<TotpConfirmResponse>("/auth/totp/confirm", { code }),
-  totpDisable: (password: string) => post<void>("/auth/totp/disable", { password }),
+  // The three calls below answer 401 for a WRONG code / password on a perfectly
+  // valid session: never bounce the user to /login for it (noAuthRedirect) — the
+  // view shows the server message instead.
+  totpConfirm: (code: string) =>
+    post<TotpConfirmResponse>("/auth/totp/confirm", { code }, { noAuthRedirect: true }),
+  totpDisable: (password: string) => post<void>("/auth/totp/disable", { password }, { noAuthRedirect: true }),
   changePassword: (currentPassword: string, newPassword: string) =>
-    post<void>("/auth/password", { currentPassword, newPassword }),
+    post<void>("/auth/password", { currentPassword, newPassword }, { noAuthRedirect: true }),
 
   /* ---- enterprise SSO: enabled providers for the login screen (PUBLIC) ---- */
   // Lists ENABLED external providers ({id,name,kind}) so the login page can
@@ -499,10 +578,8 @@ export const api = {
     id: string,
     params: { tail?: number; since?: string; timestamps?: boolean; container?: string } = {},
   ) =>
-    get<string>(`/hosts/${encId(hostId)}/workloads/${encId(id)}/logs${qs({ ...params, follow: false })}`, {
-      accept: "text/plain",
-      rawText: true,
-    }),
+    // The server always answers JSON: {"lines":[{stream,line,ts?}]}.
+    get<LogsResponse>(`/hosts/${encId(hostId)}/workloads/${encId(id)}/logs${qs({ ...params, follow: false })}`),
   statsOnce: (hostId: string, id: string) =>
     get<StatSample>(`/hosts/${encId(hostId)}/workloads/${encId(id)}/stats`),
 
@@ -552,7 +629,7 @@ export const api = {
   catalogUpdate: (id: string, body: CatalogInput) => put<RemoteCatalog>(`/catalogs/${encId(id)}`, body),
   catalogDelete: (id: string) => del<void>(`/catalogs/${encId(id)}`),
   catalogRefresh: (id: string) => post<RemoteCatalog>(`/catalogs/${encId(id)}/refresh`),
-  catalogTemplates: (id: string) => get<Template[]>(`/catalogs/${encId(id)}/templates`),
+  catalogTemplates: (id: string) => get<RemoteTemplate[]>(`/catalogs/${encId(id)}/templates`),
 
   /* ---- enterprise SSO config: auth providers (admin, superuser) ---- */
   // CRUD over LDAP/OIDC providers. Secrets are sealed server-side on write and
@@ -699,7 +776,8 @@ export const api = {
     del<ActionResult | void>(`/hosts/${encId(hostId)}/helm/repos/${encId(name)}`),
   // Chart search across cached repo indexes (empty q lists every chart's latest).
   helmCharts: (hostId: string, q?: string) =>
-    get<HelmChart[]>(`/hosts/${encId(hostId)}/helm/charts${qs({ q })}`),
+    // The server answers JSON null (not []) when nothing matches.
+    get<HelmChart[] | null>(`/hosts/${encId(hostId)}/helm/charts${qs({ q })}`).then((r) => r ?? []),
   // Releases: list (all namespaces) + install. install returns the new release.
   helmReleases: (hostId: string) => get<HelmRelease[]>(`/hosts/${encId(hostId)}/helm/releases`),
   helmInstall: (hostId: string, body: HelmInstallRequest) =>
@@ -723,12 +801,12 @@ export const api = {
   /* ---- rbac: users ---- */
   users: () => get<UserRecord[]>("/users"),
   userCreate: (body: { username: string; password: string; email?: string; mustChangePassword?: boolean }) =>
-    post<UserRecord>("/users", body),
+    post<SessionUser>("/users", body),
   userUpdate: (id: string, body: { email?: string; isActive?: boolean }) =>
-    patch<UserRecord>(`/users/${encId(id)}`, body),
+    patch<SessionUser>(`/users/${encId(id)}`, body),
   userDelete: (id: string) => del<void>(`/users/${encId(id)}`),
-  userAddRole: (id: string, body: { roleId: string; scopeType: string; scopeId: string | null }) =>
-    post<UserRecord>(`/users/${encId(id)}/roles`, body),
+  userAddRole: (id: string, body: { roleId: string; scopeType: string; scopeId?: string }) =>
+    post<RoleBindingRecord>(`/users/${encId(id)}/roles`, body),
   userRemoveRole: (id: string, bindingId: string) =>
     del<void>(`/users/${encId(id)}/roles/${encId(bindingId)}`),
 
@@ -736,7 +814,8 @@ export const api = {
   roles: () => get<RoleRecord[]>("/roles"),
   roleCreate: (body: { name: string; description?: string; permissions: string[] }) =>
     post<RoleRecord>("/roles", body),
-  roleUpdate: (id: string, body: { name?: string; description?: string; permissions?: string[] }) =>
+  // The server does not support renaming a role: sending `name` is a 422.
+  roleUpdate: (id: string, body: { description?: string; permissions?: string[] }) =>
     patch<RoleRecord>(`/roles/${encId(id)}`, body),
   roleDelete: (id: string) => del<void>(`/roles/${encId(id)}`),
   permissions: () => get<string[]>("/permissions"),
@@ -770,6 +849,9 @@ export const api = {
   vmConnectionTest: (body: HvConnInput) => post<{ ok: boolean }>("/vm/connections/test", body),
   vmConnectionCreate: (body: HvConnInput) => post<HvConn>("/vm/connections", body),
   vmConnectionDelete: (id: string) => del<void>(`/vm/connections/${encId(id)}`),
+  // Re-dial a registered connection (e.g. one stuck in "error"). Returns the
+  // refreshed connection view: status "connected", or "error" with lastError.
+  vmConnectionReconnect: (id: string) => post<HvConn>(`/vm/connections/${encId(id)}/reconnect`),
 
   // Pluggable storage backends (SAN/NAS + cloud object stores). Secrets are
   // sealed server-side; reads only ever carry hasSecret.
@@ -783,42 +865,42 @@ export const api = {
   vm: (pid: string, vmId: string) =>
     get<VMDetail>(`/vm/providers/${encId(pid)}/vms/${encId(vmId)}`),
   vmSnapshots: (pid: string, vmId: string) =>
-    get<VMSnapshot[]>(`/vm/providers/${encId(pid)}/vms/${encId(vmId)}/snapshots`),
+    getListing<VMSnapshot>(`/vm/providers/${encId(pid)}/vms/${encId(vmId)}/snapshots`),
   vmMetrics: (pid: string, vmId: string) =>
     get<VMMetricsResponse>(`/vm/providers/${encId(pid)}/vms/${encId(vmId)}/metrics`),
   // Hypervisor infrastructure (per provider).
   vmHosts: (pid: string) => get<VMHost[]>(`/vm/providers/${encId(pid)}/hosts`),
-  vmClusters: (pid: string) => get<VMCluster[]>(`/vm/providers/${encId(pid)}/clusters`),
+  vmClusters: (pid: string) => getListing<VMCluster>(`/vm/providers/${encId(pid)}/clusters`),
   vmClusterTopology: (pid: string, cid: string) =>
     get<VMClusterTopology>(`/vm/providers/${encId(pid)}/clusters/${encId(cid)}/topology`),
   vmStorage: (pid: string) => get<VMStorage[]>(`/vm/providers/${encId(pid)}/storage`),
   vmNetworks: (pid: string) => get<VMNetwork[]>(`/vm/providers/${encId(pid)}/networks`),
   // Power lifecycle (op: start|stop|reset|suspend|resume). Returns a Task.
   vmPower: (pid: string, vmId: string, op: VMPowerOp) =>
-    post<VMTask>(`/vm/providers/${encId(pid)}/vms/${encId(vmId)}/power/${encId(op)}`),
+    postTask(`/vm/providers/${encId(pid)}/vms/${encId(vmId)}/power/${encId(op)}`),
   // Snapshot create / revert.
   vmSnapshotCreate: (pid: string, vmId: string, body: VMSnapshotCreateRequest) =>
-    post<VMTask>(`/vm/providers/${encId(pid)}/vms/${encId(vmId)}/snapshots`, body),
+    postTask(`/vm/providers/${encId(pid)}/vms/${encId(vmId)}/snapshots`, body),
   vmSnapshotRevert: (pid: string, vmId: string, snapId: string) =>
-    post<VMTask>(`/vm/providers/${encId(pid)}/vms/${encId(vmId)}/snapshots/${encId(snapId)}/revert`),
+    postTask(`/vm/providers/${encId(pid)}/vms/${encId(vmId)}/snapshots/${encId(snapId)}/revert`),
   // Delete a single snapshot (the snapshot tree node). Gated on vm.snapshot.
   vmSnapshotDelete: (pid: string, vmId: string, snapId: string) =>
-    del<VMTask | void>(`/vm/providers/${encId(pid)}/vms/${encId(vmId)}/snapshots/${encId(snapId)}`),
+    delTask(`/vm/providers/${encId(pid)}/vms/${encId(vmId)}/snapshots/${encId(snapId)}`),
   // Clone / intra-hypervisor migrate / reconfigure.
   vmClone: (pid: string, vmId: string, body: VMCloneRequest) =>
-    post<VMTask>(`/vm/providers/${encId(pid)}/vms/${encId(vmId)}/clone`, body),
+    postTask(`/vm/providers/${encId(pid)}/vms/${encId(vmId)}/clone`, body),
   vmMigrate: (pid: string, vmId: string, body: VMMigrateRequest) =>
-    post<VMTask>(`/vm/providers/${encId(pid)}/vms/${encId(vmId)}/migrate`, body),
+    postTask(`/vm/providers/${encId(pid)}/vms/${encId(vmId)}/migrate`, body),
   vmReconfigure: (pid: string, vmId: string, body: VMReconfigureRequest) =>
-    post<VMTask>(`/vm/providers/${encId(pid)}/vms/${encId(vmId)}/reconfigure`, body),
+    postTask(`/vm/providers/${encId(pid)}/vms/${encId(vmId)}/reconfigure`, body),
 
   /* ---- VM templates (Lot 4A) ---- */
   // Mark/unmark a VM as a golden-image TEMPLATE (admin; "templates" cap). The VM
   // must be shut off. List the provider's templates (reuses the VM list shape).
   // Deploy-from-template is the existing vmClone (it yields a non-template VM).
   vmMarkTemplate: (pid: string, vmId: string, isTemplate: boolean) =>
-    post<VMTask>(`/vm/providers/${encId(pid)}/vms/${encId(vmId)}/template`, { isTemplate }),
-  vmTemplates: (pid: string) => get<VM[]>(`/vm/providers/${encId(pid)}/templates`),
+    postTask(`/vm/providers/${encId(pid)}/vms/${encId(vmId)}/template`, { isTemplate }),
+  vmTemplates: (pid: string) => getListing<VM>(`/vm/providers/${encId(pid)}/templates`),
 
   /* ---- host maintenance mode + evacuation (Lot 4B) ---- */
   // Enter maintenance (optionally evacuate the host's running VMs to another host
@@ -826,9 +908,9 @@ export const api = {
   // describes the evacuation outcome. Gated on the "maintenance" cap +
   // vm.host.maintenance (admin).
   vmHostEnterMaintenance: (pid: string, hostId: string, evacuate: boolean) =>
-    post<VMTask>(`/vm/providers/${encId(pid)}/hosts/${encId(hostId)}/maintenance`, { evacuate }),
+    postTask(`/vm/providers/${encId(pid)}/hosts/${encId(hostId)}/maintenance`, { evacuate }),
   vmHostExitMaintenance: (pid: string, hostId: string) =>
-    del<VMTask>(`/vm/providers/${encId(pid)}/hosts/${encId(hostId)}/maintenance`),
+    delTask(`/vm/providers/${encId(pid)}/hosts/${encId(hostId)}/maintenance`),
 
   /* ---- bulk operations (multi-select fan-out, Lot 4B) ---- */
   // Fan a single action (power|snapshot|delete) across many VMs (possibly across
@@ -836,29 +918,29 @@ export const api = {
   // single action needs; the response carries a per-target result.
   vmBulk: (body: VMBulkRequest) => post<VMBulkResponse>("/vm/bulk", body),
   // Create (admin) / delete.
-  vmCreate: (pid: string, body: VMSpec) => post<VMTask>(`/vm/providers/${encId(pid)}/vms`, body),
+  vmCreate: (pid: string, body: VMSpec) => postTask(`/vm/providers/${encId(pid)}/vms`, body),
   vmDelete: (pid: string, vmId: string, opts: { force?: boolean; deleteDisks?: boolean } = {}) => {
     const { force, deleteDisks } = opts;
-    return del<VMTask>(`/vm/providers/${encId(pid)}/vms/${encId(vmId)}${qs({ force, deleteDisks })}`);
+    return delTask(`/vm/providers/${encId(pid)}/vms/${encId(vmId)}${qs({ force, deleteDisks })}`);
   },
 
   /* ---- virtual networks (per provider) ---- */
   // List networks; create returns a Task (the new network materializes async);
   // delete deregisters it. Create/delete are gated on the "network_write" cap.
   vmNetworkCreate: (pid: string, body: VMNetworkCreateRequest) =>
-    post<VMTask>(`/vm/providers/${encId(pid)}/networks`, body),
+    postTask(`/vm/providers/${encId(pid)}/networks`, body),
   vmNetworkDelete: (pid: string, networkId: string) =>
-    del<void>(`/vm/providers/${encId(pid)}/networks/${encId(networkId)}`),
+    delTask(`/vm/providers/${encId(pid)}/networks/${encId(networkId)}`),
 
   /* ---- storage pools + volumes + ISO library (per provider) ---- */
   // Volumes of one pool; create a disk (Task); delete a disk. ISO upload streams
   // the file as the raw request body to /iso?name=<name> and returns the Volume.
   vmVolumes: (pid: string, storageId: string) =>
-    get<Volume[]>(`/vm/providers/${encId(pid)}/storage/${encId(storageId)}/volumes`),
+    getListing<Volume>(`/vm/providers/${encId(pid)}/storage/${encId(storageId)}/volumes`),
   vmVolumeCreate: (pid: string, storageId: string, body: VolumeCreateRequest) =>
-    post<VMTask>(`/vm/providers/${encId(pid)}/storage/${encId(storageId)}/volumes`, body),
+    postTask(`/vm/providers/${encId(pid)}/storage/${encId(storageId)}/volumes`, body),
   vmVolumeDelete: (pid: string, storageId: string, volumeId: string) =>
-    del<void>(`/vm/providers/${encId(pid)}/storage/${encId(storageId)}/volumes/${encId(volumeId)}`),
+    delTask(`/vm/providers/${encId(pid)}/storage/${encId(storageId)}/volumes/${encId(volumeId)}`),
   // ISO upload bypasses request() (raw binary body + upload progress). onProgress
   // is invoked with a 0..1 fraction when the browser can report it.
   vmIsoUpload: (
@@ -873,34 +955,34 @@ export const api = {
   // Attach/detach a disk or NIC and mount/eject an ISO on a RUNNING VM. Gated on
   // the "hotplug" cap + vm.hotplug perm. Each returns a Task.
   vmDiskAttach: (pid: string, vmId: string, body: VMSpecDisk) =>
-    post<VMTask>(`/vm/providers/${encId(pid)}/vms/${encId(vmId)}/disks`, body),
+    postTask(`/vm/providers/${encId(pid)}/vms/${encId(vmId)}/disks`, body),
   vmDiskDetach: (pid: string, vmId: string, diskId: string) =>
-    del<VMTask>(`/vm/providers/${encId(pid)}/vms/${encId(vmId)}/disks/${encId(diskId)}`),
+    delTask(`/vm/providers/${encId(pid)}/vms/${encId(vmId)}/disks/${encId(diskId)}`),
   vmNicAttach: (pid: string, vmId: string, body: VMSpecNic) =>
-    post<VMTask>(`/vm/providers/${encId(pid)}/vms/${encId(vmId)}/nics`, body),
+    postTask(`/vm/providers/${encId(pid)}/vms/${encId(vmId)}/nics`, body),
   vmNicDetach: (pid: string, vmId: string, nicId: string) =>
-    del<VMTask>(`/vm/providers/${encId(pid)}/vms/${encId(vmId)}/nics/${encId(nicId)}`),
+    delTask(`/vm/providers/${encId(pid)}/vms/${encId(vmId)}/nics/${encId(nicId)}`),
   vmIsoMount: (pid: string, vmId: string, isoPath: string) =>
-    post<VMTask>(`/vm/providers/${encId(pid)}/vms/${encId(vmId)}/iso`, { isoPath }),
+    postTask(`/vm/providers/${encId(pid)}/vms/${encId(vmId)}/iso`, { isoPath }),
   vmIsoUnmount: (pid: string, vmId: string) =>
-    del<VMTask>(`/vm/providers/${encId(pid)}/vms/${encId(vmId)}/iso`),
+    delTask(`/vm/providers/${encId(pid)}/vms/${encId(vmId)}/iso`),
   // Online disk resize (grow only). Gated on the "disk_resize" cap + vm.disk.resize.
   vmDiskResize: (pid: string, vmId: string, diskId: string, body: VMDiskResizeRequest) =>
-    post<VMTask>(`/vm/providers/${encId(pid)}/vms/${encId(vmId)}/disks/${encId(diskId)}/resize`, body),
+    postTask(`/vm/providers/${encId(pid)}/vms/${encId(vmId)}/disks/${encId(diskId)}/resize`, body),
 
   /* ---- Lot 5A: CPU/mem resource control + per-disk QoS + live storage migration ---- */
   // Apply CPU/memory reservation/limit/shares (<cputune>/<memtune>). Gated on the
   // "resource_control" cap + vm.resource. Returns a Task.
   vmSetResources: (pid: string, vmId: string, body: ResourceSpec) =>
-    post<VMTask>(`/vm/providers/${encId(pid)}/vms/${encId(vmId)}/resources`, body),
+    postTask(`/vm/providers/${encId(pid)}/vms/${encId(vmId)}/resources`, body),
   // Set per-disk IOPS/bandwidth throttle (<iotune>) on an existing disk (no reboot).
   // Gated on the "disk_qos" cap + vm.disk.qos.
   vmDiskQoS: (pid: string, vmId: string, diskId: string, body: DiskQoS) =>
-    post<VMTask>(`/vm/providers/${encId(pid)}/vms/${encId(vmId)}/disks/${encId(diskId)}/qos`, body),
+    postTask(`/vm/providers/${encId(pid)}/vms/${encId(vmId)}/disks/${encId(diskId)}/qos`, body),
   // Live-migrate a running VM's disk to another storage pool (no downtime). Gated on
   // the "storage_migrate" cap + vm.storage.migrate.
   vmStorageMigrate: (pid: string, vmId: string, diskId: string, body: VMStorageMigrateRequest) =>
-    post<VMTask>(`/vm/providers/${encId(pid)}/vms/${encId(vmId)}/disks/${encId(diskId)}/migrate`, body),
+    postTask(`/vm/providers/${encId(pid)}/vms/${encId(vmId)}/disks/${encId(diskId)}/migrate`, body),
 
   /* ---- Lot 5A: resource pools (persisted, assignable, reported) ---- */
   // List pools (optionally one provider); create/update/delete manage the budget;
@@ -913,11 +995,12 @@ export const api = {
     put<ResourcePool>(`/vm/pools/${encId(poolId)}`, body),
   vmPoolDelete: (poolId: string) => del<void>(`/vm/pools/${encId(poolId)}`),
   vmPoolAssign: (pid: string, vmId: string, poolId: string) =>
-    post<VMTask>(`/vm/providers/${encId(pid)}/vms/${encId(vmId)}/pool`, { poolId }),
+    postTask(`/vm/providers/${encId(pid)}/vms/${encId(vmId)}/pool`, { poolId }),
 
   /* ---- guest agent (IP / hostname / OS) ---- */
-  // GuestInfo reported by the in-guest agent. agentConnected:false on demo VMs —
-  // the caller renders a "not connected" hint, not an error. Gated on "guest_agent".
+  // GuestInfo reported by the in-guest agent. Always 200: available:false (+
+  // unavailableReason) when guest information does not exist for this VM right
+  // now; agentConnected:false when the agent did not answer. Never an error.
   vmGuest: (pid: string, vmId: string) =>
     get<GuestInfo>(`/vm/providers/${encId(pid)}/vms/${encId(vmId)}/guest`),
 

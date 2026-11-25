@@ -6,6 +6,7 @@
 import { createBrowserRouter, Navigate } from "react-router-dom";
 import { AppShell } from "./components/AppShell";
 import { RequireAuth, RequirePerm } from "./components/RouteGuards";
+import { RequireEngine } from "./components/EngineGate";
 
 import { Login } from "./views/Login";
 import { TotpChallenge } from "./views/TotpChallenge";
@@ -90,8 +91,12 @@ export const router = createBrowserRouter([
         ),
       },
       { path: "hosts", element: <Hosts /> },
-      { path: "workloads", element: <Workloads /> },
-      { path: "workloads/:hostId/:id", element: <WorkloadDetail /> },
+      { path: "workloads", element: <RequireEngine need="workloads" title="Workloads">
+              <Workloads />
+            </RequireEngine> },
+      { path: "workloads/:hostId/:id", element: <RequireEngine need="workloads" title="Workload">
+              <WorkloadDetail />
+            </RequireEngine> },
       {
         path: "vms",
         element: (
@@ -192,7 +197,9 @@ export const router = createBrowserRouter([
         path: "stacks",
         element: (
           <RequirePerm anyOf={["docker.container.read", "*"]}>
-            <Stacks />
+            <RequireEngine need="engine" title="Stacks">
+              <Stacks />
+            </RequireEngine>
           </RequirePerm>
         ),
       },
@@ -200,7 +207,9 @@ export const router = createBrowserRouter([
         path: "stacks/new",
         element: (
           <RequirePerm anyOf={["docker.container.create", "*"]}>
-            <StackEditor />
+            <RequireEngine need="engine" title="Stack">
+              <StackEditor />
+            </RequireEngine>
           </RequirePerm>
         ),
       },
@@ -208,7 +217,9 @@ export const router = createBrowserRouter([
         path: "stacks/:hostId/:id",
         element: (
           <RequirePerm anyOf={["docker.container.read", "*"]}>
-            <StackEditor />
+            <RequireEngine need="engine" title="Stack">
+              <StackEditor />
+            </RequireEngine>
           </RequirePerm>
         ),
       },
@@ -217,7 +228,9 @@ export const router = createBrowserRouter([
         path: "images",
         element: (
           <RequirePerm anyOf={["docker.image.read", "*"]}>
-            <Images />
+            <RequireEngine need="engine" title="Images">
+              <Images />
+            </RequireEngine>
           </RequirePerm>
         ),
       },
@@ -225,7 +238,9 @@ export const router = createBrowserRouter([
         path: "networks",
         element: (
           <RequirePerm anyOf={["docker.network.read", "*"]}>
-            <Networks />
+            <RequireEngine need="engine" title="Networks">
+              <Networks />
+            </RequireEngine>
           </RequirePerm>
         ),
       },
@@ -233,7 +248,9 @@ export const router = createBrowserRouter([
         path: "volumes",
         element: (
           <RequirePerm anyOf={["docker.volume.read", "*"]}>
-            <Volumes />
+            <RequireEngine need="engine" title="Volumes">
+              <Volumes />
+            </RequireEngine>
           </RequirePerm>
         ),
       },
@@ -241,7 +258,9 @@ export const router = createBrowserRouter([
         path: "backups",
         element: (
           <RequirePerm anyOf={["docker.volume.read", "*"]}>
-            <Backups />
+            <RequireEngine need="engine" title="Volume backups">
+              <Backups />
+            </RequireEngine>
           </RequirePerm>
         ),
       },
@@ -249,7 +268,9 @@ export const router = createBrowserRouter([
         path: "swarm",
         element: (
           <RequirePerm anyOf={["swarm.service.read", "swarm.task.read", "swarm.node.read", "*"]}>
-            <SwarmServices />
+            <RequireEngine need="engine" title="Swarm">
+              <SwarmServices />
+            </RequireEngine>
           </RequirePerm>
         ),
       },
@@ -257,7 +278,9 @@ export const router = createBrowserRouter([
         path: "k8s",
         element: (
           <RequirePerm anyOf={["k8s.pod.read", "k8s.deployment.read", "k8s.node.read", "*"]}>
-            <K8sWorkloads />
+            <RequireEngine need="kubernetes" title="Kubernetes workloads">
+              <K8sWorkloads />
+            </RequireEngine>
           </RequirePerm>
         ),
       },
@@ -265,7 +288,9 @@ export const router = createBrowserRouter([
         path: "k8s-storage",
         element: (
           <RequirePerm anyOf={["k8s.storage.read", "*"]}>
-            <K8sStorage />
+            <RequireEngine need="kubernetes" title="Kubernetes storage">
+              <K8sStorage />
+            </RequireEngine>
           </RequirePerm>
         ),
       },
@@ -273,7 +298,9 @@ export const router = createBrowserRouter([
         path: "k8s-cluster",
         element: (
           <RequirePerm anyOf={["k8s.namespace.read", "k8s.service.read", "k8s.hpa.read", "k8s.config.read", "k8s.ingress.read", "k8s.metrics.read", "*"]}>
-            <K8sCluster />
+            <RequireEngine need="kubernetes" title="Kubernetes cluster">
+              <K8sCluster />
+            </RequireEngine>
           </RequirePerm>
         ),
       },
@@ -281,7 +308,9 @@ export const router = createBrowserRouter([
         path: "helm",
         element: (
           <RequirePerm anyOf={["helm.release.read", "helm.repo.read", "*"]}>
-            <Helm />
+            <RequireEngine need="kubernetes" title="Helm">
+              <Helm />
+            </RequireEngine>
           </RequirePerm>
         ),
       },

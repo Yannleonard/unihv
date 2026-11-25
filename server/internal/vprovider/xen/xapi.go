@@ -15,6 +15,8 @@
 package xen
 
 import (
+	"strconv"
+
 	vp "github.com/gtek-it/castor/server/internal/vprovider"
 )
 
@@ -89,6 +91,10 @@ type xapiVM struct {
 	Snapshots    []string          // snapshot VM refs (live: from the VM record)
 	Parent       string            // parent VM ref (live: the current snapshot)
 	GuestMetrics string            // VM_guest_metrics ref (live)
+	CPUWeight    int64             // VCPUs_params "weight" (0 = scheduler default)
+	CPUCap       int64             // VCPUs_params "cap", % of one physical CPU (0 = none)
+	DynMinB      int64             // memory_dynamic_min (bytes; live)
+	DynMaxB      int64             // memory_dynamic_max (bytes; live)
 }
 
 // xapiVBD is a subset of a VM block device + its VDI (virtual disk image).
@@ -188,7 +194,7 @@ func (p *Provider) normalizeVMWith(v *xapiVM, snapshotCount int) vp.VM {
 		GuestOS:     v.OSDistro,
 		Firmware:    normalizeFirmware(v),
 		IPAddresses: append([]string(nil), v.IPs...),
-		Labels:      v.Labels,
+		Labels:      resourceLabels(v),
 		Protected:   v.IsControl,
 	}
 	if v.Created > 0 {
@@ -218,6 +224,44 @@ func (p *Provider) normalizeVMWith(v *xapiVM, snapshotCount int) vp.VM {
 	}
 	out.SnapshotCount = snapshotCount
 	return out
+}
+
+// Label keys that surface the applied resource allocation (the same keys as the KVM
+// provider, plus the Xen-native scheduler cap).
+const (
+	labelCPUShares = "unihv.res.cpu.shares"
+	labelCPUCapPct = "unihv.res.cpu.capPercent"
+	labelMemResMB  = "unihv.res.mem.reservationMb"
+	labelMemLimMB  = "unihv.res.mem.limitMb"
+)
+
+// resourceLabels returns the VM labels plus the resource allocation XAPI holds for
+// it: the scheduler weight / cap when set, and the memory dynamic range when it is
+// narrower than the static maximum (the VM struct has no field for them). The
+// input map is never modified.
+func resourceLabels(v *xapiVM) map[string]string {
+	extra := map[string]string{}
+	if v.CPUWeight > 0 {
+		extra[labelCPUShares] = strconv.FormatInt(v.CPUWeight, 10)
+	}
+	if v.CPUCap > 0 {
+		extra[labelCPUCapPct] = strconv.FormatInt(v.CPUCap, 10)
+	}
+	if v.DynMinB > 0 && v.DynMinB < v.MemoryB {
+		extra[labelMemResMB] = strconv.FormatInt(v.DynMinB>>20, 10)
+	}
+	if v.DynMaxB > 0 && v.DynMaxB < v.MemoryB {
+		extra[labelMemLimMB] = strconv.FormatInt(v.DynMaxB>>20, 10)
+	}
+	if len(extra) == 0 {
+		return v.Labels
+	}
+	for k, val := range v.Labels {
+		if _, ok := extra[k]; !ok {
+			extra[k] = val
+		}
+	}
+	return extra
 }
 
 // normalizeFirmware maps XAPI VM platform/boot info to the contract firmware.

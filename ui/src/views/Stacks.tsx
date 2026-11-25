@@ -16,6 +16,7 @@ import { useSelectedHost } from "../lib/hostStore";
 import { PageHeader } from "../components/PageHeader";
 import { DataTable, type Column } from "../components/DataTable";
 import { LoadingFill } from "../components/Spinner";
+import { QueryError } from "../components/QueryError";
 import { ActionButton } from "../components/ActionButton";
 import { CapabilityGate } from "../components/CapabilityGate";
 import { ConfirmDestructiveDialog } from "../components/ConfirmDestructiveDialog";
@@ -195,9 +196,11 @@ export function Stacks() {
         </div>
       </div>
 
+      {query.isError ? <QueryError what="the stacks" error={query.error} onRetry={() => query.refetch()} /> : null}
+
       {query.isLoading ? (
         <LoadingFill label="Loading stacks…" />
-      ) : (
+      ) : query.isError && !query.data ? null : (
         <DataTable
           columns={columns}
           rows={filtered}
@@ -205,8 +208,10 @@ export function Stacks() {
           defaultSortKey="name"
           onRowClick={(st) => navigate(`/stacks/${encodeURIComponent(hostId)}/${encodeURIComponent(st.id)}`)}
           emptyIcon={<IconStacks size={40} />}
-          emptyTitle="No stacks"
-          emptyMessage="Deploy a stack from a compose file to get started."
+          emptyTitle={stacks.length === 0 ? "No stacks" : "No matching stacks"}
+          emptyMessage={
+            stacks.length === 0 ? "Deploy a stack from a compose file to get started." : "Try a different search term."
+          }
         />
       )}
 

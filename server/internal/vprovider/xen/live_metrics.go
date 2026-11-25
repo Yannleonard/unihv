@@ -129,7 +129,17 @@ func (b *liveBackend) metrics(ctx context.Context, base, kind, uuid string, wind
 }
 
 // rrdSamples turns the columns belonging to (kind, uuid) into contract samples,
-// oldest first. Rows with no usable value for the entity are dropped.
+// oldest first. A row is kept only when at least one column THE CONTRACT USES holds a
+// number: a row that is all NaN, or whose only numbers sit in columns we do not
+// report (runstate_*, memory_target, latencies...), is dropped instead of becoming
+// an all-zero sample.
+//
+// VM CPU: the average of the cpuN columns; XAPI versions that only publish
+// "cpu_usage" (the same 0..1 fraction, already averaged over the vCPUs) are read
+// from it. VM memory: "memory" is what the domain currently holds; the guest-used
+// figure needs "memory_internal_free", which only a guest with the Xen tools
+// publishes - without it MemUsageBytes is the memory the domain holds on the host
+// (the same fallback as the KVM provider's balloon figure).
 //
 // Units: XAPI reports cpuN / cpu_avg as a 0..1 fraction, VM "memory" in bytes,
 // "memory_internal_free" and host memory_*_kib in KiB, and network / disk
@@ -176,8 +186,8 @@ func rrdSamples(x *rrdXport, kind, uuid string, window vp.MetricWindow) []vp.Met
 			totKiB, freeKiB       float64
 			haveTot, haveHostFree bool
 			rx, tx, dRead, dWrite float64
-			cpuAvg                float64
-			haveCPUAvg            bool
+			cpuAvg, cpuUsage      float64
+			haveCPUAvg, haveUsage bool
 		)
 		for i, name := range cols {
 			if i >= len(row.V) {
@@ -189,6 +199,8 @@ func rrdSamples(x *rrdXport, kind, uuid string, window vp.MetricWindow) []vp.Met
 			}
 			seen++
 			switch {
+			case name == "cpu_usage":
+				cpuUsage, haveUsage = v, true
 			case name == "cpu_avg":
 				cpuAvg, haveCPUAvg = v, true
 			case reCPU.MatchString(name):
@@ -215,6 +227,8 @@ func rrdSamples(x *rrdXport, kind, uuid string, window vp.MetricWindow) []vp.Met
 				} else {
 					dWrite += v
 				}
+			default:
+				seen-- // a column the contract does not report
 			}
 		}
 		if seen == 0 {
@@ -226,9 +240,12 @@ func rrdSamples(x *rrdXport, kind, uuid string, window vp.MetricWindow) []vp.Met
 			s.CPUPercent = cpuAvg * 100
 		case cpuN > 0:
 			s.CPUPercent = cpuSum / float64(cpuN) * 100
+		case haveUsage:
+			s.CPUPercent = cpuUsage * 100
 		}
 		if haveMem {
 			s.MemLimitBytes = toU64(mem)
+			s.MemUsageBytes = toU64(mem)
 			if haveFree {
 				s.MemUsageBytes = toU64(mem - memFreeKiB*1024)
 			}

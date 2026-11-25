@@ -98,6 +98,10 @@ const (
 	fkSR      = "OpaqueRef:sr-main"
 	fkSRSmall = "OpaqueRef:sr-small"
 	fkSRISO   = "OpaqueRef:sr-iso"
+	fkSRDVD   = "OpaqueRef:sr-dvd"
+	fkDVD     = "OpaqueRef:vdi-dvd"
+	fkDVDUUID = "aaaaaaaa-0000-4000-8000-0000000d5d01"
+	fkBase    = "OpaqueRef:vdi-base-copy"
 	fkNet1    = "OpaqueRef:net-1"
 	fkNetVLAN = "OpaqueRef:net-vlan"
 	fkVMRun   = "OpaqueRef:vm-run"
@@ -127,6 +131,7 @@ func newFakeXAPI(t testing.TB) *fakeXAPI {
 	f.seed()
 	f.srv = httptest.NewServer(http.HandlerFunc(f.serve))
 	t.Cleanup(f.srv.Close)
+	f.addConsole(fkVMRun) // a console location carries the server URL
 	return f
 }
 
@@ -148,7 +153,7 @@ func (f *fakeXAPI) seed() {
 		f.put("host", h, frec{"uuid": "host-uuid-" + n, "name_label": "xcp-host-" + n, "enabled": true,
 			"address": addr, "metrics": "OpaqueRef:hm-" + n,
 			"software_version": frec{"product_version_text": "8.3", "product_brand": "XCP-ng"},
-			"cpu_info":         frec{"cpu_count": "16", "speed": "2900"}})
+			"cpu_info":         frec{"cpu_count": "16", "speed": "2900.012"}})
 	}
 	f.put("PBD", "OpaqueRef:pbd-1", frec{"uuid": "pbd-uuid-1", "host": fkHost1, "SR": fkSR, "currently_attached": true})
 	f.put("PBD", "OpaqueRef:pbd-2", frec{"uuid": "pbd-uuid-2", "host": fkHost2, "SR": fkSR, "currently_attached": true})
@@ -161,6 +166,18 @@ func (f *fakeXAPI) seed() {
 		"PBDs": []any{"OpaqueRef:pbd-3"}})
 	f.put("SR", fkSRISO, frec{"uuid": "sr-uuid-iso", "name_label": "ISO library", "type": "iso", "content_type": "iso",
 		"physical_size": strconv.FormatInt(50*fkGiB, 10), "physical_utilisation": "0", "shared": true, "PBDs": []any{}})
+	// The physical optical drives of the host: an SR of type udev whose content is "iso".
+	f.put("PBD", "OpaqueRef:pbd-dvd", frec{"uuid": "pbd-uuid-dvd", "host": fkHost1, "SR": fkSRDVD, "currently_attached": true})
+	f.put("SR", fkSRDVD, frec{"uuid": "sr-uuid-dvd", "name_label": "DVD drives", "type": "udev", "content_type": "iso",
+		"physical_size": "0", "physical_utilisation": "0", "shared": false, "PBDs": []any{"OpaqueRef:pbd-dvd"}})
+	f.put("VDI", fkDVD, frec{"uuid": fkDVDUUID, "name_label": "SCSI 1:0:0:0", "SR": fkSRDVD,
+		"virtual_size": strconv.FormatInt(4<<30, 10), "physical_utilisation": strconv.FormatInt(4<<30, 10),
+		"type": "user", "read_only": true, "managed": true, "is_a_snapshot": false, "snapshot_of": nullRef,
+		"sm_config": frec{}})
+	// The hidden parent of a VHD chain: XAPI lists it with managed=false.
+	f.put("VDI", fkBase, frec{"uuid": "aaaaaaaa-0000-4000-8000-0000000ba5e0", "name_label": "base copy", "SR": fkSR,
+		"virtual_size": strconv.FormatInt(20*fkGiB, 10), "physical_utilisation": "0", "type": "user",
+		"read_only": true, "managed": false, "is_a_snapshot": false, "snapshot_of": nullRef, "sm_config": frec{}})
 	f.put("PIF", "OpaqueRef:pif-1", frec{"uuid": "pif-uuid-1", "network": fkNet1, "VLAN": "-1", "device": "eth0"})
 	f.put("PIF", "OpaqueRef:pif-2", frec{"uuid": "pif-uuid-2", "network": fkNetVLAN, "VLAN": "42", "device": "eth0"})
 	f.put("network", fkNet1, frec{"uuid": "net-uuid-1", "name_label": "Pool-wide network associated with eth0",
@@ -168,8 +185,9 @@ func (f *fakeXAPI) seed() {
 	f.put("network", fkNetVLAN, frec{"uuid": "net-uuid-vlan", "name_label": "VLAN 42", "bridge": "xapi1",
 		"MTU": "9000", "PIFs": []any{"OpaqueRef:pif-2"}})
 	f.put("VDI", fkISO, frec{"uuid": fkISOUUID, "name_label": "debian-12.iso", "SR": fkSRISO,
-		"virtual_size": strconv.FormatInt(700<<20, 10), "type": "user", "read_only": true, "is_a_snapshot": false,
-		"snapshot_of": nullRef})
+		"virtual_size": strconv.FormatInt(700<<20, 10), "physical_utilisation": strconv.FormatInt(700<<20, 10),
+		"type": "user", "read_only": true, "managed": true, "is_a_snapshot": false, "snapshot_of": nullRef,
+		"sm_config": frec{}})
 
 	run := f.seedVM(fkVMRun, "vm-uuid-run", "prod-web-01", 4, 4*fkGiB)
 	f.seedDisk(fkVMRun, "0", 20*fkGiB)
@@ -180,8 +198,10 @@ func (f *fakeXAPI) seed() {
 	run["other_config"] = frec{"team": "web"}
 	run["guest_metrics"] = "OpaqueRef:gm-run"
 	f.put("VM_guest_metrics", "OpaqueRef:gm-run", frec{"uuid": "gm-uuid-run",
-		"networks":   frec{"0/ip": "10.0.0.11", "0/ipv6/0": "fe80::1"},
-		"os_version": frec{"name": "Debian GNU/Linux 12 (bookworm)", "distro": "debian"}})
+		"networks":            frec{"0/ip": "10.0.0.11", "0/ipv6/0": "fe80::1"},
+		"os_version":          frec{"name": "Debian GNU/Linux 12 (bookworm)", "distro": "debian"},
+		"PV_drivers_version":  frec{"major": "8", "minor": "4", "micro": "0", "build": "1"},
+		"PV_drivers_detected": true, "netbios_name": frec{"host_name": "prod-web-01"}})
 	f.attachAll(fkVMRun, true)
 
 	f.seedVM(fkVMHalt, "vm-uuid-halt", "backup-02", 2, 2*fkGiB)
@@ -208,6 +228,7 @@ func (f *fakeXAPI) seedVM(ref, uuid, name string, vcpus int, mem int64) frec {
 		"other_config": frec{}, "is_control_domain": false, "is_a_snapshot": false, "is_a_template": false,
 		"is_default_template": false, "VBDs": []any{}, "VIFs": []any{}, "snapshots": []any{},
 		"snapshot_of": nullRef, "parent": nullRef, "guest_metrics": nullRef, "suspend_VDI": nullRef,
+		"VCPUs_params": frec{}, "consoles": []any{},
 	}
 	f.put("VM", ref, rec)
 	return rec
@@ -216,8 +237,9 @@ func (f *fakeXAPI) seedVM(ref, uuid, name string, vcpus int, mem int64) frec {
 func (f *fakeXAPI) seedDisk(vm, dev string, size int64) (vbd, vdi string) {
 	vdi = f.newRef("VDI")
 	f.put("VDI", vdi, frec{"uuid": f.newUUID(), "name_label": "disk-" + dev, "SR": fkSR,
-		"virtual_size": strconv.FormatInt(size, 10), "type": "user", "read_only": false,
-		"is_a_snapshot": false, "snapshot_of": nullRef})
+		"virtual_size": strconv.FormatInt(size, 10), "physical_utilisation": strconv.FormatInt(size/4, 10),
+		"type": "user", "read_only": false, "managed": true, "is_a_snapshot": false, "snapshot_of": nullRef,
+		"sm_config": frec{"vdi_type": "vhd"}})
 	f.srUse(fkSR, size)
 	vbd = f.newRef("VBD")
 	f.put("VBD", vbd, frec{"uuid": f.newUUID(), "VM": vm, "VDI": vdi, "userdevice": dev, "bootable": dev == "0",
@@ -492,6 +514,9 @@ func (f *fakeXAPI) serve(w http.ResponseWriter, r *http.Request) {
 		return
 	case "/rrd_updates":
 		f.serveRRD(w, r)
+		return
+	case "/console":
+		f.serveConsole(w, r)
 		return
 	case "/", "":
 	default:
@@ -906,7 +931,8 @@ func (f *fakeXAPI) dispatch(r *http.Request, method string, params []any) (val a
 }
 
 var fakeClasses = map[string]bool{"VM": true, "VBD": true, "VDI": true, "VIF": true, "SR": true, "network": true,
-	"host": true, "host_metrics": true, "pool": true, "PBD": true, "PIF": true, "VM_guest_metrics": true}
+	"host": true, "host_metrics": true, "pool": true, "PBD": true, "PIF": true, "VM_guest_metrics": true,
+	"console": true}
 
 func (f *fakeXAPI) call(x *fargs) any {
 	class, msg, _ := strings.Cut(x.method, ".")
@@ -1017,7 +1043,29 @@ func (f *fakeXAPI) boot(vm, host string, paused bool) {
 	}
 	rec["resident_on"] = host
 	f.attachAll(vm, true)
+	f.addConsole(vm)
 	f.touch(vm)
+}
+
+// addConsole gives a running VM its RFB console object (XAPI creates one per running
+// domain; its location is the CONNECT URL on the host).
+func (f *fakeXAPI) addConsole(vm string) {
+	rec := f.objs["VM"][vm]
+	if rec == nil || len(strList(rec["consoles"])) > 0 || f.srv == nil {
+		return
+	}
+	ref, uuid := f.newRef("console"), f.newUUID()
+	f.put("console", ref, frec{"uuid": uuid, "protocol": "rfb", "VM": vm,
+		"location": f.srv.URL + "/console?uuid=" + uuid})
+	f.appendRef("VM", vm, "consoles", ref)
+}
+
+func (f *fakeXAPI) dropConsoles(vm string) {
+	rec := f.objs["VM"][vm]
+	for _, c := range strList(rec["consoles"]) {
+		f.del("console", c)
+	}
+	rec["consoles"] = []any{}
 }
 
 func (f *fakeXAPI) halt(vm, state string) {
@@ -1025,6 +1073,7 @@ func (f *fakeXAPI) halt(vm, state string) {
 	rec["power_state"] = state
 	rec["resident_on"] = nullRef
 	f.attachAll(vm, false)
+	f.dropConsoles(vm)
 	f.touch(vm)
 }
 
@@ -1076,6 +1125,7 @@ func (f *fakeXAPI) dupVM(src, name, targetSR string, snapshot bool) string {
 	rec["VBDs"] = []any{}
 	rec["VIFs"] = []any{}
 	rec["snapshots"] = []any{}
+	rec["consoles"] = []any{}
 	rec["is_control_domain"] = false
 	rec["is_a_snapshot"] = snapshot
 	rec["snapshot_of"] = nullRef
@@ -1238,7 +1288,7 @@ func init() {
 				"snapshot_of": nullRef, "parent": nullRef, "guest_metrics": nullRef, "suspend_VDI": nullRef}) {
 				rec[k] = v
 			}
-			rec["VBDs"], rec["VIFs"], rec["snapshots"] = []any{}, []any{}, []any{}
+			rec["VBDs"], rec["VIFs"], rec["snapshots"], rec["consoles"] = []any{}, []any{}, []any{}, []any{}
 			ref := f.newRef("VM")
 			f.put("VM", ref, rec)
 			return ref
@@ -1300,7 +1350,10 @@ func init() {
 		},
 		"VM.suspend": func(f *fakeXAPI, x *fargs) any {
 			x.n(1)
-			f.requireState(x.str(0), "Running")
+			if f.requireState(x.str(0), "Running")["_no_tools"] == true {
+				// what XCP-ng 8.3 answers for an HVM guest without PV drivers
+				panic(fakeFault{"VM_LACKS_FEATURE", x.str(0)})
+			}
 			f.halt(x.str(0), "Suspended")
 			return ""
 		},
@@ -1425,6 +1478,34 @@ func init() {
 			delete(f.obj("VM", x.str(0))["other_config"].(frec), x.str(1))
 			return ""
 		},
+		"VM.add_to_VCPUs_params": func(f *fakeXAPI, x *fargs) any {
+			x.n(3)
+			params := f.obj("VM", x.str(0))["VCPUs_params"].(frec)
+			if _, dup := params[x.str(1)]; dup {
+				panic(fakeFault{"MAP_DUPLICATE_KEY", "VM", "VCPUs_params", x.str(0), x.str(1)})
+			}
+			params[x.str(1)] = x.str(2)
+			f.touch(x.str(0))
+			return ""
+		},
+		"VM.remove_from_VCPUs_params": func(f *fakeXAPI, x *fargs) any {
+			x.n(2)
+			delete(f.obj("VM", x.str(0))["VCPUs_params"].(frec), x.str(1))
+			f.touch(x.str(0))
+			return ""
+		},
+		"VM.set_memory_dynamic_range": func(f *fakeXAPI, x *fargs) any {
+			x.n(3)
+			rec := f.obj("VM", x.str(0)) // allowed in any power state
+			dmin, dmax := x.integer(1), x.integer(2)
+			if !(i64(rec["memory_static_min"]) <= dmin && dmin <= dmax && dmax <= i64(rec["memory_static_max"])) {
+				panic(fakeFault{"MEMORY_CONSTRAINT_VIOLATION", "static_min <= dynamic_min <= dynamic_max <= static_max"})
+			}
+			rec["memory_dynamic_min"] = strconv.FormatInt(dmin, 10)
+			rec["memory_dynamic_max"] = strconv.FormatInt(dmax, 10)
+			f.touch(x.str(0))
+			return ""
+		},
 		"VM.get_allowed_VBD_devices": func(f *fakeXAPI, x *fargs) any {
 			x.n(1)
 			return f.freeDevices(x.str(0), "VBDs", "VBD", "userdevice")
@@ -1507,7 +1588,9 @@ func init() {
 			in := x.record(0)
 			const m = "VDI.create"
 			sr := recStr(m, in, "SR")
-			f.obj("SR", sr)
+			if s(f.obj("SR", sr)["type"]) == "udev" {
+				panic(fakeFault{"SR_OPERATION_NOT_SUPPORTED", sr})
+			}
 			size := recInt(m, in, "virtual_size")
 			typ := recStr(m, in, "type")
 			if typ != "user" && typ != "system" && typ != "ephemeral" {
@@ -1522,6 +1605,7 @@ func init() {
 				"name_description": recStr(m, in, "name_description"), "SR": sr,
 				"virtual_size": strconv.FormatInt(size, 10), "type": typ,
 				"sharable": recBool(m, in, "sharable"), "read_only": recBool(m, in, "read_only"),
+				"physical_utilisation": "0", "managed": true, "sm_config": frec{"vdi_type": "vhd"},
 				"is_a_snapshot": false, "snapshot_of": nullRef})
 			f.srUse(sr, size)
 			return ref
@@ -1530,10 +1614,27 @@ func init() {
 			x.n(1)
 			vdi := x.str(0)
 			rec := f.obj("VDI", vdi)
+			if s(f.objs["SR"][s(rec["SR"])]["type"]) == "udev" {
+				panic(fakeFault{"SR_OPERATION_NOT_SUPPORTED", s(rec["SR"])})
+			}
 			for _, b := range f.objs["VBD"] {
 				if s(b["VDI"]) == vdi && b["currently_attached"] == true {
 					panic(fakeFault{"VDI_IN_USE", vdi, "destroy"})
 				}
+			}
+			// Like XAPI, the VBDs still pointing at the VDI go with it: a disk VBD is
+			// destroyed, a CD drive is left empty. (This is why the provider refuses to
+			// delete a volume that has a VBD.)
+			for ref, b := range f.objs["VBD"] {
+				if s(b["VDI"]) != vdi {
+					continue
+				}
+				if s(b["type"]) == "CD" {
+					b["VDI"], b["empty"] = nullRef, true
+					continue
+				}
+				f.removeRef("VM", s(b["VM"]), "VBDs", ref)
+				f.del("VBD", ref)
 			}
 			f.srUse(s(rec["SR"]), -i64(rec["virtual_size"]))
 			f.del("VDI", vdi)
@@ -1989,4 +2090,59 @@ func (f *fakeXAPI) serveRRD(w http.ResponseWriter, r *http.Request) {
 	sb.WriteString("</data></xport>")
 	w.Header().Set("Content-Type", "text/xml")
 	io.WriteString(w, sb.String())
+}
+
+// fakeRFBBanner is what the fake console sends first, like a real RFB server.
+const fakeRFBBanner = "RFB 003.008\n"
+
+// serveConsole is the XAPI console tunnel: "CONNECT /console?uuid=<console uuid>"
+// authenticated by the session, answered with "200 OK" and then the raw RFB stream
+// of the VM (here: the RFB banner, then an echo of whatever the client sends).
+func (f *fakeXAPI) serveConsole(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
+	if !f.httpAuth(w, r) {
+		f.mu.Unlock()
+		return
+	}
+	if r.Method != http.MethodConnect {
+		f.mu.Unlock()
+		http.Error(w, "the console handler needs CONNECT", http.StatusMethodNotAllowed)
+		return
+	}
+	found := false
+	for _, c := range f.objs["console"] {
+		if s(c["uuid"]) == r.URL.Query().Get("uuid") {
+			found = true
+		}
+	}
+	f.mu.Unlock()
+	if !found {
+		http.Error(w, "Console not found", http.StatusNotFound)
+		return
+	}
+	hj, ok := w.(http.Hijacker)
+	if !ok {
+		http.Error(w, "no hijack", http.StatusInternalServerError)
+		return
+	}
+	conn, rw, err := hj.Hijack()
+	if err != nil {
+		return
+	}
+	go func() {
+		defer conn.Close()
+		rw.WriteString("HTTP/1.1 200 OK\r\nConnection: keep-alive\r\nCache-Control: no-cache, no-store\r\n\r\n" + fakeRFBBanner)
+		rw.Flush()
+		buf := make([]byte, 4096)
+		for {
+			n, err := rw.Read(buf)
+			if n > 0 {
+				rw.Write(buf[:n])
+				rw.Flush()
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
 }

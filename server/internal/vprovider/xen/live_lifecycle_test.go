@@ -450,8 +450,10 @@ func TestLive_ReconfigureVM(t *testing.T) {
 	fails(t, task, err, vp.ErrInvalidSpec)
 	task, err = p.ReconfigureVM(ctx, fkVMHalt, vp.VMReconfigureSpec{VCPUs: ptr(2), AddNICs: []vp.NICSpec{{NetworkID: "OpaqueRef:no"}}})
 	fails(t, task, err, vp.ErrInvalidSpec)
-	task, err = p.ReconfigureVM(ctx, fkVMHalt, vp.VMReconfigureSpec{Resources: &vp.ResourceSpec{CPUShares: 10}})
+	task, err = p.ReconfigureVM(ctx, fkVMHalt, vp.VMReconfigureSpec{Resources: &vp.ResourceSpec{CPUReservationMHz: 10}})
 	fails(t, task, err, vp.ErrUnsupported)
+	task, err = p.ReconfigureVM(ctx, fkVMHalt, vp.VMReconfigureSpec{VCPUs: ptr(2), Resources: &vp.ResourceSpec{CPUShares: 99999}})
+	fails(t, task, err, vp.ErrInvalidSpec)
 	if got := f.methods(); len(got) != 0 {
 		t.Errorf("rejected reconfigure specs sent %v", got)
 	}

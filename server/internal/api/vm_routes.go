@@ -69,12 +69,18 @@ func (s *Server) mountVMRoutes(pr chi.Router) {
 	// --- extension features (console / network write / storage+ISO) ---
 
 	// Graphical console (VNC/SPICE/RDP). Read-grade ticket, gated by vm.console.
+	// Is the console proxy (guacd) configured + reachable on this instance?
+	pr.With(az.RequirePermission("vm.read", nil)).Get("/vm/console/status", s.VMConsoleStatus)
 	pr.With(az.AuditWrap("vm.console"), az.RequirePermission("vm.console", scopeFromProvider)).
 		Get("/vm/providers/{providerID}/vms/{vmID}/console", s.VMConsole)
 	// Integrated interactive console websocket: bridges the browser (guacamole-
 	// common-js) to guacd to VNC/RDP. Gated by vm.console; Origin re-checked at upgrade.
 	pr.With(az.RequirePermission("vm.console", scopeFromProvider)).
 		Get("/vm/providers/{providerID}/vms/{vmID}/console/ws", s.VMConsoleWS)
+	// Native console websocket (no guacd): binary frames <-> the VM display's raw
+	// RFB stream (console_rfb.go). Same gate; a 403 is audited, as are sessions.
+	pr.With(s.consoleAuditDenied("vm.console"), az.RequirePermission("vm.console", scopeFromProvider)).
+		Get("/vm/providers/{providerID}/vms/{vmID}/console/rfb", s.VMConsoleRFB)
 
 	// Virtual network create/delete.
 	pr.With(az.AuditWrap("vm.network.create"), az.RequireAAL, az.RequirePermission("vm.network.write", scopeFromProvider)).

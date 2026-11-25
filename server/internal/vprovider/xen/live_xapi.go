@@ -15,8 +15,8 @@
 //     mutating calls too).
 //   - XAPI Failures are mapped to the contract sentinels by mapXapiErr.
 //
-// The operations themselves live in live_inventory.go, live_ops.go,
-// live_metrics.go, live_events.go and live_export.go.
+// The operations themselves live in live_records.go, live_ops.go, live_storage.go,
+// live_guest.go, live_metrics.go, live_events.go and live_export.go.
 package xen
 
 import (
@@ -38,10 +38,18 @@ import (
 
 // LiveCaps is what a LIVE XAPI provider advertises: every operation below is
 // implemented against XAPI and exercised by the wire-protocol tests
-// (live_*_test.go). Bits for optional interfaces that are NOT implemented for XAPI
-// (console, network write, storage write, guest agent, resource control, disk QoS,
-// storage migration, disk import) are deliberately absent.
-const LiveCaps = FullCaps | vp.CapMaintenance | vp.CapTemplates | vp.CapDiskResize | vp.CapHotPlug
+// (live_*_test.go). Beyond the core contract: host maintenance, templates, disk
+// resize, hot-plug + ISO mount, storage volumes (list / create / delete), guest info
+// from the Xen guest tools and CPU / memory resource control.
+//
+// The graphical console is offered as a stream (vp.ConsoleStreamProvider,
+// CapConsoleStream): XAPI tunnels VNC over an HTTP CONNECT.
+//
+// Deliberately absent: CapConsole (there is no dialable VNC port, which is what the
+// host:port ConsoleEndpoint describes), network write,
+// disk QoS, storage migration, disk import.
+const LiveCaps = FullCaps | vp.CapMaintenance | vp.CapTemplates | vp.CapDiskResize | vp.CapHotPlug |
+	vp.CapStorageWrite | vp.CapGuestAgent | vp.CapResourceControl | vp.CapConsoleStream
 
 const (
 	// rpcTimeout bounds an ordinary XML-RPC call.

@@ -13,20 +13,20 @@
 
 import { useEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
-import type { VM, VMCapability } from "../lib/types";
+import type { VM, VMCapability, VMPowerOp } from "../lib/types";
 import {
   gateVMAction,
   gateVMConsole,
   gateVMHotPlug,
   gateVMTemplate,
   gateVMBackup,
+  hasVMCap,
   type GateResult,
 } from "../lib/rbac";
 import { ActionButton } from "./ActionButton";
 import {
   IconPlay,
   IconPower,
-  IconStop,
   IconRestart,
   IconPause,
   IconSnapshot,
@@ -47,7 +47,7 @@ import {
 
 /** Everything the bar/menu drives — all already provided by useVMActions(). */
 export interface VMActionHandlers {
-  onPower: (vm: VM, op: "start" | "stop" | "reset" | "suspend" | "resume") => void;
+  onPower: (vm: VM, op: VMPowerOp) => void;
   onSnapshot: (vm: VM) => void;
   onManageSnapshots?: (vm: VM) => void;
   onClone: (vm: VM) => void;
@@ -84,6 +84,16 @@ function deleteGate(vm: VM, base: GateResult, permissions: string[] | undefined)
   if (protectedBlock)
     return { allowed: false, reason: "Protected — only an administrator can override deletion" };
   return base;
+}
+
+/**
+ * Narrow a capability/permission gate by the VM's power state, so the menu never
+ * offers an operation the hypervisor would answer with 409 (e.g. shutting down a
+ * VM that is already off).
+ */
+function whenState(gate: GateResult, ok: boolean, reason: string): GateResult {
+  if (!gate.allowed) return gate;
+  return ok ? gate : { allowed: false, reason };
 }
 
 export function VMActions(props: Props) {
@@ -307,10 +317,18 @@ function ActionsMenu(props: Props & { compact?: boolean }) {
 
   const gStart = gateVMAction("start", caps, permissions);
   const gResume = gateVMAction("resume", caps, permissions);
-  const gStop = gateVMAction("stop", caps, permissions);
-  const gReset = gateVMAction("reset", caps, permissions);
-  const gSuspend = gateVMAction("suspend", caps, permissions);
+  // Power operations (start/stop/reset/suspend/resume + the hard "poweroff");
+  // each is offered once, and only in a state where it applies.
+  const gStop = whenState(gateVMAction("stop", caps, permissions), running || suspended, "The VM is already powered off");
+  const gReset = whenState(gateVMAction("reset", caps, permissions), running, "The VM is not running");
+  const gSuspend = whenState(gateVMAction("suspend", caps, permissions), running, "The VM is not running");
+  // Hard power-off: same permission as a shut down, only for a running/paused VM.
+  const gPowerOff = whenState(gateVMAction("stop", caps, permissions), running || suspended, "The VM is already powered off");
   const gSnapshot = gateVMAction("snapshot", caps, permissions);
+  // Listing snapshots is a read; it only needs the provider to support snapshots.
+  const gSnapshotList: GateResult = hasVMCap(caps, "snapshot")
+    ? { allowed: true, reason: "" }
+    : { allowed: false, reason: "Provider does not support snapshots" };
   const gHotPlug = gateVMHotPlug(caps, permissions);
   const gClone = gateVMAction("clone", caps, permissions);
   const gMigrate = gateVMAction("migrate", caps, permissions);
@@ -407,7 +425,9 @@ function ActionsMenu(props: Props & { compact?: boolean }) {
                   )
                 : null}
               {item("Shut Down", <IconPower size={15} />, gStop, () => props.onPower(vm, "stop"))}
-              {item("Power Off", <IconStop size={15} />, gStop, () => props.onPower(vm, "stop"))}
+              {item("Power Off (force)", <IconPower size={15} style={{ color: "var(--danger)" }} />, gPowerOff, () =>
+                props.onPower(vm, "poweroff"),
+              )}
               {item("Reset", <IconRestart size={15} />, gReset, () => props.onPower(vm, "reset"))}
               {item("Suspend", <IconPause size={15} />, gSuspend, () => props.onPower(vm, "suspend"))}
             </>,
@@ -420,7 +440,7 @@ function ActionsMenu(props: Props & { compact?: boolean }) {
               <div className="menu-sublabel">Snapshots</div>
               {item("Take Snapshot…", <IconSnapshot size={15} />, gSnapshot, () => props.onSnapshot(vm))}
               {props.onManageSnapshots
-                ? item("Manage Snapshots", <IconSnapshot size={15} />, { allowed: true, reason: "" }, () =>
+                ? item("Manage Snapshots", <IconSnapshot size={15} />, gSnapshotList, () =>
                     props.onManageSnapshots!(vm),
                   )
                 : null}
@@ -478,9 +498,11 @@ function ActionsMenu(props: Props & { compact?: boolean }) {
 function PowerSubmenu(props: Props) {
   const { vm, caps, permissions } = props;
   const suspended = vm.state === "suspended" || vm.state === "paused";
+  const running = vm.state === "running";
   const gStop = gateVMAction("stop", caps, permissions);
-  const gReset = gateVMAction("reset", caps, permissions);
-  const gSuspend = gateVMAction("suspend", caps, permissions);
+  const gPowerOff = whenState(gStop, running || suspended, "The VM is already powered off");
+  const gReset = whenState(gateVMAction("reset", caps, permissions), running, "The VM is not running");
+  const gSuspend = whenState(gateVMAction("suspend", caps, permissions), running, "The VM is not running");
   const gResume = gateVMAction("resume", caps, permissions);
 
   const it = (label: string, icon: ReactNode, gate: GateResult, onClick: () => void) => (
@@ -499,9 +521,10 @@ function PowerSubmenu(props: Props) {
   return (
     <>
       <div className="menu-sublabel">Power</div>
-      {it("Shut Down Guest", <IconPower size={15} />, gStop, () => props.onPower(vm, "stop"))}
-      {it("Power Off", <IconStop size={15} />, gStop, () => props.onPower(vm, "stop"))}
-      {it("Restart Guest", <IconRestart size={15} />, gReset, () => props.onPower(vm, "reset"))}
+      {it("Shut Down", <IconPower size={15} />, gStop, () => props.onPower(vm, "stop"))}
+      {it("Power Off (force)", <IconPower size={15} style={{ color: "var(--danger)" }} />, gPowerOff, () =>
+        props.onPower(vm, "poweroff"),
+      )}
       {it("Reset", <IconRestart size={15} />, gReset, () => props.onPower(vm, "reset"))}
       {it("Suspend", <IconPause size={15} />, gSuspend, () => props.onPower(vm, "suspend"))}
       {suspended ? it("Resume", <IconPlay size={15} />, gResume, () => props.onPower(vm, "resume")) : null}

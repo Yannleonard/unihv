@@ -10,7 +10,7 @@ interface Props {
 export function PageHeader({ title, subtitle, actions }: Props) {
   return (
     <div className="page-header">
-      <div>
+      <div className="page-heading">
         <h1 className="page-title">{title}</h1>
         {subtitle ? <div className="page-subtitle">{subtitle}</div> : null}
       </div>

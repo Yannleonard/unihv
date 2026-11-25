@@ -87,7 +87,7 @@ type VM struct {
 	// SnapshotCount is the number of snapshots (0 if none/unknown).
 	SnapshotCount int `json:"snapshotCount"`
 
-	CreatedAt time.Time `json:"createdAt,omitempty"`
+	CreatedAt time.Time `json:"createdAt,omitzero"`
 
 	// Protected marks system/critical VMs the UI must not delete by accident
 	// (defense-in-depth with RBAC), mirroring Castor's Workload.Protected.
@@ -217,7 +217,7 @@ type Snapshot struct {
 	ParentID    string    `json:"parentId,omitempty"`
 	HasMemory   bool      `json:"hasMemory"`
 	IsCurrent   bool      `json:"isCurrent"`
-	CreatedAt   time.Time `json:"createdAt"`
+	CreatedAt   time.Time `json:"createdAt,omitzero"`
 
 	// DiskOnly marks a snapshot that captured disks only (no VM state).
 	DiskOnly bool `json:"diskOnly,omitempty"`

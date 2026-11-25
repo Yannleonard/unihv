@@ -18,6 +18,7 @@ import { useSelectedHost } from "../lib/hostStore";
 import { PageHeader } from "../components/PageHeader";
 import { DataTable, type Column } from "../components/DataTable";
 import { LoadingFill } from "../components/Spinner";
+import { QueryError } from "../components/QueryError";
 import { Modal } from "../components/Modal";
 import { ActionButton } from "../components/ActionButton";
 import { CapabilityGate } from "../components/CapabilityGate";
@@ -264,9 +265,11 @@ export function Backups() {
         </div>
       </div>
 
+      {query.isError ? <QueryError what="the backups" error={query.error} onRetry={() => query.refetch()} /> : null}
+
       {query.isLoading ? (
         <LoadingFill label="Loading backups…" />
-      ) : (
+      ) : query.isError && !query.data ? null : (
         <DataTable
           columns={columns}
           rows={filtered}
@@ -274,8 +277,12 @@ export function Backups() {
           defaultSortKey="created"
           defaultSortDir="desc"
           emptyIcon={<IconVolumes size={40} />}
-          emptyTitle="No backups"
-          emptyMessage="Back up a volume from the Volumes page to create an archive."
+          emptyTitle={backups.length === 0 ? "No backups" : "No matching backups"}
+          emptyMessage={
+            backups.length === 0
+              ? "Back up a volume from the Volumes page to create an archive."
+              : "Try a different search term."
+          }
         />
       )}
 

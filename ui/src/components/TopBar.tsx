@@ -1,17 +1,25 @@
 // ui/src/components/TopBar.tsx
 //
-// Top bar: breadcrumb-ish page title, host switcher, degraded indicator, live
-// WebSocket status, and the user menu (profile / logout).
+// Top bar: section / page breadcrumb, health indicators, live WebSocket status,
+// theme toggle, container-host switcher and the user menu (profile / logout).
+//
+// Health indicators are deliberately specific. A hypervisor connection in error
+// is flagged; a container host that is degraded is flagged; but an instance
+// with NO reachable container engine at all is not an incident for a
+// hypervisor console, so it is shown neutrally on the host switcher instead.
 
 import { useEffect, useRef, useState } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
 import { useAuth } from "../lib/auth";
 import { api } from "../lib/api";
-import { useHosts } from "../lib/hooks";
+import { useHosts, useHvConnections } from "../lib/hooks";
 import { useHostStore } from "../lib/hostStore";
+import { hostNeedsAttention } from "../lib/engine";
 import { wsClient } from "../lib/ws";
 import { toast, toastError } from "../lib/toast";
 import { StatusDot } from "./StatusDot";
+import { navMatch } from "./Sidebar";
+import { useTheme } from "./theme";
 import {
   IconChevronDown,
   IconHosts,
@@ -19,35 +27,31 @@ import {
   IconLogout,
   IconAlert,
   IconCheck,
+  IconSun,
+  IconMoon,
 } from "./icons";
 
-const TITLES: Record<string, string> = {
-  "/": "Dashboard",
-  "/hosts": "Hosts",
-  "/workloads": "Workloads",
-  "/images": "Images",
-  "/networks": "Networks",
-  "/volumes": "Volumes",
-  "/swarm": "Swarm",
-  "/k8s": "Kubernetes",
-  "/audit": "Audit log",
-  "/users": "Users",
-  "/roles": "Roles",
-  "/settings": "Settings",
-  "/profile": "Profile",
-};
-
-function titleFor(pathname: string): string {
-  if (pathname.startsWith("/workloads/")) return "Workload detail";
-  return TITLES[pathname] ?? "Castor";
+/** Routes that are not nav entries themselves (detail / create / account pages). */
+function crumbsFor(pathname: string): { group?: string; title: string } {
+  if (pathname === "/profile") return { group: "Account", title: "Profile & security" };
+  if (pathname === "/vms/new") return { group: "Virtual Machines", title: "New virtual machine" };
+  if (pathname.startsWith("/vms/")) return { group: "Virtual Machines", title: "Details" };
+  if (pathname.startsWith("/workloads/")) return { group: "Workloads", title: "Details" };
+  if (pathname === "/stacks/new") return { group: "Stacks", title: "New stack" };
+  if (pathname.startsWith("/stacks/")) return { group: "Stacks", title: "Details" };
+  const m = navMatch(pathname);
+  if (m) return { group: m.group, title: m.label };
+  return { title: "Page not found" };
 }
 
 export function TopBar() {
   const location = useLocation();
   const navigate = useNavigate();
-  const { user, clear } = useAuth();
+  const { user, clear, can } = useAuth();
   const { data: hosts } = useHosts();
+  const hvQ = useHvConnections({ enabled: can("vm.read") });
   const { selectedHostId, setSelectedHost } = useHostStore();
+  const { theme, toggle: toggleTheme } = useTheme();
 
   const [hostMenu, setHostMenu] = useState(false);
   const [userMenu, setUserMenu] = useState(false);
@@ -62,12 +66,34 @@ export function TopBar() {
       if (hostRef.current && !hostRef.current.contains(e.target as Node)) setHostMenu(false);
       if (userRef.current && !userRef.current.contains(e.target as Node)) setUserMenu(false);
     };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setHostMenu(false);
+        setUserMenu(false);
+      }
+    };
     document.addEventListener("mousedown", onDoc);
-    return () => document.removeEventListener("mousedown", onDoc);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onDoc);
+      document.removeEventListener("keydown", onKey);
+    };
   }, []);
 
-  const currentHost = (hosts ?? []).find((h) => h.id === selectedHostId);
-  const anyDegraded = (hosts ?? []).some((h) => h.degraded || h.status !== "connected");
+  // Keep the document title in step with the page.
+  const crumbs = crumbsFor(location.pathname);
+  useEffect(() => {
+    document.title = `${crumbs.title} · UniHV`;
+  }, [crumbs.title]);
+
+  const hostList = hosts ?? [];
+  const currentHost = hostList.find((h) => h.id === selectedHostId);
+  const anyEngine = hostList.some((h) => h.status === "connected");
+  // Only meaningful when at least one engine IS reachable: then a degraded or
+  // unreachable sibling is a real partial outage.
+  // A host that simply has no container engine ("not_connected") is not one.
+  const hostsDegraded = anyEngine && hostList.some(hostNeedsAttention);
+  const hvErrors = (hvQ.data ?? []).filter((c) => c.enabled && c.status === "error").length;
 
   const logout = async () => {
     try {
@@ -85,41 +111,95 @@ export function TopBar() {
 
   return (
     <header className="topbar">
-      <div className="crumbs">
-        <span className="muted">Castor</span>
-        <span className="sep">/</span>
-        <span className="current truncate">{titleFor(location.pathname)}</span>
-      </div>
+      <nav className="crumbs" aria-label="Breadcrumb">
+        {crumbs.group ? (
+          <>
+            <span className="crumb-group">{crumbs.group}</span>
+            <span className="sep" aria-hidden>
+              /
+            </span>
+          </>
+        ) : null}
+        <span className="current truncate" aria-current="page">
+          {crumbs.title}
+        </span>
+      </nav>
 
       <span className="spacer" />
 
-      {anyDegraded ? (
-        <span className="degraded-pill" title="One or more hosts/providers are degraded">
+      {hvErrors > 0 ? (
+        <button
+          type="button"
+          className="status-pill warn"
+          onClick={() => navigate("/vm/connections")}
+          title="Open hypervisor connections"
+        >
           <IconAlert size={13} />
-          Degraded
-        </span>
+          <span className="status-pill-text">
+            {hvErrors} hypervisor{hvErrors === 1 ? "" : "s"} unreachable
+          </span>
+        </button>
       ) : null}
 
-      <span className="ws-pill" title={wsOpen ? "Live updates connected" : "Live updates offline"}>
+      {hostsDegraded ? (
+        <button
+          type="button"
+          className="status-pill warn"
+          onClick={() => navigate("/hosts")}
+          title="One or more container hosts are degraded or unreachable"
+        >
+          <IconAlert size={13} />
+          <span className="status-pill-text">Container host degraded</span>
+        </button>
+      ) : null}
+
+      <span
+        className="ws-pill"
+        role="status"
+        title={wsOpen ? "Live updates connected" : "Live updates offline — data refreshes by polling"}
+      >
         <StatusDot color={wsOpen ? "var(--success)" : "var(--state-stopped)"} pulse={wsOpen} />
-        Live
+        <span>{wsOpen ? "Live" : "Offline"}</span>
       </span>
 
-      {/* host switcher */}
+      <button
+        type="button"
+        className="btn btn-ghost btn-icon"
+        onClick={toggleTheme}
+        aria-label={theme === "dark" ? "Switch to light theme" : "Switch to dark theme"}
+        title={theme === "dark" ? "Switch to light theme" : "Switch to dark theme"}
+      >
+        {theme === "dark" ? <IconSun size={17} /> : <IconMoon size={17} />}
+      </button>
+
+      {/* container-host switcher */}
       <div className="host-switcher" ref={hostRef}>
-        <button className="host-btn" onClick={() => setHostMenu((v) => !v)} aria-haspopup="menu">
-          <IconHosts size={16} />
-          <span className="truncate" style={{ maxWidth: 160 }}>
-            {currentHost?.name ?? selectedHostId}
-          </span>
-          {currentHost ? <StatusDot hostStatus={currentHost.status} /> : null}
+        <button
+          type="button"
+          className="host-btn"
+          onClick={() => setHostMenu((v) => !v)}
+          aria-haspopup="menu"
+          aria-expanded={hostMenu}
+          aria-label={`Container host: ${currentHost?.name ?? selectedHostId}`}
+          title="Container host used by the Containers and Orchestrators pages"
+        >
+          <IconHosts size={15} />
+          <span className="truncate host-btn-name">{currentHost?.name ?? selectedHostId}</span>
+          {currentHost ? (
+            anyEngine ? (
+              <StatusDot hostStatus={currentHost.status} />
+            ) : (
+              <StatusDot color="var(--state-stopped)" pulse={false} title="No container engine connected" />
+            )
+          ) : null}
           <IconChevronDown size={14} />
         </button>
         {hostMenu ? (
-          <div className="menu-pop" role="menu">
-            <div className="menu-header text-xs muted">Hosts</div>
-            {(hosts ?? []).map((h) => (
+          <div className="menu-pop" role="menu" aria-label="Container hosts">
+            <div className="menu-header text-xs muted">Container hosts</div>
+            {hostList.map((h) => (
               <button
+                type="button"
                 key={h.id}
                 className={`menu-item${h.id === selectedHostId ? " active" : ""}`}
                 onClick={() => {
@@ -129,47 +209,57 @@ export function TopBar() {
                 role="menuitemradio"
                 aria-checked={h.id === selectedHostId}
               >
-                <StatusDot hostStatus={h.status} />
+                <StatusDot hostStatus={h.status} pulse={false} />
                 <span className="truncate" style={{ flex: 1 }}>
                   {h.name}
                 </span>
+                {h.status !== "connected" ? <span className="text-xs muted">not connected</span> : null}
                 {h.id === selectedHostId ? <IconCheck size={14} /> : null}
               </button>
             ))}
-            {(hosts ?? []).length === 0 ? <div className="menu-item muted">No hosts</div> : null}
+            {hostList.length === 0 ? <div className="menu-empty">No container hosts</div> : null}
           </div>
         ) : null}
       </div>
 
       {/* user menu */}
       <div className="host-switcher" ref={userRef}>
-        <button className="user-btn" onClick={() => setUserMenu((v) => !v)} aria-haspopup="menu">
-          <span className="avatar">{initials}</span>
-          <span className="truncate" style={{ maxWidth: 120 }}>
-            {user?.username}
+        <button
+          type="button"
+          className="user-btn"
+          onClick={() => setUserMenu((v) => !v)}
+          aria-haspopup="menu"
+          aria-expanded={userMenu}
+          aria-label={`Account menu for ${user?.username ?? "user"}`}
+        >
+          <span className="avatar" aria-hidden>
+            {initials}
           </span>
+          <span className="truncate user-btn-name">{user?.username}</span>
           <IconChevronDown size={14} />
         </button>
         {userMenu ? (
-          <div className="menu-pop" role="menu">
+          <div className="menu-pop" role="menu" aria-label="Account">
             <div className="menu-header">
-              <div className="text-sm" style={{ fontWeight: 600 }}>
+              <div className="text-sm truncate" style={{ fontWeight: 600 }}>
                 {user?.username}
               </div>
               {user?.email ? <div className="text-xs muted truncate">{user.email}</div> : null}
             </div>
             <div className="menu-divider" />
             <button
+              type="button"
               className="menu-item"
+              role="menuitem"
               onClick={() => {
                 setUserMenu(false);
                 navigate("/profile");
               }}
             >
               <IconProfile size={16} />
-              Profile & security
+              Profile &amp; security
             </button>
-            <button className="menu-item" onClick={logout} style={{ color: "var(--danger)" }}>
+            <button type="button" className="menu-item is-danger" role="menuitem" onClick={logout}>
               <IconLogout size={16} />
               Sign out
             </button>

@@ -7,18 +7,27 @@
 // click via CapabilityGate (provider capability + RBAC permission); the backend
 // re-checks. Pod rows remain click-through to the detail view.
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useNavigate } from "react-router-dom";
 import { useQueryClient } from "@tanstack/react-query";
 import { api } from "../lib/api";
 import { useAuth } from "../lib/auth";
 import { useK8sPods, useK8sDeployments, useK8sNodes, useK8sPodMetrics, useCapabilityLookup } from "../lib/hooks";
 import { useSelectedHost } from "../lib/hostStore";
-import { gateK8s, gateExec, gateLogs } from "../lib/rbac";
+import { can, gateK8s, gateExec, gateLogs, type GateResult } from "../lib/rbac";
+import {
+  canReadTab,
+  firstReadableTab,
+  listPhase,
+  requireProvider,
+  rows,
+  type QueryLike,
+} from "../lib/orchestrators";
 import { subscribeExec, subscribeLogs } from "../lib/ws";
 import { PageHeader } from "../components/PageHeader";
 import { DataTable, type Column } from "../components/DataTable";
 import { LoadingFill } from "../components/Spinner";
+import { QueryError } from "../components/QueryError";
 import { StateBadge } from "../components/StateBadge";
 import { OrchestratorBadge } from "../components/OrchestratorBadge";
 import { ActionButton } from "../components/ActionButton";
@@ -37,12 +46,50 @@ import {
   bytesToQuantity,
   type K8sPairDraft,
 } from "../components/ResourceFields";
-import { IconKube, IconRefresh, IconPlus, IconTrash, IconRestart, IconScale, IconEdit, IconHelp, IconCopy, IconCheck, IconTerminal, IconLogs } from "../components/icons";
+import { IconKube, IconRefresh, IconPlus, IconTrash, IconRestart, IconScale, IconEdit, IconHelp, IconCopy, IconCheck, IconTerminal, IconLogs, IconLock } from "../components/icons";
 import { toast, toastError } from "../lib/toast";
 import { cleanName, timeAgo, formatBytes } from "../lib/format";
 import { podQosClass, type K8sApplyResult, type K8sContainerResources, type K8sDeployment, type K8sNode, type PodMetric, type Workload } from "../lib/types";
 
 type Section = "pods" | "deployments" | "nodes";
+
+const SECTIONS: readonly Section[] = ["pods", "deployments", "nodes"];
+
+// Read permission behind each tab (mirrors the server router). A tab the user
+// may not read fires no query and shows a "not permitted" state.
+const SECTION_READ_PERM: Record<Section, string> = {
+  pods: "k8s.pod.read",
+  deployments: "k8s.deployment.read",
+  nodes: "k8s.node.read",
+};
+
+const SECTION_WHAT: Record<Section, string> = {
+  pods: "the pods",
+  deployments: "the deployments",
+  nodes: "the nodes",
+};
+
+// One list state at a time: loading · error · (stale banner +) the table. An
+// empty list is rendered by the table's own empty state.
+function ListBody({
+  q,
+  what,
+  children,
+}: {
+  q: QueryLike & { refetch: () => unknown };
+  what: string;
+  children: ReactNode;
+}) {
+  const phase = listPhase(q);
+  if (phase === "loading") return <LoadingFill label={`Loading ${what}…`} />;
+  if (phase === "error") return <QueryError what={what} error={q.error} onRetry={() => q.refetch()} />;
+  return (
+    <>
+      {phase === "stale" ? <QueryError what={what} error={q.error} onRetry={() => q.refetch()} /> : null}
+      {children}
+    </>
+  );
+}
 
 // Split a pod id "<ns>/<pod>" into its parts (ns may be empty when not encoded).
 function splitPodId(id: string): { ns: string; name: string } {
@@ -67,7 +114,7 @@ function InlineCommand({ command }: { command: string }) {
       toast.success("Copied to clipboard");
       setTimeout(() => setCopied(false), 1600);
     } catch {
-      toast.error("Copied to clipboard", command);
+      toast.error("Could not copy to the clipboard", "Select the command and copy it manually.");
     }
   };
   return (
@@ -88,35 +135,52 @@ export function K8sWorkloads() {
   const { capsForKind } = useCapabilityLookup();
   const caps = capsForKind("kubernetes");
 
-  const [section, setSection] = useState<Section>("pods");
+  const [section, setSection] = useState<Section>(() =>
+    firstReadableTab(SECTIONS, SECTION_READ_PERM, permissions),
+  );
   const [namespace, setNamespace] = useState("");
 
-  const podsQ = useK8sPods(hostId, namespace, section === "pods");
-  const deploysQ = useK8sDeployments(hostId, namespace, section === "deployments");
-  const nodesQ = useK8sNodes(hostId, section === "nodes");
+  // A query is only fired for the active tab AND when the user holds its read
+  // permission (no background 403 polling).
+  const on = (s: Section) => section === s && canReadTab(s, SECTION_READ_PERM, permissions);
+  const canReadMetrics = can(permissions, "k8s.metrics.read");
+
+  const podsQ = useK8sPods(hostId, namespace, on("pods"));
+  const deploysQ = useK8sDeployments(hostId, namespace, on("deployments"));
+  const nodesQ = useK8sNodes(hostId, on("nodes"));
   // Live per-pod usage (metrics-server) — keyed by "<ns>/<name>" for the columns.
   // available:false when metrics-server is not installed (columns then show "—").
-  const podMetricsQ = useK8sPodMetrics(hostId, namespace, section === "pods");
+  const podMetricsQ = useK8sPodMetrics(hostId, namespace, on("pods") && canReadMetrics);
   const podMetrics = useMemo(() => {
     const m = new Map<string, PodMetric>();
     if (podMetricsQ.data?.available) {
-      for (const p of podMetricsQ.data.items) m.set(`${p.namespace}/${p.name}`, p);
+      for (const p of rows(podMetricsQ.data.items)) m.set(`${p.namespace}/${p.name}`, p);
     }
     return m;
   }, [podMetricsQ.data]);
-  const metricsAvailable = !!podMetricsQ.data?.available;
+  // Why the CPU / Memory columns are blank ("" when live usage is being served).
+  const metricsError = podMetricsQ.isError && !podMetricsQ.data;
+  const metricsHint: ReactNode = !canReadMetrics ? (
+    <>CPU / memory columns are blank — you lack the <span className="mono">k8s.metrics.read</span> permission.</>
+  ) : podMetricsQ.data && !podMetricsQ.data.available ? (
+    <>
+      CPU / memory columns are blank — install <span className="mono">metrics-server</span> for live pod usage.
+    </>
+  ) : null;
 
-  // Write affordance gates.
-  const scaleGate = gateK8s("scale", caps, permissions);
-  const restartGate = gateK8s("restart", caps, permissions);
-  const resourcesGate = gateK8s("resources", caps, permissions);
-  const deleteGate = gateK8s("delete", caps, permissions);
-  const applyGate = gateK8s("apply", caps, permissions);
+  // Write affordance gates. A missing Kubernetes provider closes every one of
+  // them (nothing to write to), on top of the capability + permission checks.
+  const gated = (g: GateResult) => requireProvider(g, caps, "Kubernetes");
+  const scaleGate = gated(gateK8s("scale", caps, permissions));
+  const restartGate = gated(gateK8s("restart", caps, permissions));
+  const resourcesGate = gated(gateK8s("resources", caps, permissions));
+  const deleteGate = gated(gateK8s("delete", caps, permissions));
+  const applyGate = gated(gateK8s("apply", caps, permissions));
   // Pod exec / logs reuse the generic capability gates (CapExec / CapLogs +
   // docker.container.exec / .logs — the same permissions the WS server enforces
   // for pod targets).
-  const execGate = gateExec(caps, permissions);
-  const logsGate = gateLogs(caps, permissions);
+  const execGate = gated(gateExec(caps, permissions));
+  const logsGate = gated(gateLogs(caps, permissions));
 
   // Modal / dialog state.
   const [helpOpen, setHelpOpen] = useState(false);
@@ -132,17 +196,22 @@ export function K8sWorkloads() {
   // Namespace options derived from whatever we've loaded.
   const namespaces = useMemo(() => {
     const set = new Set<string>();
-    for (const p of podsQ.data ?? []) {
+    for (const p of rows(podsQ.data)) {
       const ns = p.id.includes("/") ? p.id.split("/")[0]! : "";
       if (ns) set.add(ns);
     }
-    for (const d of deploysQ.data ?? []) if (d.namespace) set.add(d.namespace);
+    for (const d of rows(deploysQ.data)) if (d.namespace) set.add(d.namespace);
+    // Keep the selected namespace selectable even when it currently has no rows.
+    if (namespace) set.add(namespace);
     return Array.from(set).sort();
-  }, [podsQ.data, deploysQ.data]);
+  }, [podsQ.data, deploysQ.data, namespace]);
 
   const refetch = () => {
-    if (section === "pods") podsQ.refetch();
-    else if (section === "deployments") deploysQ.refetch();
+    if (!canReadTab(section, SECTION_READ_PERM, permissions)) return;
+    if (section === "pods") {
+      podsQ.refetch();
+      if (canReadMetrics) podMetricsQ.refetch();
+    } else if (section === "deployments") deploysQ.refetch();
     else nodesQ.refetch();
   };
 
@@ -376,15 +445,10 @@ export function K8sWorkloads() {
         </span>
       ),
     },
-    { key: "roles", header: "Roles", cell: (n) => <span className="row-wrap" style={{ gap: 4 }}>{n.roles.length ? n.roles.map((r) => <span key={r} className="chip text-xs">{r}</span>) : <span className="muted">—</span>}</span> },
+    { key: "roles", header: "Roles", cell: (n) => <span className="row-wrap" style={{ gap: 4 }}>{rows(n.roles).length ? rows(n.roles).map((r) => <span key={r} className="chip text-xs">{r}</span>) : <span className="muted">—</span>}</span> },
     { key: "version", header: "Version", sortValue: (n) => n.version, cell: (n) => <span className="mono text-xs">{n.version}</span> },
     { key: "ip", header: "Internal IP", cell: (n) => <span className="mono text-xs muted">{n.internalIP || "—"}</span> },
   ];
-
-  const loading =
-    (section === "pods" && podsQ.isLoading) ||
-    (section === "deployments" && deploysQ.isLoading) ||
-    (section === "nodes" && nodesQ.isLoading);
 
   // --- deployment write handlers ---
   const doRestart = async () => {
@@ -481,66 +545,84 @@ export function K8sWorkloads() {
         </button>
       </div>
 
-      {loading ? (
-        <LoadingFill label="Loading Kubernetes data…" />
+      {!canReadTab(section, SECTION_READ_PERM, permissions) ? (
+        <div className="card">
+          <EmptyState
+            icon={<IconLock size={40} />}
+            title="Not permitted"
+            message={`You lack the ${SECTION_READ_PERM[section]} permission required to view ${SECTION_WHAT[section]}.`}
+          />
+        </div>
       ) : section === "pods" ? (
-        (podsQ.isError || (podsQ.data ?? []).length === 0) && !namespace ? (
-          <div className="card">
-            <EmptyState
-              icon={<IconKube size={40} />}
-              title="No Kubernetes cluster reachable"
-              message="Castor connects to an existing cluster through a mounted kubeconfig. Mount your kubeconfig into the container and point CASTOR_KUBECONFIG at it, then make sure its server address is reachable from inside the container."
-              action={
-                <div className="help-guide">
-                  <ActionButton variant="primary" onClick={() => setHelpOpen(true)}>
-                    <IconHelp size={15} />
-                    Show setup guide
-                  </ActionButton>
-                  <div className="help-guide-cmd">
-                    <InlineCommand command="-v $HOME/.kube/config:/home/nonroot/.kube/config:ro -e CASTOR_KUBECONFIG=/home/nonroot/.kube/config" />
+        <ListBody q={podsQ} what={SECTION_WHAT.pods}>
+          {rows(podsQ.data).length === 0 && !namespace ? (
+            // The pod list is served from the server's periodic cluster poll: an
+            // unreachable cluster yields an empty list, not an error. A reachable
+            // cluster always reports system pods, so say what to check.
+            <div className="card">
+              <EmptyState
+                icon={<IconKube size={40} />}
+                title="No pods reported"
+                message="The cluster returned no pods in any namespace. A reachable cluster normally reports its system pods, so check that the server address in the kubeconfig (CASTOR_KUBECONFIG) is reachable from the UniHV server."
+                action={
+                  <div className="help-guide">
+                    <ActionButton variant="primary" onClick={() => setHelpOpen(true)}>
+                      <IconHelp size={15} />
+                      Show setup guide
+                    </ActionButton>
+                    <div className="help-guide-cmd">
+                      <InlineCommand command="-v $HOME/.kube/config:/home/nonroot/.kube/config:ro -e CASTOR_KUBECONFIG=/home/nonroot/.kube/config" />
+                    </div>
                   </div>
+                }
+              />
+            </div>
+          ) : (
+            <div className="col" style={{ gap: "var(--sp-3)" }}>
+              {metricsError ? (
+                <QueryError what="live pod metrics" error={podMetricsQ.error} onRetry={() => podMetricsQ.refetch()} />
+              ) : metricsHint ? (
+                <div className="text-xs muted" style={{ display: "flex", gap: "var(--sp-2)", alignItems: "center" }}>
+                  <IconKube size={14} />
+                  <span>{metricsHint}</span>
                 </div>
-              }
-            />
-          </div>
-        ) : (
-          <div className="col" style={{ gap: "var(--sp-3)" }}>
-            {!metricsAvailable && (podsQ.data ?? []).length > 0 ? (
-              <div className="text-xs muted" style={{ display: "flex", gap: "var(--sp-2)", alignItems: "center" }}>
-                <IconKube size={14} />
-                CPU / memory columns are blank — install <span className="mono">metrics-server</span> for live pod usage.
-              </div>
-            ) : null}
-            <DataTable
-              columns={podCols}
-              rows={podsQ.data ?? []}
-              rowKey={(p) => p.id}
-              defaultSortKey="name"
-              onRowClick={(p) => navigate(`/workloads/${encodeURIComponent(hostId)}/${encodeURIComponent(p.id)}`)}
-              emptyIcon={<IconKube size={40} />}
-              emptyTitle="No pods"
-              emptyMessage="No Kubernetes cluster is reachable, or the namespace is empty."
-            />
-          </div>
-        )
+              ) : null}
+              <DataTable
+                columns={podCols}
+                rows={rows(podsQ.data)}
+                rowKey={(p) => p.id}
+                defaultSortKey="name"
+                onRowClick={(p) => navigate(`/workloads/${encodeURIComponent(hostId)}/${encodeURIComponent(p.id)}`)}
+                emptyIcon={<IconKube size={40} />}
+                emptyTitle="No pods"
+                emptyMessage="No pods in this namespace."
+              />
+            </div>
+          )}
+        </ListBody>
       ) : section === "deployments" ? (
-        <DataTable
-          columns={deployCols}
-          rows={deploysQ.data ?? []}
-          rowKey={(d) => `${d.namespace}/${d.name}`}
-          defaultSortKey="name"
-          emptyIcon={<IconKube size={40} />}
-          emptyTitle="No deployments"
-        />
+        <ListBody q={deploysQ} what={SECTION_WHAT.deployments}>
+          <DataTable
+            columns={deployCols}
+            rows={rows(deploysQ.data)}
+            rowKey={(d) => `${d.namespace}/${d.name}`}
+            defaultSortKey="name"
+            emptyIcon={<IconKube size={40} />}
+            emptyTitle="No deployments"
+            emptyMessage={namespace ? "No deployments in this namespace." : "No deployments in this cluster."}
+          />
+        </ListBody>
       ) : (
-        <DataTable
-          columns={nodeCols}
-          rows={nodesQ.data ?? []}
-          rowKey={(n) => n.name}
-          defaultSortKey="name"
-          emptyIcon={<IconKube size={40} />}
-          emptyTitle="No nodes"
-        />
+        <ListBody q={nodesQ} what={SECTION_WHAT.nodes}>
+          <DataTable
+            columns={nodeCols}
+            rows={rows(nodesQ.data)}
+            rowKey={(n) => n.name}
+            defaultSortKey="name"
+            emptyIcon={<IconKube size={40} />}
+            emptyTitle="No nodes reported"
+          />
+        </ListBody>
       )}
 
       {/* ---- Setup guide ---- */}
@@ -1023,7 +1105,7 @@ function ResourcesDeploymentModal({
   onClose: () => void;
   onDone: () => void;
 }) {
-  const containers = target?.containers ?? [];
+  const containers = rows(target?.containers);
   const [containerName, setContainerName] = useState("");
   const [requests, setRequests] = useState<K8sPairDraft>(() => k8sPairDraftFromQuantities(undefined, undefined));
   const [limits, setLimits] = useState<K8sPairDraft>(() => k8sPairDraftFromQuantities(undefined, undefined));
@@ -1036,7 +1118,7 @@ function ResourcesDeploymentModal({
   // Seed the form whenever the target changes or the user picks a container.
   useEffect(() => {
     if (!target) return;
-    const first = target.containers[0];
+    const first = rows(target.containers)[0];
     setContainerName(first?.name ?? "");
     setBusy(false);
   }, [target]);
@@ -1197,12 +1279,18 @@ function ApplyManifestModal({
     setResults(null);
     try {
       const res = await api.k8sApply(hostId, { yaml });
-      setResults(res.results);
-      const errors = res.results.filter((r) => r.action === "error").length;
-      if (errors === 0) {
-        toast.success("Manifest applied", `${res.results.length} resource(s).`);
+      const applied = rows(res.results);
+      setResults(applied);
+      const errors = applied.filter((r) => r.action === "error").length;
+      if (applied.length === 0) {
+        // Nothing was applied (no document in the manifest): not a success.
+        toast.warning("Nothing applied", "The manifest contains no resource.");
+      } else if (errors === 0) {
+        toast.success("Manifest applied", `${applied.length} resource(s).`);
+      } else if (errors === applied.length) {
+        toast.error("Apply failed", `All ${applied.length} resource(s) failed.`);
       } else {
-        toast.warning("Applied with errors", `${errors} of ${res.results.length} resource(s) failed.`);
+        toast.warning("Applied with errors", `${errors} of ${applied.length} resource(s) failed.`);
       }
       onApplied();
     } catch (err) {

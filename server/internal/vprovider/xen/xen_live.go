@@ -5,8 +5,9 @@
 // operation can never be "performed" by mutating a local struct.
 //
 // It also implements the optional extended.go interfaces that are direct XAPI
-// calls: SnapshotManager, MaintenanceProvider, DiskResizer, TemplateManager and
-// DeviceManager.
+// calls: SnapshotManager, MaintenanceProvider, DiskResizer, TemplateManager,
+// DeviceManager, StorageProvider (volumes = VDIs), GuestAgentProvider (the Xen guest
+// tools) and ResourceController.
 package xen
 
 import (
@@ -141,8 +142,20 @@ func (p *Provider) liveListClusters(ctx context.Context) ([]vp.Cluster, error) {
 	if pl == nil {
 		return []vp.Cluster{}, nil
 	}
+	// A fresh XCP-ng pool has an empty name_label (XenCenter / XO show the master's
+	// name instead): name the cluster after the pool master so it is not blank.
+	name := pl.NameLabel
+	if strings.TrimSpace(name) == "" && pl.MasterRef != "" {
+		hosts, herr := p.live.records(ctx, "host")
+		if herr != nil {
+			return nil, herr
+		}
+		if m, ok := hosts[pl.MasterRef]; ok {
+			name = m.field("name_label").text()
+		}
+	}
 	return []vp.Cluster{{
-		ID: pl.Ref, Name: pl.NameLabel, Kind: p.kind, ProviderID: p.id,
+		ID: pl.Ref, Name: name, Kind: p.kind, ProviderID: p.id,
 		HostIDs: append([]string{}, pl.HostRefs...), HAEnabled: pl.HAEnabled,
 	}}, nil
 }
@@ -315,11 +328,19 @@ func (p *Provider) liveNodeState(ctx context.Context, nodeID string) (*vp.NodeSt
 // looked up as a VM first, then as a host.
 func (p *Provider) liveGetMetrics(ctx context.Context, entityID string, window vp.MetricWindow) (*vp.MetricSeries, error) {
 	kind, uuid, host := "vm", "", ""
+	var memLimit uint64
 	rec, err := p.live.record(ctx, "VM", entityID)
 	switch {
 	case err == nil:
 		uuid = rec.field("uuid").text()
 		host = nonNullRef(rec.field("resident_on").text())
+		// The memory ceiling XAPI enforces on the VM, used when the RRD has no "memory"
+		// column for a sample (it comes from the VM record, it is not estimated).
+		if n := atoi64Safe(rec.field("memory_dynamic_max").text()); n > 0 {
+			memLimit = uint64(n)
+		} else if n := atoi64Safe(rec.field("memory_static_max").text()); n > 0 {
+			memLimit = uint64(n)
+		}
 		if host == "" {
 			// Not resident anywhere (halted): no host is sampling it. Empty, not invented.
 			return &vp.MetricSeries{EntityID: entityID, Samples: []vp.MetricSample{}}, nil
@@ -340,6 +361,14 @@ func (p *Provider) liveGetMetrics(ctx context.Context, entityID string, window v
 	samples, err := p.live.metrics(ctx, base, kind, uuid, window)
 	if err != nil {
 		return nil, err
+	}
+	for i := range samples {
+		if samples[i].MemLimitBytes == 0 {
+			samples[i].MemLimitBytes = memLimit
+		}
+	}
+	if samples == nil {
+		samples = []vp.MetricSample{}
 	}
 	return &vp.MetricSeries{EntityID: entityID, Samples: samples}, nil
 }
@@ -463,7 +492,8 @@ func (p *Provider) AttachDisk(ctx context.Context, vmID string, spec vp.DiskSpec
 	return p.finishTask("attachDisk", vmID), nil
 }
 
-// DetachDisk implements vp.DeviceManager (VBD.unplug + VBD.destroy; the VDI is kept).
+// DetachDisk implements vp.DeviceManager (VBD.unplug + VBD.destroy). The VDI is kept:
+// it stays listed by ListVolumes and is removed with DeleteVolume.
 func (p *Provider) DetachDisk(ctx context.Context, vmID, diskID string) (*vp.Task, error) {
 	if err := p.liveOnly(vp.CapHotPlug); err != nil {
 		return nil, err
@@ -496,8 +526,9 @@ func (p *Provider) DetachNIC(ctx context.Context, vmID, nicID string) (*vp.Task,
 	return p.finishTask("detachNIC", vmID), nil
 }
 
-// MountISO implements vp.DeviceManager (VBD.insert into the VM's CD drive). isoPath
-// is an ISO VDI ref, uuid or unique name.
+// MountISO implements vp.DeviceManager (VBD.insert into the VM's CD drive, which is
+// created - and hot-plugged on a running VM - when the VM has none). isoPath is an
+// ISO VDI ref, uuid (Volume.ID / Volume.Path from ListVolumes) or unique name.
 func (p *Provider) MountISO(ctx context.Context, vmID, isoPath string) (*vp.Task, error) {
 	if err := p.liveOnly(vp.CapHotPlug); err != nil {
 		return nil, err
@@ -519,11 +550,99 @@ func (p *Provider) UnmountISO(ctx context.Context, vmID string) (*vp.Task, error
 	return p.finishTask("unmountISO", vmID), nil
 }
 
+// --- storage volumes (vp.StorageProvider) ---
+
+// ListVolumes implements vp.StorageProvider: the VDIs of a storage repository. The
+// media of an ISO library or of the host's DVD drives are flagged IsISO; Volume.ID
+// (= Volume.Path) is the VDI uuid that BootISO, DiskSpec.SourcePath and MountISO
+// accept. Requires CapListStorage.
+func (p *Provider) ListVolumes(ctx context.Context, storageID string) ([]vp.Volume, error) {
+	if err := p.liveOnly(vp.CapListStorage); err != nil {
+		return nil, err
+	}
+	return p.live.listVolumes(ctx, storageID)
+}
+
+// CreateVolume implements vp.StorageProvider (VDI.create). The task's EntityID is
+// the new volume's id (VDI uuid). Requires CapStorageWrite.
+func (p *Provider) CreateVolume(ctx context.Context, spec vp.VolumeSpec) (*vp.Task, error) {
+	if err := p.liveOnly(vp.CapStorageWrite); err != nil {
+		return nil, err
+	}
+	id, err := p.live.createVolume(ctx, spec)
+	if err != nil {
+		return nil, err
+	}
+	return p.finishTask("createVolume", id), nil
+}
+
+// DeleteVolume implements vp.StorageProvider (VDI.destroy). A volume still attached
+// to a VM is ErrConflict: detach it first. Requires CapStorageWrite.
+func (p *Provider) DeleteVolume(ctx context.Context, storageID, volumeID string) (*vp.Task, error) {
+	if err := p.liveOnly(vp.CapStorageWrite); err != nil {
+		return nil, err
+	}
+	if err := p.live.deleteVolume(ctx, storageID, volumeID); err != nil {
+		return nil, err
+	}
+	return p.finishTask("deleteVolume", volumeID), nil
+}
+
+// UploadISO implements vp.StorageProvider. Streaming an image INTO an SR over XAPI
+// is not implemented, so it always answers ErrUnsupported (never a volume that does
+// not hold the image).
+func (p *Provider) UploadISO(ctx context.Context, storageID, name string, size int64, r io.Reader) (*vp.Volume, error) {
+	if err := p.liveOnly(vp.CapStorageWrite); err != nil {
+		return nil, err
+	}
+	return nil, unsupported("uploading an ISO through XAPI is not implemented: copy the file into the ISO library's share (or use the host DVD drive) and it is listed after the SR is rescanned")
+}
+
+// --- guest tools / resources / console ---
+
+// GuestInfo implements vp.GuestAgentProvider from the VM_guest_metrics record the
+// Xen guest tools publish. No tools (or a stopped VM) is AgentConnected=false with a
+// Note, not an error. Requires CapGuestAgent.
+func (p *Provider) GuestInfo(ctx context.Context, vmID string) (*vp.GuestInfo, error) {
+	if err := p.liveOnly(vp.CapGuestAgent); err != nil {
+		return nil, err
+	}
+	return p.live.guestInfo(ctx, vmID)
+}
+
+// SetResources implements vp.ResourceController (scheduler weight / cap in
+// VCPUs_params, memory dynamic range). Requires CapResourceControl.
+func (p *Provider) SetResources(ctx context.Context, vmID string, spec vp.ResourceSpec) (*vp.Task, error) {
+	if err := p.liveOnly(vp.CapResourceControl); err != nil {
+		return nil, err
+	}
+	if err := p.live.setResources(ctx, vmID, spec); err != nil {
+		return nil, err
+	}
+	return p.finishTask("setResources", vmID), nil
+}
+
+// ConsoleStream implements vp.ConsoleStreamProvider: it opens the VM's VNC console
+// as a raw RFB byte stream, tunnelled by XAPI over an HTTP CONNECT (the caller
+// closes it). The stream starts at the RFB banner. Requires CapConsoleStream.
+// vp.ConsoleProvider (a host:port a VNC client dials) is NOT implemented: XAPI has
+// no such port, so CapConsole stays unadvertised.
+func (p *Provider) ConsoleStream(ctx context.Context, vmID string) (io.ReadWriteCloser, error) {
+	if p.live == nil {
+		return nil, fmt.Errorf("%w: only available on a live XAPI connection", vp.ErrUnsupported)
+	}
+	return p.live.consoleStream(ctx, vmID)
+}
+
 // compile-time assertions: the optional interfaces implemented for live XAPI.
 var (
-	_ vp.SnapshotManager     = (*Provider)(nil)
-	_ vp.MaintenanceProvider = (*Provider)(nil)
-	_ vp.DiskResizer         = (*Provider)(nil)
-	_ vp.TemplateManager     = (*Provider)(nil)
-	_ vp.DeviceManager       = (*Provider)(nil)
+	_ vp.SnapshotManager       = (*Provider)(nil)
+	_ vp.MaintenanceProvider   = (*Provider)(nil)
+	_ vp.DiskResizer           = (*Provider)(nil)
+	_ vp.TemplateManager       = (*Provider)(nil)
+	_ vp.DeviceManager         = (*Provider)(nil)
+	_ vp.StorageProvider       = (*Provider)(nil)
+	_ vp.GuestAgentProvider    = (*Provider)(nil)
+	_ vp.ResourceController    = (*Provider)(nil)
+	_ vp.ConsoleStreamProvider = (*Provider)(nil)
 )

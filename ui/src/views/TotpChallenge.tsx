@@ -1,8 +1,9 @@
 // ui/src/views/TotpChallenge.tsx
 //
-// Second factor step. The session already exists at amr=pwd. The user submits a
-// 6-digit TOTP code or a recovery code; on success the session upgrades to
-// pwd+totp and we route to the original destination.
+// Second factor step. The session already exists at amr=pwd (loaded from
+// /auth/me by the login screen or by AuthProvider on a page reload). The user
+// submits a 6-digit TOTP code or a recovery code; on success the session
+// upgrades to pwd+totp and we route to the original destination.
 
 import { useState, type FormEvent } from "react";
 import { useNavigate, useLocation, Navigate } from "react-router-dom";
@@ -11,6 +12,8 @@ import { useAuth } from "../lib/auth";
 import { AuthBrand } from "./AuthBrand";
 import { TextField } from "../components/Field";
 import { ActionButton } from "../components/ActionButton";
+import { LoadingFill } from "../components/Spinner";
+import { errorLine } from "../lib/vmNames";
 
 interface LocationState {
   from?: { pathname: string };
@@ -28,12 +31,21 @@ export function TotpChallenge() {
 
   const from = (location.state as LocationState | null)?.from?.pathname ?? "/";
 
+  // Session still being read (page reload on /totp).
+  if (auth.status === "loading") {
+    return (
+      <div className="auth-screen">
+        <LoadingFill label="Loading session…" />
+      </div>
+    );
+  }
   // If there is no pending pwd session, bounce to login.
   if (auth.status === "unauthenticated") {
     return <Navigate to="/login" replace />;
   }
-  // Already fully authenticated → home.
-  if (auth.status === "authenticated" && auth.amr === "pwd+totp") {
+  // No second factor pending (already verified, no TOTP on the account, or an
+  // SSO session) → nothing to do here.
+  if (!auth.needsTotp) {
     return <Navigate to={from} replace />;
   }
 
@@ -42,21 +54,27 @@ export function TotpChallenge() {
     setError("");
     setBusy(true);
     try {
-      const me = await api.totpVerify(code.trim());
+      // The verify response has no role bindings: apply it (amr → pwd+totp),
+      // then re-read /auth/me for the complete session. If that read fails the
+      // upgraded session applied above still stands.
+      const res = await api.totpVerify(code.trim());
       auth.applySession({
-        csrfToken: me.csrfToken,
-        user: me.user,
-        amr: me.amr,
-        permissions: me.permissions,
-        roles: me.roles,
+        csrfToken: res.csrfToken,
+        user: res.user,
+        amr: res.amr,
+        permissions: res.permissions,
       });
-      auth.setNeedsTotp(false);
+      try {
+        auth.applySession(await api.me({ noAuthRedirect: true }));
+      } catch {
+        /* keep the session from the verify response */
+      }
       navigate(from, { replace: true });
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {
         setError(useRecovery ? "Invalid recovery code." : "Invalid authentication code.");
       } else if (err instanceof ApiError) {
-        setError(err.message);
+        setError(errorLine(err));
       } else {
         setError("Unable to reach the server.");
       }
@@ -68,7 +86,7 @@ export function TotpChallenge() {
   return (
     <div className="auth-screen">
       <div className="auth-card">
-        <AuthBrand subtitle="Two-factor authentication" />
+        <AuthBrand title="Two-factor authentication" subtitle="Confirm it is you to finish signing in." />
         <form className="auth-form" onSubmit={submit}>
           <TextField
             name="code"

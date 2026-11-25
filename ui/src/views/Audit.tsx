@@ -10,6 +10,7 @@ import { api } from "../lib/api";
 import { PageHeader } from "../components/PageHeader";
 import { DataTable, type Column } from "../components/DataTable";
 import { LoadingFill } from "../components/Spinner";
+import { QueryError } from "../components/QueryError";
 import { ActionButton } from "../components/ActionButton";
 import { Modal } from "../components/Modal";
 import { StatusDot } from "../components/StatusDot";
@@ -55,7 +56,8 @@ export function Audit() {
 
   const rows = (query.data?.pages ?? []).flatMap((p) => p.items);
 
-  const applyFilters = () => setApplied({ action, actorId, targetType, result });
+  // The server matches each filter EXACTLY (no substring search).
+  const applyFilters = () => setApplied({ action: action.trim(), actorId: actorId.trim(), targetType: targetType.trim(), result });
   const resetFilters = () => {
     setAction("");
     setActorId("");
@@ -159,10 +161,10 @@ export function Audit() {
             <span className="muted">
               <IconSearch size={16} />
             </span>
-            <input className="input" placeholder="Action (e.g. docker.container.stop)" value={action} onChange={(e) => setAction(e.target.value)} />
+            <input className="input" placeholder="Exact action (e.g. vm.power)" aria-label="Action (exact match)" value={action} onChange={(e) => setAction(e.target.value)} />
           </div>
-          <input className="input" style={{ width: 180 }} placeholder="Actor id" value={actorId} onChange={(e) => setActorId(e.target.value)} />
-          <input className="input" style={{ width: 160 }} placeholder="Target type" value={targetType} onChange={(e) => setTargetType(e.target.value)} />
+          <input className="input" style={{ width: 180 }} placeholder="Actor id (exact)" aria-label="Actor id (exact match)" value={actorId} onChange={(e) => setActorId(e.target.value)} />
+          <input className="input" style={{ width: 160 }} placeholder="Target type (exact)" aria-label="Target type (exact match)" value={targetType} onChange={(e) => setTargetType(e.target.value)} />
           <select className="select" style={{ width: 150 }} value={result} onChange={(e) => setResult(e.target.value as AuditResult | "")}>
             {RESULTS.map((r) => (
               <option key={r.value} value={r.value}>
@@ -179,14 +181,23 @@ export function Audit() {
         </div>
       </div>
 
-      {query.isLoading ? (
-        <LoadingFill label="Loading audit log…" />
+      {/* Exactly one of: loading · error · (stale) data. A failed "Load more" or
+          background refetch keeps the loaded entries under the banner. */}
+      {query.error ? (
+        <QueryError
+          what={query.data ? (query.isFetchNextPageError ? "more audit entries" : "the latest audit entries") : "the audit log"}
+          error={query.error}
+          onRetry={() => (query.data && query.isFetchNextPageError ? query.fetchNextPage() : query.refetch())}
+        />
+      ) : null}
+      {!query.data ? (
+        query.error ? null : <LoadingFill label="Loading audit log…" />
       ) : (
         <>
           <DataTable
             columns={columns}
             rows={rows}
-            rowKey={(a) => a.id}
+            rowKey={(a) => String(a.id)}
             defaultSortKey="ts"
             defaultSortDir="desc"
             onRowClick={(a) => setDetailRow(a)}
@@ -199,7 +210,7 @@ export function Audit() {
               <ActionButton variant="ghost" loading={query.isFetchingNextPage} onClick={() => query.fetchNextPage()}>
                 Load more
               </ActionButton>
-            ) : rows.length > 0 ? (
+            ) : rows.length > 0 && !query.error ? (
               <span className="text-xs muted">End of log · {rows.length} entries loaded</span>
             ) : null}
           </div>
@@ -216,13 +227,14 @@ export function Audit() {
               <dd style={{ color: RESULT_COLOR[detailRow.result], textTransform: "capitalize" }}>{detailRow.result}</dd>
               <dt>Actor</dt>
               <dd>
-                {detailRow.actorName || detailRow.actorId} {detailRow.actorIp ? <span className="muted mono">({detailRow.actorIp})</span> : null}
+                {detailRow.actorName || detailRow.actorId || "—"} {detailRow.actorIp ? <span className="muted mono">({detailRow.actorIp})</span> : null}
               </dd>
               <dt>Action</dt>
               <dd className="mono">{detailRow.action}</dd>
               <dt>Target</dt>
               <dd>
-                {detailRow.targetName || detailRow.targetId} <span className="muted">[{detailRow.targetType}]</span>
+                {detailRow.targetName || detailRow.targetId || "—"}
+                {detailRow.targetType ? <span className="muted"> [{detailRow.targetType}]</span> : null}
               </dd>
               <dt>Scope</dt>
               <dd className="mono">

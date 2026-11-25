@@ -10,10 +10,10 @@
 //
 // Reuses existing chrome only: StatusDot, the icon set, surfaces/tokens. No new deps.
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
-import { api } from "../lib/api";
+import { onMutation, api } from "../lib/api";
 import { useHosts, useActiveAlarms } from "../lib/hooks";
 import { StatusDot } from "./StatusDot";
 import { Spinner } from "./Spinner";
@@ -25,6 +25,8 @@ import {
   IconChevronDown,
 } from "./icons";
 import type { AuditEntry } from "../lib/types";
+import { useVMCapabilityLookup, useVMObjectNames } from "../lib/hooks";
+import { hostNeedsAttention } from "../lib/engine";
 
 const COLLAPSE_KEY = "castor.tasksbar.collapsed";
 
@@ -37,6 +39,17 @@ function statusGlyph(result: string) {
 }
 
 export function RecentTasksBar() {
+  // Audit rows name their target when the backend knows it; otherwise resolve the
+  // raw id (a hypervisor connection UUID, a Xen OpaqueRef, …) to a human name.
+  const objNames = useVMObjectNames();
+  const { providerName } = useVMCapabilityLookup();
+  const taskTarget = (r: { targetName: string; targetId: string; targetType: string; scopeId: string | null }) => {
+    if (r.targetName) return r.targetName;
+    if (!r.targetId) return r.targetType;
+    const viaVm = objNames.vm(r.scopeId ?? undefined, r.targetId);
+    if (viaVm !== r.targetId) return viaVm;
+    return providerName(r.targetId);
+  };
   const navigate = useNavigate();
   const [collapsed, setCollapsed] = useState<boolean>(() => localStorage.getItem(COLLAPSE_KEY) === "1");
   const [tab, setTab] = useState<"tasks" | "alarms">("tasks");
@@ -49,6 +62,25 @@ export function RecentTasksBar() {
     queryFn: () => api.audit({ limit: 25 }),
     refetchInterval: 15_000,
   });
+  // A mutation that just succeeded has written its audit row: show it now rather
+  // than at the next 15 s poll (twice, as a long task's row can land a bit later).
+  const refetchAudit = auditQ.refetch;
+  useEffect(() => {
+    const timers = new Set<number>();
+    const off = onMutation(() => {
+      for (const ms of [400, 2500]) {
+        const t = window.setTimeout(() => {
+          timers.delete(t);
+          void refetchAudit();
+        }, ms);
+        timers.add(t);
+      }
+    });
+    return () => {
+      off();
+      timers.forEach((t) => window.clearTimeout(t));
+    };
+  }, [refetchAudit]);
   const { data: hosts } = useHosts();
   // Real vSphere-style alarms (engine-evaluated threshold rules). The Alarms tab
   // surfaces these firing instances alongside degraded hosts + recent failures.
@@ -64,7 +96,9 @@ export function RecentTasksBar() {
   // Alarms: REAL engine alarms (firing instances) + degraded/disconnected hosts +
   // recent error/denied audit rows.
   const firingAlarms = activeAlarms ?? [];
-  const hostAlarms = (hosts ?? []).filter((h) => h.degraded || h.status !== "connected");
+  // A host with NO container engine ("not_connected") is a normal install, not
+  // an alarm: only a lost engine ("down") or a degraded one counts.
+  const hostAlarms = (hosts ?? []).filter(hostNeedsAttention);
   const auditAlarms = rows.filter((r) => r.result === "error" || r.result === "denied").slice(0, 12);
   const criticalCount =
     firingAlarms.filter((a) => a.severity === "critical").length +
@@ -123,10 +157,17 @@ export function RecentTasksBar() {
               <div className="tasksbar-empty">No recent tasks.</div>
             ) : (
               tasks.map((r) => (
-                <button key={r.id} className="task-row" onClick={() => jumpToTask(r)} title="Open object">
+                <button
+                  key={r.id}
+                  className="task-row"
+                  onClick={() => jumpToTask(r)}
+                  title={r.result === "success" ? "Open object" : `${r.result}${r.httpStatus ? ` (HTTP ${r.httpStatus})` : ""}${r.requestId ? ` · request ${r.requestId}` : ""}`}
+                >
                   {statusGlyph(r.result)}
                   <span className="task-name">{humanizeAction(r.action)}</span>
-                  <span className="task-target truncate">{r.targetName || r.targetId || r.targetType}</span>
+                  <span className="task-target truncate" title={r.targetId || undefined}>
+                    {taskTarget(r)}
+                  </span>
                   <span className="task-actor">{r.actorName}</span>
                   <span className="task-time">{timeAgo(r.tsEpoch || r.ts)}</span>
                 </button>
@@ -160,13 +201,13 @@ export function RecentTasksBar() {
                   );
                 })}
                 {hostAlarms.map((h) => {
-                  const critical = h.status !== "connected";
+                  const critical = h.status === "down";
                   return (
                     <div key={`host-${h.id}`} className="task-row">
                       <span style={{ color: critical ? "var(--danger)" : "var(--warning)" }}><IconAlert size={14} /></span>
                       <span className="task-name">{h.name}</span>
                       <span className="task-target">
-                        {critical ? `Host ${h.status}` : "Provider degraded"}
+                        {critical ? "Container engine not responding" : "Provider degraded"}
                       </span>
                       <span className="task-actor"><StatusDot hostStatus={h.status} /></span>
                       <span className="task-time">{critical ? "critical" : "warning"}</span>

@@ -8,7 +8,7 @@
 // CapabilityGate (provider capability + RBAC k8s.storage.write); the backend
 // re-checks. LIGHT BI theme.
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { api } from "../lib/api";
 import { useAuth } from "../lib/auth";
@@ -20,10 +20,12 @@ import {
   useCapabilityLookup,
 } from "../lib/hooks";
 import { useSelectedHost } from "../lib/hostStore";
-import { gateK8sCluster } from "../lib/rbac";
+import { can, gateK8sCluster } from "../lib/rbac";
+import { listPhase, requireProvider, rows, type QueryLike } from "../lib/orchestrators";
 import { PageHeader } from "../components/PageHeader";
 import { DataTable, type Column } from "../components/DataTable";
 import { LoadingFill } from "../components/Spinner";
+import { QueryError } from "../components/QueryError";
 import { OrchestratorBadge } from "../components/OrchestratorBadge";
 import { ActionButton } from "../components/ActionButton";
 import { CapabilityGate } from "../components/CapabilityGate";
@@ -34,6 +36,28 @@ import { toast, toastError } from "../lib/toast";
 import type { PVInfo, PVCInfo, StorageClassInfo } from "../lib/types";
 
 type Tab = "pvs" | "pvcs" | "storageclasses";
+
+// One list state at a time: loading · error · (stale banner +) the table. An
+// empty list is rendered by the table's own empty state.
+function ListBody({
+  q,
+  what,
+  children,
+}: {
+  q: QueryLike & { refetch: () => unknown };
+  what: string;
+  children: ReactNode;
+}) {
+  const phase = listPhase(q);
+  if (phase === "loading") return <LoadingFill label={`Loading ${what}…`} />;
+  if (phase === "error") return <QueryError what={what} error={q.error} onRetry={() => q.refetch()} />;
+  return (
+    <>
+      {phase === "stale" ? <QueryError what={what} error={q.error} onRetry={() => q.refetch()} /> : null}
+      {children}
+    </>
+  );
+}
 
 // PVC / PV phase -> token color (Bound/Available are healthy; Pending warns;
 // Released/Lost/Failed are danger).
@@ -78,10 +102,14 @@ export function K8sStorage() {
   const pvcsQ = useK8sPVCs(hostId, namespace, tab === "pvcs");
   const scQ = useK8sStorageClasses(hostId, tab === "storageclasses" || tab === "pvcs");
   // Namespaces feed the selector + the create-PVC form; load them once the PVC
-  // tab is active.
-  const nsQ = useK8sNamespaces(hostId, tab === "pvcs");
+  // tab is active — and only when the user may list namespaces (a storage-only
+  // role would otherwise poll a 403; the selector then falls back to the
+  // namespaces of the loaded claims).
+  const canReadNamespaces = can(permissions, "k8s.namespace.read");
+  const nsQ = useK8sNamespaces(hostId, tab === "pvcs" && canReadNamespaces);
 
-  const storageGate = gateK8sCluster("storage", caps, permissions);
+  // A missing Kubernetes provider closes the write gate (nothing to write to).
+  const storageGate = requireProvider(gateK8sCluster("storage", caps, permissions), caps, "Kubernetes");
 
   const [createOpen, setCreateOpen] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<PVCInfo | null>(null);
@@ -90,8 +118,8 @@ export function K8sStorage() {
   // loaded PVCs reference.
   const namespaces = useMemo(() => {
     const set = new Set<string>();
-    for (const n of nsQ.data ?? []) set.add(n.name);
-    for (const c of pvcsQ.data ?? []) if (c.namespace) set.add(c.namespace);
+    for (const n of rows(nsQ.data)) set.add(n.name);
+    for (const c of rows(pvcsQ.data)) if (c.namespace) set.add(c.namespace);
     return Array.from(set).sort();
   }, [nsQ.data, pvcsQ.data]);
 
@@ -115,7 +143,7 @@ export function K8sStorage() {
       header: "Access",
       cell: (v) => (
         <span className="row-wrap" style={{ gap: 4 }}>
-          {v.accessModes.length ? v.accessModes.map((m) => <span key={m} className="chip text-xs">{m}</span>) : <span className="muted">—</span>}
+          {rows(v.accessModes).length ? rows(v.accessModes).map((m) => <span key={m} className="chip text-xs">{m}</span>) : <span className="muted">—</span>}
         </span>
       ),
     },
@@ -134,7 +162,7 @@ export function K8sStorage() {
       header: "Access",
       cell: (v) => (
         <span className="row-wrap" style={{ gap: 4 }}>
-          {v.accessModes.length ? v.accessModes.map((m) => <span key={m} className="chip text-xs">{m}</span>) : <span className="muted">—</span>}
+          {rows(v.accessModes).length ? rows(v.accessModes).map((m) => <span key={m} className="chip text-xs">{m}</span>) : <span className="muted">—</span>}
         </span>
       ),
     },
@@ -186,11 +214,6 @@ export function K8sStorage() {
     { key: "reclaim", header: "Reclaim", sortValue: (v) => v.reclaimPolicy, cell: (v) => <span className="text-sm secondary">{v.reclaimPolicy || "—"}</span> },
     { key: "binding", header: "Binding mode", sortValue: (v) => v.volumeBindingMode, cell: (v) => <span className="text-sm secondary">{v.volumeBindingMode || "—"}</span> },
   ];
-
-  const loading =
-    (tab === "pvs" && pvsQ.isLoading) ||
-    (tab === "pvcs" && pvcsQ.isLoading) ||
-    (tab === "storageclasses" && scQ.isLoading);
 
   const doDeletePVC = async () => {
     if (!deleteTarget) return;
@@ -261,37 +284,51 @@ export function K8sStorage() {
         </button>
       </div>
 
-      {loading ? (
-        <LoadingFill label="Loading storage…" />
-      ) : tab === "pvs" ? (
-        <DataTable
-          columns={pvCols}
-          rows={pvsQ.data ?? []}
-          rowKey={(v) => v.name}
-          defaultSortKey="name"
-          emptyIcon={<IconVolumes size={40} />}
-          emptyTitle="No persistent volumes"
-          emptyMessage="No Kubernetes cluster is reachable, or no PVs are provisioned."
-        />
+      {tab === "pvs" ? (
+        <ListBody q={pvsQ} what="the persistent volumes">
+          <DataTable
+            columns={pvCols}
+            rows={rows(pvsQ.data)}
+            rowKey={(v) => v.name}
+            defaultSortKey="name"
+            emptyIcon={<IconVolumes size={40} />}
+            emptyTitle="No persistent volumes"
+            emptyMessage="The cluster has no PersistentVolume provisioned."
+          />
+        </ListBody>
       ) : tab === "pvcs" ? (
-        <DataTable
-          columns={pvcCols}
-          rows={pvcsQ.data ?? []}
-          rowKey={(v) => `${v.namespace}/${v.name}`}
-          defaultSortKey="name"
-          emptyIcon={<IconVolumes size={40} />}
-          emptyTitle="No volume claims"
-          emptyMessage="No PersistentVolumeClaims in this scope."
-        />
+        <>
+          {/* Side lists of this tab (namespace selector, storage classes of the
+              create form): a failure is shown, never rendered as "none". */}
+          {canReadNamespaces && nsQ.isError ? (
+            <QueryError what="the namespace list (the selector may be incomplete)" error={nsQ.error} onRetry={() => nsQ.refetch()} />
+          ) : null}
+          {scQ.isError ? (
+            <QueryError what="the storage classes (the create form only offers the cluster default)" error={scQ.error} onRetry={() => scQ.refetch()} />
+          ) : null}
+          <ListBody q={pvcsQ} what="the volume claims">
+            <DataTable
+              columns={pvcCols}
+              rows={rows(pvcsQ.data)}
+              rowKey={(v) => `${v.namespace}/${v.name}`}
+              defaultSortKey="name"
+              emptyIcon={<IconVolumes size={40} />}
+              emptyTitle="No volume claims"
+              emptyMessage="No PersistentVolumeClaims in this scope."
+            />
+          </ListBody>
+        </>
       ) : (
-        <DataTable
-          columns={scCols}
-          rows={scQ.data ?? []}
-          rowKey={(v) => v.name}
-          defaultSortKey="name"
-          emptyIcon={<IconVolumes size={40} />}
-          emptyTitle="No storage classes"
-        />
+        <ListBody q={scQ} what="the storage classes">
+          <DataTable
+            columns={scCols}
+            rows={rows(scQ.data)}
+            rowKey={(v) => v.name}
+            defaultSortKey="name"
+            emptyIcon={<IconVolumes size={40} />}
+            emptyTitle="No storage classes"
+          />
+        </ListBody>
       )}
 
       {/* ---- Create PVC ---- */}
@@ -299,7 +336,7 @@ export function K8sStorage() {
         open={createOpen}
         hostId={hostId}
         namespaces={namespaces}
-        storageClasses={scQ.data ?? []}
+        storageClasses={rows(scQ.data)}
         defaultNamespace={namespace}
         onClose={() => setCreateOpen(false)}
         onCreated={() => {

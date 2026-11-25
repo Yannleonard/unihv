@@ -349,7 +349,7 @@ func (p *Provider) PowerOp(ctx context.Context, vmID string, op vp.PowerOp) (*vp
 	switch op {
 	case vp.PowerStart, vp.PowerResume, vp.PowerReset:
 		// PowerOnVM_Task / reset / resume from suspend -> poweredOn.
-	case vp.PowerStop:
+	case vp.PowerStop, vp.PowerOff:
 		// ShutdownGuest / PowerOffVM_Task -> poweredOff.
 		target = powerOff
 	case vp.PowerSuspend:

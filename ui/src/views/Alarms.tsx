@@ -11,7 +11,7 @@
 // Mirrors Insights.tsx / Replication.tsx and reuses existing chrome only
 // (PageHeader, StatCard, DataTable, Modal, Field, ActionButton, badges, tokens).
 
-import { useMemo, useState } from "react";
+import { useMemo, useState, type ReactNode } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { useActiveAlarms, useAlarmDefinitions, useAlarmChannels } from "../lib/hooks";
 import { api } from "../lib/api";
@@ -23,6 +23,7 @@ import { DataTable, type Column } from "../components/DataTable";
 import { SelectField, TextField } from "../components/Field";
 import { ActionButton } from "../components/ActionButton";
 import { LoadingFill } from "../components/Spinner";
+import { QueryError } from "../components/QueryError";
 import { Modal } from "../components/Modal";
 import { ConfirmDestructiveDialog } from "../components/ConfirmDestructiveDialog";
 import { IconAlert, IconCheck, IconShield, IconRefresh } from "../components/icons";
@@ -61,6 +62,35 @@ const METRIC_LABEL: Record<AlarmMetric, string> = {
   state: "State",
 };
 const CMP_LABEL: Record<AlarmComparator, string> = { gt: ">", lt: "<", eq: "=" };
+// Sort rank: most severe first (an alphabetical sort would put "info" before "warning").
+const SEV_RANK: Record<AlarmSeverity, number> = { critical: 0, warning: 1, info: 2 };
+
+/** The body of one list card: exactly one of loading · error · data. When a
+ *  background refetch fails but rows are already loaded, the rows stay visible
+ *  under the error banner (never an "empty"/"all clear" state on a failed read). */
+function ListBody({
+  query,
+  what,
+  loadingLabel,
+  children,
+}: {
+  query: { data: unknown; error: unknown; refetch: () => unknown };
+  what: string;
+  loadingLabel: string;
+  children: ReactNode;
+}) {
+  const hasData = query.data !== undefined;
+  return (
+    <>
+      {query.error ? (
+        <div style={{ padding: "var(--sp-3)" }}>
+          <QueryError what={what} error={query.error} onRetry={() => query.refetch()} />
+        </div>
+      ) : null}
+      {hasData ? children : query.error ? null : <LoadingFill label={loadingLabel} />}
+    </>
+  );
+}
 
 function metricValueText(a: AlarmInstance): string {
   if (a.metric === "state") return `state = ${a.stateRaw ?? "?"}`;
@@ -113,10 +143,15 @@ export function Alarms() {
   };
 
   const counts = useMemo(() => {
-    const c = { critical: 0, warning: 0, info: 0 };
-    for (const a of active) c[a.severity]++;
+    const c: Record<AlarmSeverity, number> = { critical: 0, warning: 0, info: 0 };
+    for (const a of active) if (a.severity in c) c[a.severity]++;
     return c;
   }, [active]);
+  // A count is only shown when its list was actually read; otherwise "—" (an
+  // unread list is unknown, not zero).
+  const activeKnown = activeQ.data !== undefined;
+  const defsKnown = defsQ.data !== undefined;
+  const firingSub = activeKnown ? "firing now" : activeQ.error ? "unavailable" : "loading…";
 
   const channelName = (id: string) => channels.find((c) => c.id === id)?.name ?? id;
 
@@ -141,6 +176,7 @@ export function Alarms() {
       invalidateAll();
     } catch (err) {
       toastError("Delete failed", err);
+      throw err; // keep the confirmation open: nothing was deleted
     }
   };
 
@@ -152,6 +188,7 @@ export function Alarms() {
       invalidateAll();
     } catch (err) {
       toastError("Delete failed", err);
+      throw err; // keep the confirmation open: nothing was deleted
     }
   };
 
@@ -159,13 +196,16 @@ export function Alarms() {
     setBusyId(c.id);
     try {
       await api.alarmChannelTest(c.id);
-      const detail =
-        c.type === "webhook"
-          ? "Webhook POSTed."
-          : c.type === "smtp"
-            ? "Real email sent via SMTP."
-            : "Logged (email stub).";
-      toast.success("Test notification sent", detail);
+      // The server answered OK: the webhook endpoint / SMTP server accepted the
+      // test. An email-stub channel only writes to the server log.
+      if (c.type === "email-stub") {
+        toast.success("Test notification logged", "This channel is a stub: the message is written to the server log, no email is sent.");
+      } else {
+        toast.success(
+          "Test notification sent",
+          c.type === "webhook" ? "The webhook endpoint accepted the request." : "The SMTP server accepted the message.",
+        );
+      }
     } catch (err) {
       toastError("Test failed", err);
     } finally {
@@ -189,7 +229,7 @@ export function Alarms() {
     {
       key: "severity",
       header: "Severity",
-      sortValue: (a) => a.severity,
+      sortValue: (a) => SEV_RANK[a.severity] ?? 99,
       cell: (a) => <SevBadge sev={a.severity} />,
     },
     { key: "definition", header: "Alarm", sortValue: (a) => a.definitionName, cell: (a) => a.definitionName },
@@ -231,15 +271,15 @@ export function Alarms() {
         </span>
       ),
     },
-    { key: "severity", header: "Severity", sortValue: (d) => d.severity, cell: (d) => <SevBadge sev={d.severity} /> },
+    { key: "severity", header: "Severity", sortValue: (d) => SEV_RANK[d.severity] ?? 99, cell: (d) => <SevBadge sev={d.severity} /> },
     {
       key: "channels",
       header: "Notify",
       cell: (d) =>
-        d.notifyChannelIds.length === 0 ? (
+        (d.notifyChannelIds ?? []).length === 0 ? (
           <span className="text-xs muted">—</span>
         ) : (
-          <span className="text-xs">{d.notifyChannelIds.map(channelName).join(", ")}</span>
+          <span className="text-xs">{(d.notifyChannelIds ?? []).map(channelName).join(", ")}</span>
         ),
     },
     {
@@ -299,7 +339,7 @@ export function Alarms() {
         subtitle="Threshold-driven, stateful health alarms across VMs, hosts and datastores — with notification channels."
         actions={
           <div className="row" style={{ gap: "var(--sp-2)" }}>
-            <ActionButton variant="ghost" iconOnly tooltip="Refresh" aria-label="Refresh" onClick={() => activeQ.refetch()}>
+            <ActionButton variant="ghost" iconOnly tooltip="Refresh" aria-label="Refresh" onClick={() => { void activeQ.refetch(); void defsQ.refetch(); void channelsQ.refetch(); }}>
               <IconRefresh size={16} />
             </ActionButton>
             <ActionButton variant="primary" disabled={!canWrite} onClick={() => setCreatingDef(true)}>
@@ -311,22 +351,20 @@ export function Alarms() {
 
       {/* severity KPIs */}
       <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))", gap: "var(--sp-4)" }}>
-        <StatCard label="Critical" icon={<IconAlert size={18} />} accent="var(--danger)" value={counts.critical} sub="firing now" />
-        <StatCard label="Warnings" icon={<IconShield size={18} />} accent="var(--warning)" value={counts.warning} sub="firing now" />
-        <StatCard label="Info" icon={<IconCheck size={18} />} accent="var(--accent)" value={counts.info} sub="firing now" />
-        <StatCard label="Definitions" icon={<IconShield size={18} />} value={defs.length} sub={`${defs.filter((d) => d.enabled).length} enabled`} />
+        <StatCard label="Critical" icon={<IconAlert size={18} />} accent="var(--danger)" value={activeKnown ? counts.critical : "—"} sub={firingSub} />
+        <StatCard label="Warnings" icon={<IconShield size={18} />} accent="var(--warning)" value={activeKnown ? counts.warning : "—"} sub={firingSub} />
+        <StatCard label="Info" icon={<IconCheck size={18} />} accent="var(--accent)" value={activeKnown ? counts.info : "—"} sub={firingSub} />
+        <StatCard label="Definitions" icon={<IconShield size={18} />} value={defsKnown ? defs.length : "—"} sub={defsKnown ? `${defs.filter((d) => d.enabled).length} enabled` : defsQ.error ? "unavailable" : "loading…"} />
       </div>
 
       {/* active alarms */}
       <div className="card" style={{ marginTop: "var(--sp-4)" }}>
         <div className="card-header">
           <span className="card-title">Active alarms</span>
-          <span className="text-xs muted">{active.length}</span>
+          {activeKnown ? <span className="text-xs muted">{active.length}</span> : null}
         </div>
         <div className="card-body" style={{ padding: 0 }}>
-          {activeQ.isLoading ? (
-            <LoadingFill label="Evaluating alarms…" />
-          ) : (
+          <ListBody query={activeQ} what="the active alarms" loadingLabel="Loading active alarms…">
             <DataTable
               columns={activeCols}
               rows={active}
@@ -335,9 +373,13 @@ export function Alarms() {
               defaultSortDir="asc"
               emptyIcon={<IconCheck size={32} />}
               emptyTitle="All clear"
-              emptyMessage="No alarms are currently firing."
+              emptyMessage={
+                defsKnown && defs.filter((d) => d.enabled).length === 0
+                  ? "No alarms are firing — and no alarm definition is enabled, so nothing is being watched."
+                  : "No alarms are currently firing."
+              }
             />
-          )}
+          </ListBody>
         </div>
       </div>
 
@@ -345,12 +387,10 @@ export function Alarms() {
       <div className="card" style={{ marginTop: "var(--sp-4)" }}>
         <div className="card-header">
           <span className="card-title">Alarm definitions</span>
-          <span className="text-xs muted">{defs.length}</span>
+          {defsKnown ? <span className="text-xs muted">{defs.length}</span> : null}
         </div>
         <div className="card-body" style={{ padding: 0 }}>
-          {defsQ.isLoading ? (
-            <LoadingFill label="Loading definitions…" />
-          ) : (
+          <ListBody query={defsQ} what="the alarm definitions" loadingLabel="Loading definitions…">
             <DataTable
               columns={defCols}
               rows={defs}
@@ -361,7 +401,7 @@ export function Alarms() {
               emptyTitle="No alarm definitions yet"
               emptyMessage="Create a definition to start watching a metric/state threshold."
             />
-          )}
+          </ListBody>
         </div>
       </div>
 
@@ -370,16 +410,14 @@ export function Alarms() {
         <div className="card-header">
           <span className="card-title">Notification channels</span>
           <div className="row" style={{ gap: "var(--sp-2)" }}>
-            <span className="text-xs muted">{channels.length}</span>
+            {channelsQ.data !== undefined ? <span className="text-xs muted">{channels.length}</span> : null}
             <ActionButton variant="ghost" disabled={!canWrite} onClick={() => setCreatingCh(true)}>
               New channel
             </ActionButton>
           </div>
         </div>
         <div className="card-body" style={{ padding: 0 }}>
-          {channelsQ.isLoading ? (
-            <LoadingFill label="Loading channels…" />
-          ) : (
+          <ListBody query={channelsQ} what="the notification channels" loadingLabel="Loading channels…">
             <DataTable
               columns={chCols}
               rows={channels}
@@ -388,15 +426,16 @@ export function Alarms() {
               defaultSortDir="asc"
               emptyIcon={<IconRefresh size={32} />}
               emptyTitle="No channels yet"
-              emptyMessage="Add a webhook to be notified when an alarm fires or clears."
+              emptyMessage="Add a webhook or SMTP channel to be notified when an alarm fires or clears."
             />
-          )}
+          </ListBody>
         </div>
       </div>
 
       {creatingDef ? (
         <CreateDefinitionModal
           channels={channels}
+          channelsError={channelsQ.data === undefined ? channelsQ.error : null}
           onClose={() => setCreatingDef(false)}
           onCreated={() => {
             setCreatingDef(false);
@@ -454,10 +493,13 @@ function defToInput(d: AlarmDefinition): AlarmDefinitionInput {
 
 function CreateDefinitionModal({
   channels,
+  channelsError,
   onClose,
   onCreated,
 }: {
   channels: AlarmChannel[];
+  /** Set when the channel list could not be read (≠ "no channels"). */
+  channelsError: unknown;
   onClose: () => void;
   onCreated: () => void;
 }) {
@@ -479,10 +521,13 @@ function CreateDefinitionModal({
   const metricOptions: AlarmMetric[] =
     target === "datastore" ? ["storage_pct"] : target === "host" ? ["cpu", "memory", "state"] : ["cpu", "memory", "disk", "state"];
 
-  const valid = useMemo(
-    () => name.trim() !== "" && (isState ? stateValue.trim() !== "" : threshold.trim() !== ""),
-    [name, isState, stateValue, threshold],
-  );
+  // Mirrors the server's validation: a name, a state value or a numeric
+  // threshold, and a non-negative whole duration.
+  const thresholdNum = Number(threshold);
+  const durationNum = durationSec.trim() === "" ? 0 : Number(durationSec);
+  const thresholdOk = threshold.trim() !== "" && Number.isFinite(thresholdNum);
+  const durationOk = Number.isInteger(durationNum) && durationNum >= 0;
+  const valid = name.trim() !== "" && (isState ? stateValue.trim() !== "" : thresholdOk) && durationOk;
 
   const submit = async () => {
     if (!valid) return;
@@ -493,9 +538,9 @@ function CreateDefinitionModal({
         target,
         metric,
         comparator,
-        threshold: Number(threshold) || 0,
+        threshold: isState ? 0 : thresholdNum,
         stateValue: isState ? stateValue.trim() : undefined,
-        durationSec: Number(durationSec) || 0,
+        durationSec: durationNum,
         severity,
         enabled,
         notifyChannelIds: channelIds,
@@ -575,8 +620,11 @@ function CreateDefinitionModal({
             <TextField
               label="Duration (seconds)"
               type="number"
+              min={0}
               value={durationSec}
               onChange={(e) => setDurationSec(e.target.value)}
+              error={durationOk ? undefined : "Enter a whole number of seconds, 0 or more."}
+              hint="How long the condition must hold before the alarm fires. 0 = immediately."
             />
           </div>
           <div style={{ flex: "1 1 160px" }}>
@@ -592,7 +640,9 @@ function CreateDefinitionModal({
           </label>
         </div>
 
-        {channels.length > 0 ? (
+        {channelsError ? (
+          <QueryError what="the notification channels" error={channelsError} />
+        ) : channels.length > 0 ? (
           <div className="col" style={{ gap: "var(--sp-2)" }}>
             <span className="text-sm" style={{ fontWeight: 600 }}>Notify channels</span>
             <div className="row-wrap" style={{ gap: "var(--sp-3)" }}>
@@ -605,7 +655,7 @@ function CreateDefinitionModal({
             </div>
           </div>
         ) : (
-          <span className="text-xs muted">No channels yet — add one below to get notified on raise/clear.</span>
+          <span className="text-xs muted">No notification channel exists yet. The alarm will still be raised and listed here; add a channel on the Alarms page to be notified.</span>
         )}
 
         <div className="row" style={{ gap: "var(--sp-2)", justifyContent: "flex-end" }}>

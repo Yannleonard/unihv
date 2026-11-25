@@ -8,7 +8,7 @@ import { App } from "./App";
 
 const rootEl = document.getElementById("root");
 if (!rootEl) {
-  throw new Error("Castor: #root element not found");
+  throw new Error("UniHV: #root element not found");
 }
 
 ReactDOM.createRoot(rootEl).render(

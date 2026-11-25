@@ -16,10 +16,15 @@ import { Modal } from "../components/Modal";
 import { TextField } from "../components/Field";
 import { IconShield, IconCopy, IconCheck, IconDownload } from "../components/icons";
 import { toast, toastError } from "../lib/toast";
+import { errorLine } from "../lib/vmNames";
+import { PASSWORD_HINT, passwordError } from "../lib/validation";
 import type { TotpEnrollResponse } from "../lib/types";
 
 export function Profile() {
   const { user, refresh, amr } = useAuth();
+  // Sessions opened through an external identity provider: the account has no
+  // usable local password, and the second factor belongs to the provider.
+  const isSso = amr === "ldap" || amr === "oidc";
 
   return (
     <div className="page">
@@ -38,7 +43,7 @@ export function Profile() {
             <dt>Assurance level</dt>
             <dd>
               <span className="pill" style={{ color: "var(--accent)", borderColor: "var(--accent)", background: "transparent" }}>
-                {amr ?? "pwd"}
+                {amr ?? "unknown"}
               </span>
             </dd>
             <dt>Two-factor</dt>
@@ -55,21 +60,38 @@ export function Profile() {
         </div>
       </div>
 
-      <ChangePasswordCard />
-
-      <TotpCard enabled={!!user?.totpEnabled} onChanged={refresh} />
+      {isSso ? (
+        <div className="card">
+          <div className="card-header">
+            <span className="card-title">Password & two-factor authentication</span>
+          </div>
+          <div className="card-body">
+            <span className="text-sm secondary">
+              You are signed in through single sign-on ({amr === "ldap" ? "LDAP directory" : "OpenID Connect"}). Your password and
+              second factor are managed by that identity provider and cannot be changed here.
+            </span>
+          </div>
+        </div>
+      ) : (
+        <>
+          <ChangePasswordCard onChanged={refresh} />
+          <TotpCard enabled={!!user?.totpEnabled} onChanged={refresh} />
+        </>
+      )}
     </div>
   );
 }
 
-function ChangePasswordCard() {
+function ChangePasswordCard({ onChanged }: { onChanged: () => Promise<unknown> }) {
   const [current, setCurrent] = useState("");
   const [next, setNext] = useState("");
   const [confirm, setConfirm] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
 
-  const valid = current.length > 0 && next.length >= 10 && next === confirm;
+  // Same policy as the server (validate.go validatePassword).
+  const policyError = passwordError(next);
+  const valid = current.length > 0 && !policyError && next === confirm;
 
   const submit = async () => {
     if (!valid) return;
@@ -81,12 +103,12 @@ function ChangePasswordCard() {
       setCurrent("");
       setNext("");
       setConfirm("");
+      void onChanged();
     } catch (err) {
-      if (err instanceof ApiError && err.status === 422) setError(err.message || "Password does not meet the policy.");
-      else if (err instanceof ApiError && err.status === 401) setError("Current password is incorrect.");
-      else {
-        toastError("Password change failed", err);
-      }
+      // Shown inline with the server's own message. The server answers 401 when
+      // the CURRENT password does not match (the session itself is still valid).
+      if (err instanceof ApiError && err.status === 401) setError(`The current password was not accepted: ${errorLine(err)}`);
+      else setError(errorLine(err));
     } finally {
       setBusy(false);
     }
@@ -99,7 +121,7 @@ function ChangePasswordCard() {
       </div>
       <div className="card-body col" style={{ gap: "var(--sp-3)", maxWidth: 440 }}>
         <TextField label="Current password" type="password" autoComplete="current-password" value={current} onChange={(e) => setCurrent(e.target.value)} />
-        <TextField label="New password" type="password" autoComplete="new-password" value={next} onChange={(e) => setNext(e.target.value)} hint="At least 10 characters." />
+        <TextField label="New password" type="password" autoComplete="new-password" value={next} onChange={(e) => setNext(e.target.value)} hint={PASSWORD_HINT} error={next && policyError ? policyError : undefined} />
         <TextField
           label="Confirm new password"
           type="password"
@@ -108,7 +130,11 @@ function ChangePasswordCard() {
           onChange={(e) => setConfirm(e.target.value)}
           error={confirm && next !== confirm ? "Passwords do not match." : undefined}
         />
-        {error ? <div className="banner danger">{error}</div> : null}
+        {error ? (
+          <div className="banner danger" role="alert">
+            {error}
+          </div>
+        ) : null}
         <div className="row">
           <ActionButton variant="primary" loading={busy} disabled={!valid} onClick={submit}>
             Update password
@@ -198,8 +224,9 @@ function EnrollModal({ onClose, onDone }: { onClose: () => void; onDone: () => P
       setStep("codes");
       await onDone();
     } catch (err) {
-      if (err instanceof ApiError && err.status === 401) setError("That code did not match. Try the current code.");
-      else setError(err instanceof Error ? err.message : "Confirmation failed.");
+      // 401 here means the code did not match the pending secret.
+      if (err instanceof ApiError && err.status === 401) setError(`The code was not accepted: ${errorLine(err)}`);
+      else setError(errorLine(err));
     } finally {
       setBusy(false);
     }
@@ -221,7 +248,7 @@ function EnrollModal({ onClose, onDone }: { onClose: () => void; onDone: () => P
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = "castor-recovery-codes.txt";
+    a.download = "unihv-recovery-codes.txt";
     a.click();
     URL.revokeObjectURL(url);
   };
@@ -231,7 +258,7 @@ function EnrollModal({ onClose, onDone }: { onClose: () => void; onDone: () => P
       open
       title={step === "codes" ? "Save your recovery codes" : "Enable two-factor authentication"}
       busy={busy || step === "loading"}
-      onClose={step === "codes" ? onClose : onClose}
+      onClose={onClose}
       footer={
         step === "scan" ? (
           <>
@@ -316,8 +343,10 @@ function DisableModal({ onClose, onDone }: { onClose: () => void; onDone: () => 
       await onDone();
       onClose();
     } catch (err) {
-      if (err instanceof ApiError && (err.status === 401 || err.status === 403)) setError("Password incorrect or a fresh 2FA login is required.");
-      else setError(err instanceof Error ? err.message : "Could not disable 2FA.");
+      // 401 = the password did not match; anything else (e.g. 403 when a
+      // two-factor verification is required first) carries its own message.
+      if (err instanceof ApiError && err.status === 401) setError(`The password was not accepted: ${errorLine(err)}`);
+      else setError(errorLine(err));
     } finally {
       setBusy(false);
     }

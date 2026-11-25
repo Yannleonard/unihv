@@ -14,7 +14,7 @@
 // only — the backend re-checks). YAML values are parsed to an object via a tiny
 // dependency-free parser shared by the install/upgrade modals.
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { api } from "../lib/api";
 import { useAuth } from "../lib/auth";
@@ -25,12 +25,21 @@ import {
   useHelmReleases,
   useHelmReleaseHistory,
   useHelmReleaseValues,
+  useCapabilityLookup,
 } from "../lib/hooks";
 import { useSelectedHost } from "../lib/hostStore";
-import { can } from "../lib/rbac";
+import {
+  canReadTab,
+  firstReadableTab,
+  gatePermission,
+  listPhase,
+  rows,
+  type QueryLike,
+} from "../lib/orchestrators";
 import { PageHeader } from "../components/PageHeader";
 import { DataTable, type Column } from "../components/DataTable";
 import { LoadingFill } from "../components/Spinner";
+import { QueryError } from "../components/QueryError";
 import { ActionButton } from "../components/ActionButton";
 import { Modal } from "../components/Modal";
 import { TextField } from "../components/Field";
@@ -47,6 +56,7 @@ import {
   IconInspect,
   IconDownload,
   IconExternal,
+  IconLock,
 } from "../components/icons";
 import { toast, toastError } from "../lib/toast";
 import { timeAgo, prettyJson } from "../lib/format";
@@ -58,6 +68,67 @@ import type {
 } from "../lib/types";
 
 type Tab = "repos" | "charts" | "releases";
+
+const TABS: readonly Tab[] = ["repos", "charts", "releases"];
+
+const TAB_TITLE: Record<Tab, string> = {
+  repos: "Repositories",
+  charts: "Charts",
+  releases: "Releases",
+};
+
+// Read permission behind each tab (mirrors the server router: the chart search
+// reads the repository indexes, so it needs helm.repo.read). A tab the user may
+// not read fires no query and shows a "not permitted" state.
+const TAB_READ_PERM: Record<Tab, string> = {
+  repos: "helm.repo.read",
+  charts: "helm.repo.read",
+  releases: "helm.release.read",
+};
+
+const TAB_WHAT: Record<Tab, string> = {
+  repos: "the chart repositories",
+  charts: "the charts",
+  releases: "the releases",
+};
+
+// One list state at a time: loading · error · (stale banner +) the content. The
+// content renders its own empty state.
+function ListBody({
+  q,
+  what,
+  children,
+}: {
+  q: QueryLike & { refetch: () => unknown };
+  what: string;
+  children: ReactNode;
+}) {
+  const phase = listPhase(q);
+  if (phase === "loading") return <LoadingFill label={`Loading ${what}…`} />;
+  if (phase === "error") return <QueryError what={what} error={q.error} onRetry={() => q.refetch()} />;
+  return (
+    <>
+      {phase === "stale" ? <QueryError what={what} error={q.error} onRetry={() => q.refetch()} /> : null}
+      {children}
+    </>
+  );
+}
+
+// Outcome of an install / upgrade: Helm can answer 200 with a release that is not
+// (yet) deployed — that must not be announced as a success.
+function reportRelease(verb: "Install" | "Upgrade", label: string, rel: HelmRelease | null | undefined): void {
+  const status = rel?.status ? String(rel.status) : "";
+  if (status === "deployed") {
+    toast.success(verb === "Install" ? "Chart installed" : "Release upgraded", label);
+  } else if (status === "failed") {
+    toast.error(`${verb} failed`, `${label} — Helm reports the release as failed.`);
+  } else {
+    toast.warning(
+      "Release not deployed yet",
+      status ? `${label} — status: ${status}` : `${label} — the server did not report a release status.`,
+    );
+  }
+}
 
 /* ============================ YAML values helper ============================ */
 //
@@ -201,17 +272,30 @@ export function Helm() {
   const queryClient = useQueryClient();
   const { permissions } = useAuth();
 
-  const [tab, setTab] = useState<Tab>("repos");
+  const { capsForKind } = useCapabilityLookup();
+  const caps = capsForKind("kubernetes");
 
-  // permission affordances
-  const canRepoWrite = can(permissions, "helm.repo.write");
-  const canInstall = can(permissions, "helm.release.install");
-  const canUpgrade = can(permissions, "helm.release.upgrade");
-  const canRollback = can(permissions, "helm.release.rollback");
-  const canUninstall = can(permissions, "helm.release.uninstall");
+  // Open on the first tab the user may read (a release-only role lands on
+  // Releases, not on a Repositories tab it cannot load).
+  const [tab, setTab] = useState<Tab>(() => firstReadableTab(TABS, TAB_READ_PERM, permissions));
+  // A query is only fired for the active tab AND when the user holds its read
+  // permission (no background 403 polling).
+  const on = (t: Tab) => tab === t && canReadTab(t, TAB_READ_PERM, permissions);
+
+  // Write affordances: Helm needs the Kubernetes provider (missing => disabled
+  // with an explanation) plus the matching helm.* permission.
+  const repoGate = gatePermission(permissions, "helm.repo.write", caps, "Kubernetes");
+  const installGate = gatePermission(permissions, "helm.release.install", caps, "Kubernetes");
+  const upgradeGate = gatePermission(permissions, "helm.release.upgrade", caps, "Kubernetes");
+  const rollbackGate = gatePermission(permissions, "helm.release.rollback", caps, "Kubernetes");
+  const uninstallGate = gatePermission(permissions, "helm.release.uninstall", caps, "Kubernetes");
+  const canRepoWrite = repoGate.allowed;
+  const canUpgrade = upgradeGate.allowed;
+  const canRollback = rollbackGate.allowed;
+  const canUninstall = uninstallGate.allowed;
 
   /* ---- repositories tab ---- */
-  const reposQ = useHelmRepos(hostId, tab === "repos");
+  const reposQ = useHelmRepos(hostId, on("repos"));
   const [addRepoOpen, setAddRepoOpen] = useState(false);
   const [removeRepoTarget, setRemoveRepoTarget] = useState<string | null>(null);
   const [reposBusy, setReposBusy] = useState(false);
@@ -219,11 +303,13 @@ export function Helm() {
   /* ---- charts tab ---- */
   const [searchInput, setSearchInput] = useState("");
   const [query, setQuery] = useState("");
-  const chartsQ = useHelmCharts(hostId, query, tab === "charts");
+  const chartsQ = useHelmCharts(hostId, query, on("charts"));
+  // The server answers JSON `null` (not []) when no chart matches.
+  const charts = rows(chartsQ.data);
   const [installTarget, setInstallTarget] = useState<HelmChart | null>(null);
 
   /* ---- releases tab ---- */
-  const releasesQ = useHelmReleases(hostId, tab === "releases");
+  const releasesQ = useHelmReleases(hostId, on("releases"));
   const [upgradeTarget, setUpgradeTarget] = useState<HelmRelease | null>(null);
   const [rollbackTarget, setRollbackTarget] = useState<HelmRelease | null>(null);
   const [uninstallTarget, setUninstallTarget] = useState<HelmRelease | null>(null);
@@ -235,6 +321,7 @@ export function Helm() {
   const invalidateReleases = () => queryClient.invalidateQueries({ queryKey: qk.helmReleases(hostId) });
 
   const refetch = () => {
+    if (!canReadTab(tab, TAB_READ_PERM, permissions)) return;
     if (tab === "repos") reposQ.refetch();
     else if (tab === "charts") chartsQ.refetch();
     else releasesQ.refetch();
@@ -306,7 +393,7 @@ export function Helm() {
           iconOnly
           variant="ghost"
           disabled={!canRepoWrite}
-          tooltip={canRepoWrite ? "Remove repository" : "You lack the helm.repo.write permission"}
+          tooltip={canRepoWrite ? "Remove repository" : repoGate.reason}
           aria-label="Remove repository"
           onClick={() => setRemoveRepoTarget(r.name)}
           style={canRepoWrite ? { color: "var(--danger)" } : undefined}
@@ -357,7 +444,7 @@ export function Helm() {
             iconOnly
             variant="ghost"
             disabled={!canUpgrade}
-            tooltip={canUpgrade ? "Upgrade" : "You lack the helm.release.upgrade permission"}
+            tooltip={canUpgrade ? "Upgrade" : upgradeGate.reason}
             aria-label="Upgrade release"
             onClick={() => setUpgradeTarget(r)}
           >
@@ -368,7 +455,7 @@ export function Helm() {
             iconOnly
             variant="ghost"
             disabled={!canRollback}
-            tooltip={canRollback ? "Rollback" : "You lack the helm.release.rollback permission"}
+            tooltip={canRollback ? "Rollback" : rollbackGate.reason}
             aria-label="Rollback release"
             onClick={() => setRollbackTarget(r)}
           >
@@ -379,7 +466,7 @@ export function Helm() {
             iconOnly
             variant="ghost"
             disabled={!canUninstall}
-            tooltip={canUninstall ? "Uninstall" : "You lack the helm.release.uninstall permission"}
+            tooltip={canUninstall ? "Uninstall" : uninstallGate.reason}
             aria-label="Uninstall release"
             onClick={() => setUninstallTarget(r)}
             style={canUninstall ? { color: "var(--danger)" } : undefined}
@@ -409,7 +496,7 @@ export function Helm() {
                   variant="default"
                   loading={reposBusy}
                   disabled={!canRepoWrite || reposBusy}
-                  tooltip={canRepoWrite ? "Refresh all chart indexes" : "You lack the helm.repo.write permission"}
+                  tooltip={canRepoWrite ? "Refresh all chart indexes" : repoGate.reason}
                   onClick={updateRepos}
                 >
                   <IconDownload size={15} />
@@ -418,7 +505,7 @@ export function Helm() {
                 <ActionButton
                   variant="primary"
                   disabled={!canRepoWrite}
-                  tooltip={canRepoWrite ? undefined : "You lack the helm.repo.write permission"}
+                  tooltip={canRepoWrite ? undefined : repoGate.reason}
                   onClick={() => setAddRepoOpen(true)}
                 >
                   <IconPlus size={15} />
@@ -434,51 +521,58 @@ export function Helm() {
       />
 
       <div className="tabs">
-        <button className={`tab${tab === "repos" ? " active" : ""}`} onClick={() => setTab("repos")}>
-          Repositories
-        </button>
-        <button className={`tab${tab === "charts" ? " active" : ""}`} onClick={() => setTab("charts")}>
-          Charts
-        </button>
-        <button className={`tab${tab === "releases" ? " active" : ""}`} onClick={() => setTab("releases")}>
-          Releases
-        </button>
+        {TABS.map((t) => (
+          <button key={t} className={`tab${tab === t ? " active" : ""}`} onClick={() => setTab(t)}>
+            {TAB_TITLE[t]}
+          </button>
+        ))}
       </div>
 
-      {/* ---------------- Repositories ---------------- */}
-      {tab === "repos" ? (
-        reposQ.isLoading ? (
-          <LoadingFill label="Loading repositories…" />
-        ) : (reposQ.data ?? []).length === 0 ? (
-          <div className="card">
-            <EmptyState
-              icon={<IconStacks size={40} />}
-              title="No chart repositories"
-              message="Add a Helm chart repository (for example Bitnami at https://charts.bitnami.com/bitnami) to browse and install charts."
-              action={
-                canRepoWrite ? (
-                  <ActionButton variant="primary" onClick={() => setAddRepoOpen(true)}>
-                    <IconPlus size={15} />
-                    Add repository
-                  </ActionButton>
-                ) : undefined
-              }
-            />
-          </div>
-        ) : (
-          <DataTable
-            columns={repoCols}
-            rows={reposQ.data ?? []}
-            rowKey={(r) => r.name}
-            defaultSortKey="name"
-            emptyIcon={<IconStacks size={40} />}
-            emptyTitle="No repositories"
+      {/* ---------------- Not permitted ---------------- */}
+      {!canReadTab(tab, TAB_READ_PERM, permissions) ? (
+        <div className="card">
+          <EmptyState
+            icon={<IconLock size={40} />}
+            title="Not permitted"
+            message={`You lack the ${TAB_READ_PERM[tab]} permission required to view ${TAB_WHAT[tab]}.`}
           />
-        )
+        </div>
+      ) : null}
+
+      {/* ---------------- Repositories ---------------- */}
+      {on("repos") ? (
+        <ListBody q={reposQ} what={TAB_WHAT.repos}>
+          {rows(reposQ.data).length === 0 ? (
+            <div className="card">
+              <EmptyState
+                icon={<IconStacks size={40} />}
+                title="No chart repositories"
+                message="Add a Helm chart repository (for example Bitnami at https://charts.bitnami.com/bitnami) to browse and install charts."
+                action={
+                  canRepoWrite ? (
+                    <ActionButton variant="primary" onClick={() => setAddRepoOpen(true)}>
+                      <IconPlus size={15} />
+                      Add repository
+                    </ActionButton>
+                  ) : undefined
+                }
+              />
+            </div>
+          ) : (
+            <DataTable
+              columns={repoCols}
+              rows={rows(reposQ.data)}
+              rowKey={(r) => r.name}
+              defaultSortKey="name"
+              emptyIcon={<IconStacks size={40} />}
+              emptyTitle="No repositories"
+            />
+          )}
+        </ListBody>
       ) : null}
 
       {/* ---------------- Charts ---------------- */}
-      {tab === "charts" ? (
+      {on("charts") ? (
         <>
           <div className="card card-pad">
             <form className="row" onSubmit={submitSearch}>
@@ -508,50 +602,54 @@ export function Helm() {
                 </button>
               ) : null}
               <span className="spacer" />
-              <span className="text-sm muted">{(chartsQ.data ?? []).length} chart(s)</span>
+              {/* A count is only stated once the search has answered. */}
+              {chartsQ.isSuccess ? <span className="text-sm muted">{charts.length} chart(s)</span> : null}
             </form>
           </div>
 
-          {chartsQ.isLoading ? (
-            <LoadingFill label="Searching charts…" />
-          ) : (chartsQ.data ?? []).length === 0 ? (
-            <div className="card">
-              <EmptyState
-                icon={<IconSearch size={40} />}
-                title="No charts found"
-                message="No charts matched. Add a repository and run Update on the Repositories tab, then search again."
-              />
-            </div>
-          ) : (
-            <div className="helm-chart-grid">
-              {(chartsQ.data ?? []).map((c) => (
-                <ChartCard
-                  key={`${c.repo}/${c.name}`}
-                  chart={c}
-                  canInstall={canInstall}
-                  onInstall={() => setInstallTarget(c)}
+          <ListBody q={chartsQ} what={TAB_WHAT.charts}>
+            {charts.length === 0 ? (
+              <div className="card">
+                <EmptyState
+                  icon={<IconSearch size={40} />}
+                  title="No charts found"
+                  message={
+                    query
+                      ? `No chart matches “${query}” in the downloaded repository indexes.`
+                      : "The downloaded repository indexes contain no chart. Add a repository and run Update on the Repositories tab, then search again."
+                  }
                 />
-              ))}
-            </div>
-          )}
+              </div>
+            ) : (
+              <div className="helm-chart-grid">
+                {charts.map((c) => (
+                  <ChartCard
+                    key={`${c.repo}/${c.name}`}
+                    chart={c}
+                    canInstall={installGate.allowed}
+                    blockedReason={installGate.reason}
+                    onInstall={() => setInstallTarget(c)}
+                  />
+                ))}
+              </div>
+            )}
+          </ListBody>
         </>
       ) : null}
 
       {/* ---------------- Releases ---------------- */}
-      {tab === "releases" ? (
-        releasesQ.isLoading ? (
-          <LoadingFill label="Loading releases…" />
-        ) : (
+      {on("releases") ? (
+        <ListBody q={releasesQ} what={TAB_WHAT.releases}>
           <DataTable
             columns={releaseCols}
-            rows={releasesQ.data ?? []}
+            rows={rows(releasesQ.data)}
             rowKey={(r) => `${r.namespace}/${r.name}`}
             defaultSortKey="name"
             emptyIcon={<IconStacks size={40} />}
             emptyTitle="No releases installed"
             emptyMessage="Install a chart from the Charts tab to create your first release."
           />
-        )
+        </ListBody>
       ) : null}
 
       {/* ---------------- Modals / dialogs ---------------- */}
@@ -638,10 +736,13 @@ export function Helm() {
 function ChartCard({
   chart,
   canInstall,
+  blockedReason,
   onInstall,
 }: {
   chart: HelmChart;
   canInstall: boolean;
+  /** Tooltip shown when the install button is disabled. */
+  blockedReason: string;
   onInstall: () => void;
 }) {
   return (
@@ -674,7 +775,7 @@ function ChartCard({
           size="sm"
           variant="primary"
           disabled={!canInstall}
-          tooltip={canInstall ? undefined : "You lack the helm.release.install permission"}
+          tooltip={canInstall ? undefined : blockedReason}
           onClick={onInstall}
         >
           <IconDownload size={14} />
@@ -815,14 +916,14 @@ function InstallChartModal({
     setBusy(true);
     try {
       const values = valuesText.trim() ? parseYamlValues(valuesText) : undefined;
-      await api.helmInstall(hostId, {
+      const rel = await api.helmInstall(hostId, {
         release: release.trim(),
         chart: `${chart.repo}/${chart.name}`,
         namespace: namespace.trim(),
         version: version.trim() || undefined,
         values,
       });
-      toast.success("Chart installed", `${release.trim()} (${chart.repo}/${chart.name})`);
+      reportRelease("Install", `${release.trim()} (${chart.repo}/${chart.name})`, rel);
       onInstalled();
     } catch (err) {
       toastError("Install failed", err);
@@ -938,12 +1039,12 @@ function UpgradeReleaseModal({
     setBusy(true);
     try {
       const values = valuesText.trim() ? parseYamlValues(valuesText) : undefined;
-      await api.helmUpgrade(hostId, target.namespace, target.name, {
+      const rel = await api.helmUpgrade(hostId, target.namespace, target.name, {
         chart: chart.trim(),
         version: version.trim() || undefined,
         values,
       });
-      toast.success("Release upgraded", `${target.namespace}/${target.name}`);
+      reportRelease("Upgrade", `${target.namespace}/${target.name}`, rel);
       onUpgraded();
     } catch (err) {
       toastError("Upgrade failed", err);
@@ -1046,11 +1147,12 @@ function RollbackReleaseModal({
   }, [target]);
 
   // Past revisions (anything below the current one) — newest first.
-  const history = historyQ.data ?? [];
+  const history = useMemo(() => rows(historyQ.data), [historyQ.data]);
   const candidates = useMemo(
     () => history.filter((h) => !target || h.revision < target.revision).sort((a, b) => b.revision - a.revision),
     [history, target],
   );
+  const historyFailed = historyQ.isError && !historyQ.data;
 
   const submit = async () => {
     if (!target || busy) return;
@@ -1114,8 +1216,14 @@ function RollbackReleaseModal({
 
         {historyQ.isLoading ? (
           <div className="text-sm muted">Loading history…</div>
+        ) : historyFailed ? (
+          // The history could not be read: do not claim there is none. A rollback
+          // to the previous revision is still possible (the server resolves it).
+          <QueryError what="the revision history" error={historyQ.error} onRetry={() => historyQ.refetch()}>
+            {" "}Only “Previous revision” can be selected.
+          </QueryError>
         ) : candidates.length === 0 ? (
-          <div className="text-sm muted">No earlier revisions recorded; "Previous revision" will be used.</div>
+          <div className="text-sm muted">No earlier revision is recorded for this release.</div>
         ) : (
           <div className="col" style={{ gap: 4 }}>
             <span className="field-label" style={{ margin: 0 }}>
@@ -1175,6 +1283,9 @@ function InspectReleaseModal({
   }, [target]);
 
   const valuesEmpty = !valuesQ.data || Object.keys(valuesQ.data).length === 0;
+  const valuesFailed = valuesQ.isError && !valuesQ.data;
+  const historyFailed = historyQ.isError && !historyQ.data;
+  const history = rows(historyQ.data);
 
   return (
     <Modal
@@ -1209,6 +1320,8 @@ function InspectReleaseModal({
         {view === "values" ? (
           valuesQ.isLoading ? (
             <div className="text-sm muted">Loading values…</div>
+          ) : valuesFailed ? (
+            <QueryError what="the release values" error={valuesQ.error} onRetry={() => valuesQ.refetch()} />
           ) : valuesEmpty ? (
             <div className="text-sm muted">This release has no user-supplied value overrides (chart defaults in effect).</div>
           ) : (
@@ -1232,7 +1345,9 @@ function InspectReleaseModal({
           )
         ) : historyQ.isLoading ? (
           <div className="text-sm muted">Loading history…</div>
-        ) : (historyQ.data ?? []).length === 0 ? (
+        ) : historyFailed ? (
+          <QueryError what="the revision history" error={historyQ.error} onRetry={() => historyQ.refetch()} />
+        ) : history.length === 0 ? (
           <div className="text-sm muted">No revision history recorded.</div>
         ) : (
           <table className="dt">
@@ -1247,7 +1362,7 @@ function InspectReleaseModal({
               </tr>
             </thead>
             <tbody>
-              {(historyQ.data ?? [])
+              {history
                 .slice()
                 .sort((a, b) => b.revision - a.revision)
                 .map((h) => (

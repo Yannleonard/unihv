@@ -1,9 +1,14 @@
 // ui/src/views/Catalogs.tsx
 //
 // Marketplace admin: remote template catalogs. Register external catalog URLs
-// (Castor-native or Portainer-ish JSON); their templates are fetched on demand
-// and merged into the Marketplace as source="remote:<name>". List, add, refresh
-// (re-fetch + record template count / last error), toggle enabled, and delete.
+// (UniHV-native or Portainer-ish JSON). List, add, refresh (re-fetch + record
+// template count / last error), toggle enabled, and delete.
+//
+// The server does NOT merge remote templates into GET /templates; it only
+// serves them per catalog (GET /catalogs/{id}/templates, source
+// "remote:<name>"). The Marketplace page reads the ENABLED catalogs that way
+// for users holding marketplace.catalog.read, so that is what the copy here
+// promises — nothing more.
 //
 // Gated by marketplace.catalog.read (view) + marketplace.catalog.write
 // (create/update/refresh/delete). Backend re-checks every call.
@@ -16,6 +21,7 @@ import { useCatalogs } from "../lib/hooks";
 import { PageHeader } from "../components/PageHeader";
 import { DataTable, type Column } from "../components/DataTable";
 import { LoadingFill } from "../components/Spinner";
+import { QueryError } from "../components/QueryError";
 import { ActionButton } from "../components/ActionButton";
 import { Modal } from "../components/Modal";
 import { ConfirmDestructiveDialog } from "../components/ConfirmDestructiveDialog";
@@ -105,7 +111,18 @@ export function Catalogs() {
       header: "Templates",
       align: "right",
       sortValue: (c) => c.templateCount,
-      cell: (c) => <span className="mono text-sm">{c.templateCount}</span>,
+      // The count is the result of the last successful fetch; before any fetch
+      // it is not known, so it is not shown as 0.
+      cell: (c) =>
+        c.lastFetchedAt ? (
+          <span className="mono text-sm" title={c.lastError ? "Count from the last successful fetch (0 if none succeeded yet)" : undefined}>
+            {c.templateCount}
+          </span>
+        ) : (
+          <span className="muted" title="Not fetched yet — use Refresh">
+            —
+          </span>
+        ),
     },
     {
       key: "fetched",
@@ -113,8 +130,18 @@ export function Catalogs() {
       sortValue: (c) => c.lastFetchedAt ?? 0,
       cell: (c) =>
         c.lastError ? (
-          <span className="pill" style={{ color: "var(--danger)", background: "var(--danger-bg)", borderColor: "transparent" }} title={c.lastError}>
-            error
+          <span className="col" style={{ gap: 2 }}>
+            <span
+              className="pill"
+              style={{ color: "var(--danger)", background: "var(--danger-bg)", borderColor: "transparent", alignSelf: "flex-start" }}
+              title={c.lastError}
+            >
+              fetch failed
+            </span>
+            <span className="text-xs muted truncate" style={{ maxWidth: 260, display: "inline-block" }} title={c.lastError}>
+              {c.lastFetchedAt ? `${timeAgo(c.lastFetchedAt)} · ` : ""}
+              {c.lastError}
+            </span>
           </span>
         ) : (
           <span className="text-xs muted nowrap">{c.lastFetchedAt ? timeAgo(c.lastFetchedAt) : "never"}</span>
@@ -169,7 +196,7 @@ export function Catalogs() {
     <div className="page">
       <PageHeader
         title="Catalogs"
-        subtitle="Remote catalog sources that import community templates into the Marketplace."
+        subtitle="Remote template sources. Templates of enabled catalogs are listed in the Marketplace for users who can read catalogs."
         actions={
           <div className="row">
             <ActionButton
@@ -188,9 +215,11 @@ export function Catalogs() {
         }
       />
 
+      {catalogsQ.isError ? <QueryError what="the catalogs" error={catalogsQ.error} onRetry={() => catalogsQ.refetch()} /> : null}
+
       {catalogsQ.isLoading ? (
         <LoadingFill label="Loading catalogs…" />
-      ) : (
+      ) : catalogsQ.isError && !catalogsQ.data ? null : (
         <DataTable
           columns={columns}
           rows={catalogs}
@@ -198,7 +227,7 @@ export function Catalogs() {
           defaultSortKey="name"
           emptyIcon={<IconNetworks size={40} />}
           emptyTitle="No catalogs"
-          emptyMessage="Add a catalog URL to import community templates into the Marketplace."
+          emptyMessage="Add a catalog URL to list its templates in the Marketplace."
         />
       )}
 
@@ -211,8 +240,8 @@ export function Catalogs() {
         confirmLabel="Delete"
         description={
           <>
-            Remove catalog <strong>{deleteTarget?.name}</strong>? Its templates will no longer appear in the Marketplace. Already-deployed
-            containers are unaffected.
+            Remove catalog <strong>{deleteTarget?.name}</strong>? Its templates will no longer be listed in the Marketplace.
+            Already-deployed containers are unaffected.
           </>
         }
         onConfirm={async () => {
@@ -279,7 +308,7 @@ function CatalogModal({ onClose, onDone }: { onClose: () => void; onDone: () => 
           mono
           onChange={(e) => setUrl(e.target.value)}
           placeholder="https://example.com/templates.json"
-          hint="An http(s) URL serving Castor-native or Portainer-style template JSON."
+          hint="An http(s) URL serving UniHV-native or Portainer-style template JSON."
         />
       </div>
     </Modal>

@@ -477,12 +477,18 @@ export function gateVMBackup(
   return { allowed: true, reason: "" };
 }
 
-/** Gate opening the graphical console (cap "console" + vm.console). */
+/** A graphical console can be opened: the provider advertises "console" (an
+ *  endpoint UniHV connects to) or "console_stream" (the provider streams it). */
+export function hasConsoleCap(caps: VMCapability[] | undefined): boolean {
+  return hasVMCap(caps, "console") || hasVMCap(caps, "console_stream");
+}
+
+/** Gate opening the graphical console (cap "console" | "console_stream" + vm.console). */
 export function gateVMConsole(
   caps: VMCapability[] | undefined,
   permissions: string[] | undefined,
 ): GateResult {
-  if (!hasVMCap(caps, "console"))
+  if (!hasConsoleCap(caps))
     return { allowed: false, reason: "Provider does not expose a console" };
   if (!can(permissions, "vm.console"))
     return { allowed: false, reason: "You lack the vm.console permission" };

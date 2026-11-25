@@ -27,11 +27,14 @@ import { IconVolumes, IconPlus, IconTrash, IconRefresh, IconDownload, IconSearch
 import { toast, toastError } from "../lib/toast";
 import { formatBytes, shortId } from "../lib/format";
 import type { VMStorage as VMStoragePool, Volume } from "../lib/types";
+import { ProviderOptions } from "../components/ProviderName";
+import { describeError, diskFormatsForKind, errorLine } from "../lib/vmNames";
+import { volumeFormatSelectable } from "../lib/vmDetail";
+import { UnavailableNotice } from "../components/QueryError";
 
 const EMPTY_POOLS: VMStoragePool[] = [];
 const EMPTY_VOLS: Volume[] = [];
 
-const FORMAT_OPTIONS = ["qcow2", "raw", "vmdk", "vhdx", "vdi"] as const;
 
 export function VMStorage() {
   const queryClient = useQueryClient();
@@ -202,11 +205,7 @@ export function VMStorage() {
         <div className="row-wrap" style={{ gap: "var(--sp-3)" }}>
           <SelectField label="Provider" value={provider} onChange={(e) => setProvider(e.target.value)}>
             {providers.length === 0 ? <option value="">No providers</option> : null}
-            {providers.map((p) => (
-              <option key={p.id} value={p.id}>
-                {p.id} ({p.kind})
-              </option>
-            ))}
+            <ProviderOptions providers={providers} role="any" />
           </SelectField>
         </div>
       </div>
@@ -215,6 +214,10 @@ export function VMStorage() {
       {!provider ? (
         <div className="card card-pad">
           <EmptyState icon={<IconVolumes size={40} />} title="No hypervisor provider" message="Connect a hypervisor to browse its storage." />
+        </div>
+      ) : poolsQ.isError && !poolsQ.data ? (
+        <div className="banner danger" role="alert">
+          <span>Could not load the storage pools of this hypervisor: {errorLine(poolsQ.error)}</span>
         </div>
       ) : poolsQ.isLoading ? (
         <LoadingFill label="Loading storage pools…" />
@@ -297,6 +300,20 @@ export function VMStorage() {
           <div className="card-body" style={{ padding: 0 }}>
             {volsQ.isLoading ? (
               <LoadingFill label="Loading volumes…" />
+            ) : volsQ.isError && !volsQ.data ? (
+              <div className="banner warning" role="status" style={{ margin: "var(--sp-4)" }}>
+                <span>
+                  {describeError(volsQ.error).status === 405
+                    ? "This hypervisor does not expose the contents of this pool."
+                    : `Could not list the volumes of this pool: ${errorLine(volsQ.error)}`}
+                </span>
+              </div>
+            ) : volsQ.unavailableReason && volumes.length === 0 ? (
+              // The provider cannot list this pool (200 [] + X-UniHV-Unavailable):
+              // say why instead of showing an empty table.
+              <div style={{ margin: "var(--sp-4)" }}>
+                <UnavailableNotice reason={volsQ.unavailableReason} />
+              </div>
             ) : (
               <DataTable
                 columns={columns}
@@ -313,7 +330,7 @@ export function VMStorage() {
       ) : null}
 
       {createOpen ? (
-        <CreateVolumeModal pid={provider} storageId={poolId} onClose={() => setCreateOpen(false)} onDone={invalidateVols} />
+        <CreateVolumeModal pid={provider} kind={providers.find((p) => p.id === provider)?.kind} storageId={poolId} onClose={() => setCreateOpen(false)} onDone={invalidateVols} />
       ) : null}
 
       {uploadOpen ? (
@@ -351,18 +368,24 @@ export function VMStorage() {
 
 function CreateVolumeModal({
   pid,
+  kind,
   storageId,
   onClose,
   onDone,
 }: {
   pid: string;
+  kind: string | undefined;
   storageId: string;
   onClose: () => void;
   onDone: () => void;
 }) {
   const [name, setName] = useState("");
   const [capacityGb, setCapacityGb] = useState("10");
-  const [format, setFormat] = useState<string>("qcow2");
+  // Only the disk formats this hypervisor kind can create are offered.
+  // On Xen the storage repository decides the format: nothing to choose or send.
+  const pickFormat = volumeFormatSelectable(kind);
+  const formats = pickFormat ? diskFormatsForKind(kind) : [];
+  const [format, setFormat] = useState<string>(formats[0] ?? "");
   const [busy, setBusy] = useState(false);
 
   const cap = Number(capacityGb);
@@ -372,7 +395,11 @@ function CreateVolumeModal({
     if (!valid) return;
     setBusy(true);
     try {
-      await api.vmVolumeCreate(pid, storageId, { name: name.trim(), capacityGb: cap, format });
+      await api.vmVolumeCreate(pid, storageId, {
+        name: name.trim(),
+        capacityGb: cap,
+        ...(pickFormat && format ? { format } : {}),
+      });
       toast.success("Volume creation requested", name.trim());
       onDone();
       onClose();
@@ -411,14 +438,19 @@ function CreateVolumeModal({
             onChange={(e) => setCapacityGb(e.target.value)}
             style={{ maxWidth: 160 }}
           />
-          <SelectField label="Format" value={format} onChange={(e) => setFormat(e.target.value)}>
-            {FORMAT_OPTIONS.map((f) => (
-              <option key={f} value={f}>
-                {f}
-              </option>
-            ))}
-          </SelectField>
+          {pickFormat && formats.length > 0 ? (
+            <SelectField label="Format" value={format} onChange={(e) => setFormat(e.target.value)}>
+              {formats.map((f) => (
+                <option key={f} value={f}>
+                  {f}
+                </option>
+              ))}
+            </SelectField>
+          ) : null}
         </div>
+        {!pickFormat ? (
+          <span className="field-hint">The disk format is decided by the storage repository on this hypervisor.</span>
+        ) : null}
       </div>
     </Modal>
   );

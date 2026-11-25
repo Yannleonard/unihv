@@ -144,3 +144,16 @@ func (s *Store) UserHasGlobalRole(ctx context.Context, userID, roleID string) (b
 		userID, roleID).Scan(&n)
 	return n > 0, err
 }
+
+// CountActiveGlobalAdmins counts the distinct ACTIVE users holding the admin role
+// at global scope. A deactivated admin cannot sign in, so it does not count when
+// deciding whether an account is the last usable administrator.
+func (s *Store) CountActiveGlobalAdmins(ctx context.Context, adminRoleID string) (int, error) {
+	var n int
+	err := s.db.QueryRowContext(ctx,
+		`SELECT COUNT(DISTINCT u.id) FROM role_bindings b
+		 JOIN users u ON u.id = b.user_id
+		 WHERE b.role_id = ? AND b.scope_type = 'global' AND u.is_active = 1`,
+		adminRoleID).Scan(&n)
+	return n, err
+}

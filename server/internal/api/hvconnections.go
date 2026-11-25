@@ -25,12 +25,19 @@ type hvConnView struct {
 	HasSecret   bool   `json:"hasSecret"`
 	InsecureTLS bool   `json:"insecureTls"`
 	Enabled     bool   `json:"enabled"`
-	Status      string `json:"status"`
-	LastError   string `json:"lastError,omitempty"`
-	LastSeenAt  int64  `json:"lastSeenAt,omitempty"`
-	CreatedAt   int64  `json:"createdAt"`
+	// Status is the runtime state: pending (not attempted yet / attempt in
+	// progress) | connected | error. LastError explains an error.
+	Status string `json:"status"`
+	// Registered reports whether a LIVE provider for this connection is currently
+	// registered (i.e. its VMs are served). A connection whose health check just
+	// failed is status=error but stays registered until repeated failures.
+	Registered bool   `json:"registered"`
+	LastError  string `json:"lastError,omitempty"`
+	LastSeenAt int64  `json:"lastSeenAt,omitempty"`
+	CreatedAt  int64  `json:"createdAt"`
 }
 
+// toHVConnView maps a row to its API view (Registered is filled by hvConnView).
 func toHVConnView(h *store.HypervisorConn) hvConnView {
 	return hvConnView{
 		ID: h.ID, Name: h.Name, Kind: h.Kind, Endpoint: h.Endpoint, Username: h.Username,
@@ -85,7 +92,7 @@ func (s *Server) ListHypervisorConns(w http.ResponseWriter, r *http.Request) {
 	}
 	out := make([]hvConnView, 0, len(conns))
 	for _, c := range conns {
-		out = append(out, toHVConnView(c))
+		out = append(out, s.hvConnView(c))
 	}
 	ok(w, out)
 }
@@ -107,7 +114,7 @@ func (s *Server) TestHypervisorConn(w http.ResponseWriter, r *http.Request) {
 	if err := hvconnect.Verify(ctx, in.toConn("test-"+store.NewUUID())); err != nil {
 		// A connection failure is a 422 (the input/endpoint is the problem), with a
 		// sanitized message (no secrets are ever in these errors).
-		authz.WriteError(w, r, authz.Errorf(authz.ErrValidation, "connection test failed: "+err.Error()))
+		authz.WriteError(w, r, authz.Errorf(authz.ErrValidation, "connection test failed: "+sanitizeHVMessage(err.Error(), in.Secret)))
 		return
 	}
 	ok(w, map[string]any{"ok": true})
@@ -128,7 +135,7 @@ func (s *Server) CreateHypervisorConn(w http.ResponseWriter, r *http.Request) {
 	id := store.NewUUID()
 	rec := &store.HypervisorConn{
 		ID: id, Name: in.Name, Kind: in.Kind, Endpoint: in.Endpoint, Username: in.Username,
-		InsecureTLS: in.InsecureTLS, Enabled: in.Enabled, Status: "pending",
+		InsecureTLS: in.InsecureTLS, Enabled: in.Enabled, Status: hvStatusPending,
 	}
 	if in.Secret != "" {
 		sealed, err := authz.SealSecret(s.cfg.SecretKey, []byte(in.Secret))
@@ -139,76 +146,86 @@ func (s *Server) CreateHypervisorConn(w http.ResponseWriter, r *http.Request) {
 		rec.SecretEnc = sealed
 	}
 	if err := s.store.CreateHypervisorConn(r.Context(), rec); err != nil {
+		// The table is unique on (kind, endpoint, username): a duplicate is a
+		// conflict the admin can act on, not an internal error.
+		if strings.Contains(err.Error(), "UNIQUE constraint failed") {
+			authz.WriteError(w, r, authz.Errorf(authz.ErrConflict, "A connection with the same kind, endpoint and username already exists."))
+			return
+		}
 		authz.WriteError(w, r, err)
 		return
 	}
 	// Connect + register now if enabled (best-effort; status reflects the result).
 	if rec.Enabled {
-		s.connectHypervisor(r.Context(), rec, in.Secret)
+		_ = s.connectHypervisor(r.Context(), rec, in.Secret)
 		if updated, err := s.store.GetHypervisorConn(r.Context(), id); err == nil {
 			rec = updated
 		}
 	}
-	created(w, toHVConnView(rec))
+	created(w, s.hvConnView(rec))
+}
+
+// ReconnectHypervisorConn drops the live provider of a connection (if any) and
+// connects again from the persisted record, then returns the connection view.
+// The HTTP status is 200 whether or not the hypervisor answered: the outcome is
+// the view's status ("connected" | "error") + lastError — a failed reconnect is
+// a truthful state of the connection, not a malformed request. 404 if the id is
+// unknown, 409 if the connection is disabled.
+func (s *Server) ReconnectHypervisorConn(w http.ResponseWriter, r *http.Request) {
+	id := pathParam(r, "id")
+	rec, err := s.store.GetHypervisorConn(r.Context(), id)
+	if err != nil {
+		writeMapped(w, r, err)
+		return
+	}
+	if !rec.Enabled {
+		authz.WriteError(w, r, authz.Errorf(authz.ErrConflict, "This hypervisor connection is disabled."))
+		return
+	}
+	// Serialize with the supervisor (and any concurrent reconnect) on this id.
+	lk := s.hv.lock(id)
+	lk.Lock()
+	if p, registered := s.vreg.Deregister(id); registered {
+		_ = p.Close()
+	}
+	_ = s.connectHypervisorLocked(r.Context(), rec, "")
+	s.hv.reset(id)
+	lk.Unlock()
+
+	// Read back with a context detached from the request: the outcome must be
+	// reported even if the client gave up while we were dialing.
+	rctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), hvStoreTimeout)
+	defer cancel()
+	updated, err := s.store.GetHypervisorConn(rctx, id)
+	if err != nil {
+		writeMapped(w, r, err)
+		return
+	}
+	ok(w, s.hvConnView(updated))
 }
 
 // DeleteHypervisorConn deregisters the live provider and removes the connection.
 func (s *Server) DeleteHypervisorConn(w http.ResponseWriter, r *http.Request) {
-	id := chi.URLParam(r, "id")
+	id := pathParam(r, "id")
+	// Under the per-connection lock so an in-flight (re)connect cannot register a
+	// provider for a row that is being deleted.
+	lk := s.hv.lock(id)
+	lk.Lock()
+	defer lk.Unlock()
 	if p, ok := s.vreg.Deregister(id); ok {
 		_ = p.Close()
 	}
 	if err := s.store.DeleteHypervisorConn(r.Context(), id); err != nil {
-		authz.WriteError(w, r, err)
+		writeMapped(w, r, err)
 		return
 	}
+	s.hv.forget(id)
 	noContent(w)
 }
 
-// connectHypervisor opens the sealed secret (or uses the provided plaintext on
-// create), builds the LIVE provider, registers it, and records status. Never logs
-// the secret. Used on create and on startup.
-func (s *Server) connectHypervisor(ctx context.Context, rec *store.HypervisorConn, plaintextSecret string) {
-	pass := plaintextSecret
-	if pass == "" && len(rec.SecretEnc) > 0 {
-		if opened, err := authz.OpenSecret(s.cfg.SecretKey, rec.SecretEnc); err == nil {
-			pass = string(opened)
-		}
-	}
-	conn := hvconnect.Conn{ID: rec.ID, Name: rec.Name, Kind: rec.Kind, Endpoint: rec.Endpoint,
-		Username: rec.Username, Password: pass, InsecureTLS: rec.InsecureTLS}
-	p, err := hvconnect.Build(conn)
-	if err != nil {
-		_ = s.store.UpdateHypervisorConnStatus(ctx, rec.ID, "error", err.Error())
-		return
-	}
-	if _, err := p.HealthCheck(ctx); err != nil {
-		_ = p.Close()
-		_ = s.store.UpdateHypervisorConnStatus(ctx, rec.ID, "error", err.Error())
-		return
-	}
-	s.vreg.Register(p)
-	_ = s.store.UpdateHypervisorConnStatus(ctx, rec.ID, "connected", "")
-}
-
-// LoadHypervisorConnections connects + registers all enabled persisted connections.
-// Called once at startup. Best-effort: a failing connection is recorded as 'error'
-// and skipped, never blocking boot.
-func (s *Server) LoadHypervisorConnections(ctx context.Context) {
-	conns, err := s.store.ListHypervisorConns(ctx)
-	if err != nil {
-		return
-	}
-	for _, c := range conns {
-		if c.Enabled {
-			s.connectHypervisor(ctx, c, "")
-		}
-	}
-}
-
 // mountHypervisorConnRoutes wires the connection-management surface. Reads use
-// vm.read; create/test/delete are admin-grade (vm.create) since they configure
-// infrastructure access and handle credentials. Fixed mutation chain.
+// vm.read; create/test/reconnect/delete are admin-grade (vm.create) since they
+// configure infrastructure access and handle credentials. Fixed mutation chain.
 func (s *Server) mountHypervisorConnRoutes(pr chi.Router) {
 	az := s.authz
 	pr.With(az.RequirePermission("vm.read", nil)).Get("/vm/connections", s.ListHypervisorConns)
@@ -216,6 +233,8 @@ func (s *Server) mountHypervisorConnRoutes(pr chi.Router) {
 		Post("/vm/connections/test", s.TestHypervisorConn)
 	pr.With(az.AuditWrap("vm.connection.create"), az.RequireAAL, az.RequirePermission("vm.create", nil)).
 		Post("/vm/connections", s.CreateHypervisorConn)
+	pr.With(az.AuditWrap("vm.connection.reconnect"), az.RequireAAL, az.RequirePermission("vm.create", nil)).
+		Post("/vm/connections/{id}/reconnect", s.ReconnectHypervisorConn)
 	pr.With(az.AuditWrap("vm.connection.delete"), az.RequireAAL, az.RequirePermission("vm.create", nil)).
 		Delete("/vm/connections/{id}", s.DeleteHypervisorConn)
 }

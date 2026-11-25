@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 132 32" width="132" height="32" fill="none">
+  <title>UniHV</title>
+  <rect width="32" height="32" rx="8" fill="#3B5BDB"/>
+  <path d="M10 9v8a6 6 0 0 0 12 0V9" stroke="#fff" stroke-width="3" stroke-linecap="round"/>
+  <rect x="13.75" y="8.5" width="4.5" height="4.5" rx="1.25" fill="#fff" opacity="0.85"/>
+  <text x="42" y="23" font-family="Inter, 'Segoe UI', system-ui, -apple-system, Roboto, sans-serif" font-size="21" letter-spacing="-0.4" fill="#101828"><tspan font-weight="500">Uni</tspan><tspan font-weight="700" fill="#3B5BDB">HV</tspan></text>
+</svg>

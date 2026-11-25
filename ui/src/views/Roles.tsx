@@ -5,7 +5,7 @@
 // viewer) are immutable → the editor opens read-only and delete is disabled
 // (backend returns 409 conflict otherwise).
 
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { api } from "../lib/api";
 import { useAuth } from "../lib/auth";
@@ -13,6 +13,7 @@ import { useRoles, usePermissions } from "../lib/hooks";
 import { PageHeader } from "../components/PageHeader";
 import { DataTable, type Column } from "../components/DataTable";
 import { LoadingFill } from "../components/Spinner";
+import { QueryError } from "../components/QueryError";
 import { ActionButton } from "../components/ActionButton";
 import { Modal } from "../components/Modal";
 import { ConfirmDestructiveDialog } from "../components/ConfirmDestructiveDialog";
@@ -36,8 +37,6 @@ export function Roles() {
   const [deleteTarget, setDeleteTarget] = useState<RoleRecord | null>(null);
 
   const invalidate = () => queryClient.invalidateQueries({ queryKey: ["roles"] });
-
-  if (rolesQ.isLoading) return <LoadingFill label="Loading roles…" />;
 
   const roles = rolesQ.data ?? [];
 
@@ -125,12 +124,22 @@ export function Roles() {
         }
       />
 
-      <DataTable columns={columns} rows={roles} rowKey={(r) => r.id} defaultSortKey="name" emptyIcon={<IconRoles size={40} />} emptyTitle="No roles" />
+      {/* Exactly one of: loading · error · (stale) data. A failed background
+          refetch keeps the last list visible under the banner. */}
+      {rolesQ.error ? <QueryError what="the roles" error={rolesQ.error} onRetry={() => rolesQ.refetch()} /> : null}
+      {rolesQ.data ? (
+        <DataTable columns={columns} rows={roles} rowKey={(r) => r.id} defaultSortKey="name" emptyIcon={<IconRoles size={40} />} emptyTitle="No roles" />
+      ) : rolesQ.error ? null : (
+        <LoadingFill label="Loading roles…" />
+      )}
 
       {editTarget ? (
         <RoleEditor
           role={editTarget === "new" ? null : editTarget}
-          catalog={permsQ.data ?? []}
+          catalog={permsQ.data}
+          catalogLoading={permsQ.isLoading}
+          catalogError={permsQ.data ? null : permsQ.error}
+          onRetryCatalog={() => permsQ.refetch()}
           canEdit={editTarget === "new" ? canCreate : canUpdate}
           onClose={() => setEditTarget(null)}
           onDone={invalidate}
@@ -167,12 +176,19 @@ export function Roles() {
 function RoleEditor({
   role,
   catalog,
+  catalogLoading,
+  catalogError,
+  onRetryCatalog,
   canEdit,
   onClose,
   onDone,
 }: {
   role: RoleRecord | null;
-  catalog: string[];
+  /** The permission catalog; undefined while loading or when it failed to load. */
+  catalog: string[] | undefined;
+  catalogLoading: boolean;
+  catalogError: unknown;
+  onRetryCatalog: () => void;
   canEdit: boolean;
   onClose: () => void;
   onDone: () => void;
@@ -201,7 +217,18 @@ function RoleEditor({
     });
   };
 
-  const valid = name.trim().length >= 2 && selected.size > 0;
+  // The picker offers the catalog plus whatever this role already holds that is
+  // not a catalog entry (e.g. a "docker.*" wildcard), so nothing selected is
+  // hidden.
+  const pickerCatalog = useMemo(
+    () => [...(catalog ?? []), ...(role?.permissions ?? [])],
+    [catalog, role],
+  );
+  // Without the catalog a role cannot be composed; an existing role can still be
+  // viewed (its own permissions are listed).
+  const catalogMissing = catalog === undefined;
+
+  const valid = name.trim().length >= 1 && selected.size > 0 && !catalogMissing;
 
   const submit = async () => {
     if (!valid || readOnly) return;
@@ -212,8 +239,11 @@ function RoleEditor({
         await api.roleCreate({ name: name.trim(), description: description.trim() || undefined, permissions });
         toast.success("Role created", name.trim());
       } else if (role) {
-        await api.roleUpdate(role.id, { name: name.trim(), description: description.trim() || undefined, permissions });
-        toast.success("Role updated", name.trim());
+        // The server cannot rename a role (PATCH takes description + permissions
+        // only; an unknown `name` field is a 422). An empty description is sent
+        // as "" so it is cleared (the server stores NULL), not left unchanged.
+        await api.roleUpdate(role.id, { description: description.trim(), permissions });
+        toast.success("Role updated", role.name);
       }
       onDone();
       onClose();
@@ -253,7 +283,14 @@ function RoleEditor({
         ) : null}
         <div className="row-wrap" style={{ gap: "var(--sp-3)" }}>
           <div style={{ flex: "1 1 200px" }}>
-            <TextField label="Name" value={name} onChange={(e) => setName(e.target.value)} disabled={readOnly} mono />
+            <TextField
+              label="Name"
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              disabled={readOnly || !isNew}
+              hint={!isNew && !readOnly ? "A role cannot be renamed after it is created." : undefined}
+              mono
+            />
           </div>
         </div>
         <TextAreaField label="Description" value={description} onChange={(e) => setDescription(e.target.value)} disabled={readOnly} />
@@ -261,7 +298,14 @@ function RoleEditor({
           <span className="text-sm" style={{ fontWeight: 600 }}>
             Permissions <span className="muted">({selected.has("*") ? "all" : selected.size})</span>
           </span>
-          <PermissionPicker catalog={catalog} selected={selected} onToggle={toggle} disabled={readOnly} />
+          {catalogError ? (
+            <QueryError what="the permission catalog" error={catalogError} onRetry={onRetryCatalog} />
+          ) : null}
+          {catalogMissing && catalogLoading ? (
+            <LoadingFill label="Loading permissions…" />
+          ) : (
+            <PermissionPicker catalog={pickerCatalog} selected={selected} onToggle={toggle} disabled={readOnly || catalogMissing} />
+          )}
         </div>
       </div>
     </Modal>

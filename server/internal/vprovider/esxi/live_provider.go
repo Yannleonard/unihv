@@ -118,6 +118,9 @@ func (p *Provider) livePowerOp(ctx context.Context, lb *liveBackend, vm *vsphere
 		err = lb.reset(ctx, vm.MoRef)
 	case vp.PowerSuspend:
 		err = lb.suspend(ctx, vm.MoRef)
+	case vp.PowerOff:
+		// Hard power-off (PowerOffVM_Task): the guest is not asked.
+		note, err = lb.powerStop(ctx, vm.MoRef, false)
 	case vp.PowerStop:
 		// Only a RUNNING guest can be shut down from inside; a suspended VM is
 		// powered off.

@@ -9,6 +9,7 @@ import { Outlet, useLocation } from "react-router-dom";
 import { useQueryClient } from "@tanstack/react-query";
 import { Sidebar } from "./Sidebar";
 import { TopBar } from "./TopBar";
+import "./theme";
 import { RecentTasksBar } from "./RecentTasksBar";
 import { InventoryTree } from "./InventoryTree";
 import { IconChevronDown } from "./icons";

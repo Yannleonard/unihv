@@ -67,6 +67,11 @@ func parseVMRecord(ref string, rec *xmlrpcValue) *xapiVM {
 		GuestMetrics: nonNullRef(get("guest_metrics")),
 		Snapshots:    refArray(rec.field("snapshots")),
 	}
+	sched := rec.field("VCPUs_params").stringMap()
+	v.CPUWeight = atoi64Safe(sched["weight"])
+	v.CPUCap = atoi64Safe(sched["cap"])
+	v.DynMinB = atoi64Safe(get("memory_dynamic_min"))
+	v.DynMaxB = atoi64Safe(get("memory_dynamic_max"))
 
 	// firmware=uefi lives in HVM_boot_params (XCP-ng / XenServer >= 7.5); some tools
 	// also mirror it in platform.
@@ -296,7 +301,7 @@ func parseHostRecord(ref string, rec *xmlrpcValue) *xapiHost {
 	// cpu_info map -> core count + speed.
 	if ci := rec.field("cpu_info"); ci != nil {
 		h.CPUCount = atoiSafe(ci.field("cpu_count").text())
-		h.CPUMHz = atoiSafe(ci.field("speed").text())
+		h.CPUMHz = parseMHz(ci.field("speed").text()) // a decimal string, e.g. "2893.212"
 	}
 	return h
 }

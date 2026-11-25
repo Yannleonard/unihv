@@ -1,10 +1,9 @@
 package api
 
 import (
+	"context"
 	"net/http"
 	"time"
-
-	"github.com/go-chi/chi/v5"
 
 	"github.com/gtek-it/castor/server/internal/authz"
 	"github.com/gtek-it/castor/server/internal/vprovider"
@@ -16,16 +15,16 @@ func (s *Server) VMPowerOp(w http.ResponseWriter, r *http.Request) {
 	if !found {
 		return
 	}
-	op := vprovider.PowerOp(chi.URLParam(r, "op"))
+	op := vprovider.PowerOp(pathParam(r, "op"))
 	if !op.Valid() {
 		authz.WriteError(w, r, authz.Errorf(authz.ErrValidation, "Unknown power operation: "+string(op)))
 		return
 	}
 	ctx, cancel := contextWithTimeout(r, 30*time.Second)
 	defer cancel()
-	task, err := p.PowerOp(ctx, chi.URLParam(r, "vmID"), op)
+	task, err := p.PowerOp(ctx, pathParam(r, "vmID"), op)
 	if err != nil {
-		authz.WriteError(w, r, vmProviderError(err))
+		writeVMError(w, r, err)
 		return
 	}
 	ok(w, task)
@@ -46,7 +45,7 @@ func (s *Server) VMCreate(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	task, err := p.CreateVM(ctx, spec)
 	if err != nil {
-		authz.WriteError(w, r, vmProviderError(err))
+		writeVMError(w, r, err)
 		return
 	}
 	created(w, task)
@@ -65,9 +64,9 @@ func (s *Server) VMReconfigure(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := contextWithTimeout(r, 30*time.Second)
 	defer cancel()
-	task, err := p.ReconfigureVM(ctx, chi.URLParam(r, "vmID"), spec)
+	task, err := p.ReconfigureVM(ctx, pathParam(r, "vmID"), spec)
 	if err != nil {
-		authz.WriteError(w, r, vmProviderError(err))
+		writeVMError(w, r, err)
 		return
 	}
 	ok(w, task)
@@ -85,9 +84,13 @@ func (s *Server) VMDelete(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := contextWithTimeout(r, 60*time.Second)
 	defer cancel()
-	task, err := p.DeleteVM(ctx, chi.URLParam(r, "vmID"), opts)
+	if err := vmProtectedGuard(ctx, authz.UserFrom(r), p, pathParam(r, "vmID")); err != nil {
+		writeVMError(w, r, err)
+		return
+	}
+	task, err := p.DeleteVM(ctx, pathParam(r, "vmID"), opts)
 	if err != nil {
-		authz.WriteError(w, r, vmProviderError(err))
+		writeVMError(w, r, err)
 		return
 	}
 	ok(w, task)
@@ -114,11 +117,11 @@ func (s *Server) VMSnapshotCreate(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := contextWithTimeout(r, 60*time.Second)
 	defer cancel()
-	task, err := p.Snapshot(ctx, chi.URLParam(r, "vmID"), vprovider.SnapshotOptions{
+	task, err := p.Snapshot(ctx, pathParam(r, "vmID"), vprovider.SnapshotOptions{
 		Name: body.Name, Description: body.Description, Memory: body.Memory, Quiesce: body.Quiesce,
 	})
 	if err != nil {
-		authz.WriteError(w, r, vmProviderError(err))
+		writeVMError(w, r, err)
 		return
 	}
 	created(w, task)
@@ -132,9 +135,9 @@ func (s *Server) VMSnapshotRevert(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := contextWithTimeout(r, 60*time.Second)
 	defer cancel()
-	task, err := p.RevertSnapshot(ctx, chi.URLParam(r, "vmID"), chi.URLParam(r, "snapID"))
+	task, err := p.RevertSnapshot(ctx, pathParam(r, "vmID"), pathParam(r, "snapID"))
 	if err != nil {
-		authz.WriteError(w, r, vmProviderError(err))
+		writeVMError(w, r, err)
 		return
 	}
 	ok(w, task)
@@ -162,11 +165,11 @@ func (s *Server) VMClone(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := contextWithTimeout(r, 120*time.Second)
 	defer cancel()
-	task, err := p.Clone(ctx, chi.URLParam(r, "vmID"), vprovider.CloneSpec{
+	task, err := p.Clone(ctx, pathParam(r, "vmID"), vprovider.CloneSpec{
 		Name: body.Name, HostID: body.HostID, StorageID: body.StorageID, Linked: body.Linked, PowerOn: body.PowerOn,
 	})
 	if err != nil {
-		authz.WriteError(w, r, vmProviderError(err))
+		writeVMError(w, r, err)
 		return
 	}
 	created(w, task)
@@ -192,12 +195,55 @@ func (s *Server) VMMigrate(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := contextWithTimeout(r, 120*time.Second)
 	defer cancel()
-	task, err := p.MigrateVM(ctx, chi.URLParam(r, "vmID"), body.TargetHost, vprovider.MigrateOptions{
+	task, err := p.MigrateVM(ctx, pathParam(r, "vmID"), body.TargetHost, vprovider.MigrateOptions{
 		Live: body.Live, TargetStorage: body.TargetStorage,
 	})
 	if err != nil {
-		authz.WriteError(w, r, vmProviderError(err))
+		writeVMError(w, r, err)
 		return
 	}
 	ok(w, task)
+}
+
+// vmProtectedGuard enforces the VM `protected` flag SERVER-side: a protected
+// (system/critical) VM can only be destroyed or stopped in bulk by a global
+// superuser — the same override rule the UI applies. Without it the flag was a
+// UI-only hint that any caller of the API could ignore. It returns nil when the
+// action may proceed, a 409 protected_resource when it may not, and the provider
+// error when the VM cannot be read (fail closed: an unreadable VM is not deleted).
+func vmProtectedGuard(ctx context.Context, u *authz.User, p vprovider.HypervisorProvider, vmID string) error {
+	// A global superuser may override protection (the UI rule); skip the read so an
+	// administrator can still remove a VM whose definition can no longer be read.
+	if u != nil && u.HasGlobalSuperuser() {
+		return nil
+	}
+	vm, err := p.GetVM(ctx, vmID)
+	if err != nil {
+		return err
+	}
+	if vm == nil || !vm.Protected {
+		return nil
+	}
+	return authz.Errorf(authz.ErrProtected, "This VM is protected: only an administrator can delete or stop it.")
+}
+
+// taskFailure returns the reason a provider task ended unsuccessfully, or "" when
+// it did not fail. A provider may return a task (and a nil error) whose state is
+// already failed/cancelled; reporting that as success would be a false success.
+func taskFailure(t *vprovider.Task) string {
+	if t == nil {
+		return ""
+	}
+	switch t.State {
+	case vprovider.TaskFailed, vprovider.TaskCancelled:
+		msg := t.Error
+		if msg == "" {
+			msg = t.Message
+		}
+		if msg == "" {
+			msg = "task " + string(t.State)
+		}
+		return sanitizeHVMessage(msg)
+	}
+	return ""
 }

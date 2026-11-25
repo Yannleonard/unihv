@@ -13,6 +13,7 @@ import { useSelectedHost } from "../lib/hostStore";
 import { PageHeader } from "../components/PageHeader";
 import { DataTable, type Column } from "../components/DataTable";
 import { LoadingFill } from "../components/Spinner";
+import { QueryError } from "../components/QueryError";
 import { Modal } from "../components/Modal";
 import { ActionButton } from "../components/ActionButton";
 import { CapabilityGate } from "../components/CapabilityGate";
@@ -58,7 +59,7 @@ export function Images() {
     setPulling(true);
     try {
       await api.imagePull(hostId, pullRef.trim());
-      toast.success("Pull started", `${pullRef.trim()} — progress streams via events.`);
+      toast.success("Pull started", `${pullRef.trim()} — the image is listed here once the pull completes.`);
       setPullOpen(false);
       setPullRef("");
       queryClient.invalidateQueries({ queryKey: ["images", hostId] });
@@ -175,17 +176,19 @@ export function Images() {
         </div>
       </div>
 
+      {query.isError ? <QueryError what="the images" error={query.error} onRetry={() => query.refetch()} /> : null}
+
       {query.isLoading ? (
         <LoadingFill label="Loading images…" />
-      ) : (
+      ) : query.isError && !query.data ? null : (
         <DataTable
           columns={columns}
           rows={filtered}
           rowKey={(i) => i.id}
           defaultSortKey="repo"
           emptyIcon={<IconImages size={40} />}
-          emptyTitle="No images"
-          emptyMessage="Pull an image to get started."
+          emptyTitle={images.length === 0 ? "No images" : "No matching images"}
+          emptyMessage={images.length === 0 ? "Pull an image to get started." : "Try a different search term."}
         />
       )}
 

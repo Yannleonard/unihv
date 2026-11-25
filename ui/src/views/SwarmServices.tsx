@@ -6,7 +6,7 @@
 // before click via CapabilityGate (provider capability + RBAC permission), and
 // the backend re-checks. Tasks remain a read-only view.
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { useNavigate } from "react-router-dom";
 import { useQueryClient } from "@tanstack/react-query";
 import { api } from "../lib/api";
@@ -18,10 +18,25 @@ import {
   useSwarmSecrets,
   useSwarmConfigs,
   useCapabilityLookup,
+  useHosts,
   qk,
 } from "../lib/hooks";
 import { useSelectedHost } from "../lib/hostStore";
-import { gateSwarmService, gateSwarmNode, gateSwarmSecret, canAny } from "../lib/rbac";
+import { gateSwarmService, gateSwarmNode, gateSwarmSecret, type GateResult } from "../lib/rbac";
+import {
+  MSG_SWARM_INACTIVE,
+  MSG_SWARM_UNKNOWN,
+  blockGate,
+  canReadTab,
+  firstReadableTab,
+  listPhase,
+  requireProvider,
+  rows,
+  swarmMembership,
+  type QueryLike,
+} from "../lib/orchestrators";
+import { errorLine } from "../lib/vmNames";
+import { QueryError } from "../components/QueryError";
 import { PageHeader } from "../components/PageHeader";
 import { DataTable, type Column } from "../components/DataTable";
 import { LoadingFill } from "../components/Spinner";
@@ -60,6 +75,57 @@ import type {
 
 type Section = "services" | "tasks" | "nodes" | "secrets" | "configs";
 
+const SECTIONS: readonly Section[] = ["services", "tasks", "nodes", "secrets", "configs"];
+
+// Read permission behind each tab (mirrors the server router). A tab the user
+// may not read fires no query and shows a "not permitted" state.
+const SECTION_READ_PERM: Record<Section, string> = {
+  services: "swarm.service.read",
+  tasks: "swarm.task.read",
+  nodes: "swarm.node.read",
+  secrets: "swarm.secret.read",
+  configs: "swarm.config.read",
+};
+
+const SECTION_LABEL: Record<Section, string> = {
+  services: "the swarm services",
+  tasks: "the swarm tasks",
+  nodes: "the swarm nodes",
+  secrets: "the swarm secrets",
+  configs: "the swarm configs",
+};
+
+// One list state at a time: loading · error · (stale banner +) the table. An
+// empty list is rendered by the table's own empty state.
+function ListBody({
+  q,
+  what,
+  children,
+}: {
+  q: QueryLike & { refetch: () => unknown };
+  what: string;
+  children: ReactNode;
+}) {
+  const phase = listPhase(q);
+  if (phase === "loading") return <LoadingFill label={`Loading ${what}…`} />;
+  if (phase === "error") return <QueryError what={what} error={q.error} onRetry={() => q.refetch()} />;
+  return (
+    <>
+      {phase === "stale" ? <QueryError what={what} error={q.error} onRetry={() => q.refetch()} /> : null}
+      {children}
+    </>
+  );
+}
+
+// Why the attach pickers cannot offer existing secrets/configs ("" when they can).
+function attachNote(noun: "secret" | "config", allowed: boolean, q: QueryLike): string {
+  if (!allowed) return `You lack the swarm.${noun}.read permission, so existing ${noun}s cannot be listed here.`;
+  const phase = listPhase(q);
+  if (phase === "loading") return `Loading ${noun}s…`;
+  if (phase === "error") return `Could not load the ${noun}s: ${errorLine(q.error)}`;
+  return "";
+}
+
 // One row in the attach-secret/config editors shared by the create/update modals.
 interface AttachRow {
   id: string; // selected secret/config id ("" = none picked yet)
@@ -73,6 +139,11 @@ function parseReplicas(replicas: string): number {
   const head = replicas.split("/")[0]?.trim() ?? "";
   const n = Number(head);
   return Number.isFinite(n) && n >= 0 ? n : 0;
+}
+
+// Only replicated services carry a replica count ("global" runs one task per node).
+function isReplicated(s: Pick<SwarmService, "mode"> | null | undefined): boolean {
+  return (s?.mode ?? "").toLowerCase() === "replicated";
 }
 
 // True when any of the four resource knobs is set.
@@ -112,7 +183,7 @@ function InlineCommand({ command }: { command: string }) {
       toast.success("Copied to clipboard");
       setTimeout(() => setCopied(false), 1600);
     } catch {
-      toast.error("Copied to clipboard", command);
+      toast.error("Could not copy to the clipboard", "Select the command and copy it manually.");
     }
   };
   return (
@@ -133,32 +204,13 @@ export function SwarmServices() {
   const { capsForKind } = useCapabilityLookup();
   const caps = capsForKind("swarm");
 
-  const [section, setSection] = useState<Section>("services");
+  const [section, setSection] = useState<Section>(() =>
+    firstReadableTab(SECTIONS, SECTION_READ_PERM, permissions),
+  );
+  const readable = (s: Section) => canReadTab(s, SECTION_READ_PERM, permissions);
 
-  const servicesQ = useSwarmServices(hostId, section === "services");
-  const tasksQ = useSwarmTasks(hostId, section === "tasks");
-  const nodesQ = useSwarmNodes(hostId, section === "nodes");
-  const secretsQ = useSwarmSecrets(hostId, section === "secrets");
-  const configsQ = useSwarmConfigs(hostId, section === "configs");
-  // Always-loaded lists feeding the attach-secret/config pickers in the
-  // create/update modals (independent of the active tab). Enabled only when the
-  // user can read them, so a viewer without the perm doesn't 403-spam.
-  const canReadSecrets = canAny(permissions, ["swarm.secret.read"]);
-  const canReadConfigs = canAny(permissions, ["swarm.config.read"]);
-  const attachSecretsQ = useSwarmSecrets(hostId, canReadSecrets);
-  const attachConfigsQ = useSwarmConfigs(hostId, canReadConfigs);
-
-  // Write affordance gates (capability + permission).
-  const createGate = gateSwarmService("create", caps, permissions);
-  const scaleGate = gateSwarmService("scale", caps, permissions);
-  const updateGate = gateSwarmService("update", caps, permissions);
-  const restartGate = gateSwarmService("restart", caps, permissions);
-  const removeGate = gateSwarmService("remove", caps, permissions);
-  const nodeGate = gateSwarmNode(caps, permissions);
-  const secretGate = gateSwarmSecret("secret", caps, permissions);
-  const configGate = gateSwarmSecret("config", caps, permissions);
-
-  // Modal / dialog state.
+  // Modal / dialog state (declared before the queries: the secret/config lists
+  // are only fetched while a form that needs them is open).
   const [helpOpen, setHelpOpen] = useState(false);
   const [createOpen, setCreateOpen] = useState(false);
   const [scaleTarget, setScaleTarget] = useState<SwarmService | null>(null);
@@ -171,17 +223,63 @@ export function SwarmServices() {
   const [secretDeleteTarget, setSecretDeleteTarget] = useState<SwarmSecretInfo | null>(null);
   const [configDeleteTarget, setConfigDeleteTarget] = useState<SwarmConfigInfo | null>(null);
 
-  // Picker option lists (id+name) for the attach editors.
-  const secretOptions = useMemo(
-    () => (attachSecretsQ.data ?? []).map((s) => ({ id: s.id, name: s.name })),
-    [attachSecretsQ.data],
+  // Swarm membership of the engine comes from the host's `docker info`
+  // (engine.swarmActive). Until the engine is an active swarm node no swarm
+  // query is fired and every write is disabled.
+  const hostsQ = useHosts();
+  const host = (hostsQ.data ?? []).find((h) => h.id === hostId);
+  const membership = swarmMembership(host);
+  const swarmActive = membership === "active";
+  const swarmBlocked =
+    membership === "inactive" ? MSG_SWARM_INACTIVE : membership === "unknown" ? MSG_SWARM_UNKNOWN : "";
+
+  const servicesQ = useSwarmServices(hostId, swarmActive && section === "services" && readable("services"));
+  const tasksQ = useSwarmTasks(hostId, swarmActive && section === "tasks" && readable("tasks"));
+  const nodesQ = useSwarmNodes(hostId, swarmActive && section === "nodes" && readable("nodes"));
+  // Secrets / configs are listed for their own tab AND for the attach pickers of
+  // the deploy / update forms — only while one of those is on screen, and only
+  // when the user may read them (no background 403/500 polling otherwise).
+  const canReadSecrets = readable("secrets");
+  const canReadConfigs = readable("configs");
+  const serviceFormOpen = createOpen || !!updateTarget;
+  const secretsQ = useSwarmSecrets(
+    hostId,
+    swarmActive && canReadSecrets && (section === "secrets" || serviceFormOpen),
   );
-  const configOptions = useMemo(
-    () => (attachConfigsQ.data ?? []).map((c) => ({ id: c.id, name: c.name })),
-    [attachConfigsQ.data],
+  const configsQ = useSwarmConfigs(
+    hostId,
+    swarmActive && canReadConfigs && (section === "configs" || serviceFormOpen),
   );
 
+  // Write affordance gates (swarm membership + provider + capability + permission).
+  const gated = (g: GateResult) => blockGate(requireProvider(g, caps, "Swarm management"), swarmBlocked);
+  const createGate = gated(gateSwarmService("create", caps, permissions));
+  const scaleGate = gated(gateSwarmService("scale", caps, permissions));
+  const updateGate = gated(gateSwarmService("update", caps, permissions));
+  const restartGate = gated(gateSwarmService("restart", caps, permissions));
+  const removeGate = gated(gateSwarmService("remove", caps, permissions));
+  const nodeGate = gated(gateSwarmNode(caps, permissions));
+  const secretGate = gated(gateSwarmSecret("secret", caps, permissions));
+  const configGate = gated(gateSwarmSecret("config", caps, permissions));
+
+  // Picker option lists (id+name) for the attach editors.
+  const secretOptions = useMemo(
+    () => rows(secretsQ.data).map((s) => ({ id: s.id, name: s.name })),
+    [secretsQ.data],
+  );
+  const configOptions = useMemo(
+    () => rows(configsQ.data).map((c) => ({ id: c.id, name: c.name })),
+    [configsQ.data],
+  );
+  const secretNote = attachNote("secret", canReadSecrets, secretsQ);
+  const configNote = attachNote("config", canReadConfigs, configsQ);
+
   const refetch = () => {
+    if (!swarmActive) {
+      void hostsQ.refetch();
+      return;
+    }
+    if (!readable(section)) return;
     if (section === "services") servicesQ.refetch();
     else if (section === "tasks") tasksQ.refetch();
     else if (section === "secrets") secretsQ.refetch();
@@ -198,7 +296,7 @@ export function SwarmServices() {
   const serviceCols: Column<SwarmService>[] = [
     { key: "name", header: "Service", sortValue: (s) => s.name, cell: (s) => <span style={{ fontWeight: 600 }}>{s.name}</span> },
     { key: "mode", header: "Mode", sortValue: (s) => s.mode, cell: (s) => <span className="chip">{s.mode}</span> },
-    { key: "replicas", header: "Replicas", sortValue: (s) => s.replicas, cell: (s) => <span className="mono">{s.replicas}</span> },
+    { key: "replicas", header: "Replicas", sortValue: (s) => s.replicas, cell: (s) => (s.replicas ? <span className="mono">{s.replicas}</span> : <span className="muted">—</span>) },
     { key: "image", header: "Image", sortValue: (s) => s.image, cell: (s) => <span className="mono text-xs truncate" style={{ maxWidth: 240, display: "inline-block" }} title={s.image}>{s.image}</span> },
     { key: "resources", header: "Resources", cell: (s) => <ResourceSummary r={s.resources} /> },
     { key: "id", header: "ID", cell: (s) => <span className="mono text-xs muted">{shortId(s.id)}</span> },
@@ -210,7 +308,8 @@ export function SwarmServices() {
       width: "168px",
       cell: (s) => (
         <div className="row" style={{ gap: 4, justifyContent: "flex-end" }}>
-          <CapabilityGate gate={scaleGate}>
+          {/* The server rejects a replica change on a global service (409). */}
+          <CapabilityGate gate={blockGate(scaleGate, isReplicated(s) ? "" : "Only replicated services can be scaled")}>
             {(allowed, reason) => (
               <ActionButton
                 size="sm"
@@ -389,13 +488,6 @@ export function SwarmServices() {
     },
   ];
 
-  const loading =
-    (section === "services" && servicesQ.isLoading) ||
-    (section === "tasks" && tasksQ.isLoading) ||
-    (section === "nodes" && nodesQ.isLoading) ||
-    (section === "secrets" && secretsQ.isLoading) ||
-    (section === "configs" && configsQ.isLoading);
-
   // --- node availability confirm ---
   const nodeIsActive = (nodeTarget?.availability ?? "").toLowerCase() === "active";
   const doNodeAvailability = async () => {
@@ -514,33 +606,19 @@ export function SwarmServices() {
         }
       />
 
-      <div className="tabs">
-        <button className={`tab${section === "services" ? " active" : ""}`} onClick={() => setSection("services")}>
-          Services
-        </button>
-        <button className={`tab${section === "tasks" ? " active" : ""}`} onClick={() => setSection("tasks")}>
-          Tasks
-        </button>
-        <button className={`tab${section === "nodes" ? " active" : ""}`} onClick={() => setSection("nodes")}>
-          Nodes
-        </button>
-        <button className={`tab${section === "secrets" ? " active" : ""}`} onClick={() => setSection("secrets")}>
-          Secrets
-        </button>
-        <button className={`tab${section === "configs" ? " active" : ""}`} onClick={() => setSection("configs")}>
-          Configs
-        </button>
-      </div>
-
-      {loading ? (
-        <LoadingFill label="Loading swarm data…" />
-      ) : section === "services" ? (
-        (servicesQ.data ?? []).length === 0 ? (
+      {!swarmActive ? (
+        // One state for the whole page: the engine is connected but is not (known
+        // to be) a swarm node, so there is nothing to list and nothing to write.
+        hostsQ.isLoading ? (
+          <LoadingFill label="Checking swarm status…" />
+        ) : hostsQ.isError && !hostsQ.data ? (
+          <QueryError what="the host status" error={hostsQ.error} onRetry={() => hostsQ.refetch()} />
+        ) : membership === "inactive" ? (
           <div className="card">
             <EmptyState
               icon={<IconSwarm size={40} />}
-              title="No swarm services"
-              message="This engine is not part of an active swarm, or has no services. Initialise a single-node swarm to start deploying, then add nodes for high availability."
+              title={MSG_SWARM_INACTIVE}
+              message="Services, tasks, nodes, secrets and configs become available once this engine is a swarm manager. Initialise a single-node swarm on the Docker host, then add nodes for high availability."
               action={
                 <div className="help-guide">
                   <ActionButton variant="primary" onClick={() => setHelpOpen(true)}>
@@ -555,54 +633,98 @@ export function SwarmServices() {
             />
           </div>
         ) : (
-          <DataTable
-            columns={serviceCols}
-            rows={servicesQ.data ?? []}
-            rowKey={(s) => s.id}
-            defaultSortKey="name"
-            emptyIcon={<IconSwarm size={40} />}
-            emptyTitle="No swarm services"
-            emptyMessage="This engine is not part of an active swarm, or has no services."
-          />
+          <div className="card">
+            <EmptyState
+              icon={<IconSwarm size={40} />}
+              title="Swarm status not available"
+              message="The Docker engine has not reported its details yet, so UniHV cannot tell whether it is part of a swarm."
+              action={
+                <ActionButton variant="default" onClick={() => hostsQ.refetch()}>
+                  <IconRefresh size={15} />
+                  Check again
+                </ActionButton>
+              }
+            />
+          </div>
         )
-      ) : section === "tasks" ? (
-        <DataTable
-          columns={taskCols}
-          rows={tasksQ.data ?? []}
-          rowKey={(t) => t.id}
-          defaultSortKey="name"
-          onRowClick={(t) => navigate(`/workloads/${encodeURIComponent(hostId)}/${encodeURIComponent(t.id)}`)}
-          emptyIcon={<IconSwarm size={40} />}
-          emptyTitle="No swarm tasks"
-        />
-      ) : section === "secrets" ? (
-        <DataTable
-          columns={secretCols}
-          rows={secretsQ.data ?? []}
-          rowKey={(s) => s.id}
-          defaultSortKey="name"
-          emptyIcon={<IconSwarm size={40} />}
-          emptyTitle="No swarm secrets"
-          emptyMessage="Secret values are write-only and are never shown — only names and timestamps."
-        />
-      ) : section === "configs" ? (
-        <DataTable
-          columns={configCols}
-          rows={configsQ.data ?? []}
-          rowKey={(c) => c.id}
-          defaultSortKey="name"
-          emptyIcon={<IconSwarm size={40} />}
-          emptyTitle="No swarm configs"
-        />
       ) : (
-        <DataTable
-          columns={nodeCols}
-          rows={nodesQ.data ?? []}
-          rowKey={(n) => n.id}
-          defaultSortKey="hostname"
-          emptyIcon={<IconSwarm size={40} />}
-          emptyTitle="No swarm nodes"
-        />
+        <>
+          <div className="tabs">
+            {SECTIONS.map((s) => (
+              <button key={s} className={`tab${section === s ? " active" : ""}`} onClick={() => setSection(s)}>
+                {s.charAt(0).toUpperCase() + s.slice(1)}
+              </button>
+            ))}
+          </div>
+
+          {!readable(section) ? (
+            <div className="card">
+              <EmptyState
+                icon={<IconLock size={40} />}
+                title="Not permitted"
+                message={`You lack the ${SECTION_READ_PERM[section]} permission required to view ${SECTION_LABEL[section]}.`}
+              />
+            </div>
+          ) : section === "services" ? (
+            <ListBody q={servicesQ} what={SECTION_LABEL.services}>
+              <DataTable
+                columns={serviceCols}
+                rows={rows(servicesQ.data)}
+                rowKey={(s) => s.id}
+                defaultSortKey="name"
+                emptyIcon={<IconSwarm size={40} />}
+                emptyTitle="No swarm services"
+                emptyMessage="This swarm has no services yet. Use “Deploy service” to create one."
+              />
+            </ListBody>
+          ) : section === "tasks" ? (
+            <ListBody q={tasksQ} what={SECTION_LABEL.tasks}>
+              <DataTable
+                columns={taskCols}
+                rows={rows(tasksQ.data)}
+                rowKey={(t) => t.id}
+                defaultSortKey="name"
+                onRowClick={(t) => navigate(`/workloads/${encodeURIComponent(hostId)}/${encodeURIComponent(t.id)}`)}
+                emptyIcon={<IconSwarm size={40} />}
+                emptyTitle="No swarm tasks"
+              />
+            </ListBody>
+          ) : section === "secrets" ? (
+            <ListBody q={secretsQ} what={SECTION_LABEL.secrets}>
+              <DataTable
+                columns={secretCols}
+                rows={rows(secretsQ.data)}
+                rowKey={(s) => s.id}
+                defaultSortKey="name"
+                emptyIcon={<IconSwarm size={40} />}
+                emptyTitle="No swarm secrets"
+                emptyMessage="Secret values are write-only and are never shown — only names and timestamps."
+              />
+            </ListBody>
+          ) : section === "configs" ? (
+            <ListBody q={configsQ} what={SECTION_LABEL.configs}>
+              <DataTable
+                columns={configCols}
+                rows={rows(configsQ.data)}
+                rowKey={(c) => c.id}
+                defaultSortKey="name"
+                emptyIcon={<IconSwarm size={40} />}
+                emptyTitle="No swarm configs"
+              />
+            </ListBody>
+          ) : (
+            <ListBody q={nodesQ} what={SECTION_LABEL.nodes}>
+              <DataTable
+                columns={nodeCols}
+                rows={rows(nodesQ.data)}
+                rowKey={(n) => n.id}
+                defaultSortKey="hostname"
+                emptyIcon={<IconSwarm size={40} />}
+                emptyTitle="No swarm nodes"
+              />
+            </ListBody>
+          )}
+        </>
       )}
 
       {/* ---- Setup guide ---- */}
@@ -614,6 +736,8 @@ export function SwarmServices() {
         hostId={hostId}
         secretOptions={secretOptions}
         configOptions={configOptions}
+        secretNote={secretNote}
+        configNote={configNote}
         onClose={() => setCreateOpen(false)}
         onDone={() => {
           setCreateOpen(false);
@@ -638,6 +762,8 @@ export function SwarmServices() {
         target={updateTarget}
         secretOptions={secretOptions}
         configOptions={configOptions}
+        secretNote={secretNote}
+        configNote={configNote}
         onClose={() => setUpdateTarget(null)}
         onDone={() => {
           setUpdateTarget(null);
@@ -768,11 +894,14 @@ function AttachRowsEditor({
   kind,
   rows,
   options,
+  note,
   onChange,
 }: {
   kind: "secret" | "config";
   rows: AttachRow[];
   options: { id: string; name: string }[];
+  /** Why the list of existing objects is unavailable ("" when it is loaded). */
+  note: string;
   onChange: (rows: AttachRow[]) => void;
 }) {
   const update = (i: number, patch: Partial<AttachRow>) =>
@@ -782,6 +911,10 @@ function AttachRowsEditor({
 
   const mountRoot = kind === "secret" ? "/run/secrets/" : "/";
   const noun = kind === "secret" ? "secret" : "config";
+
+  // The list could not be read (loading / failed / not permitted): say so rather
+  // than claiming that nothing exists.
+  if (note) return <span className="text-xs muted">{note}</span>;
 
   if (options.length === 0) {
     return (
@@ -996,6 +1129,8 @@ function CreateServiceModal({
   hostId,
   secretOptions,
   configOptions,
+  secretNote,
+  configNote,
   onClose,
   onDone,
 }: {
@@ -1003,6 +1138,8 @@ function CreateServiceModal({
   hostId: string;
   secretOptions: { id: string; name: string }[];
   configOptions: { id: string; name: string }[];
+  secretNote: string;
+  configNote: string;
   onClose: () => void;
   onDone: () => void;
 }) {
@@ -1266,7 +1403,7 @@ function CreateServiceModal({
           <span className="field-label" style={{ margin: 0 }}>
             Secrets
           </span>
-          <AttachRowsEditor kind="secret" rows={secretRows} options={secretOptions} onChange={setSecretRows} />
+          <AttachRowsEditor kind="secret" rows={secretRows} options={secretOptions} note={secretNote} onChange={setSecretRows} />
         </div>
 
         {/* configs */}
@@ -1274,7 +1411,7 @@ function CreateServiceModal({
           <span className="field-label" style={{ margin: 0 }}>
             Configs
           </span>
-          <AttachRowsEditor kind="config" rows={configRows} options={configOptions} onChange={setConfigRows} />
+          <AttachRowsEditor kind="config" rows={configRows} options={configOptions} note={configNote} onChange={setConfigRows} />
         </div>
       </div>
     </Modal>
@@ -1366,6 +1503,8 @@ function UpdateServiceModal({
   target,
   secretOptions,
   configOptions,
+  secretNote,
+  configNote,
   onClose,
   onDone,
 }: {
@@ -1373,6 +1512,8 @@ function UpdateServiceModal({
   target: SwarmService | null;
   secretOptions: { id: string; name: string }[];
   configOptions: { id: string; name: string }[];
+  secretNote: string;
+  configNote: string;
   onClose: () => void;
   onDone: () => void;
 }) {
@@ -1405,8 +1546,10 @@ function UpdateServiceModal({
     }
   }, [target]);
 
+  // A global service has no replica count: the server answers 409 if one is sent.
+  const replicated = isReplicated(target);
   const replicasN = Number(replicas);
-  const replicasOk = replicas === "" || (Number.isInteger(replicasN) && replicasN >= 0);
+  const replicasOk = !replicated || replicas === "" || (Number.isInteger(replicasN) && replicasN >= 0);
   const valid = image.trim().length > 0 && replicasOk && !busy;
 
   const submit = async () => {
@@ -1423,7 +1566,7 @@ function UpdateServiceModal({
         .map((l) => l.trim())
         .filter(Boolean);
     }
-    if (replicas !== "") body.replicas = replicasN;
+    if (replicated && replicas !== "") body.replicas = replicasN;
     // The server always re-applies resources from the body (positive sets, 0
     // clears), so send all four every time — the fields are seeded from the
     // current values, so untouched limits are preserved.
@@ -1479,16 +1622,22 @@ function UpdateServiceModal({
           onChange={(e) => setImage(e.target.value)}
           error={image.trim().length === 0 ? "Image is required." : undefined}
         />
-        <TextField
-          label="Replicas"
-          type="number"
-          min={0}
-          value={replicas}
-          onChange={(e) => setReplicas(e.target.value)}
-          error={!replicasOk ? "Whole number ≥ 0." : undefined}
-          hint="Replicated services only. Leave as-is to keep the current count."
-          style={{ width: 160 }}
-        />
+        {replicated ? (
+          <TextField
+            label="Replicas"
+            type="number"
+            min={0}
+            value={replicas}
+            onChange={(e) => setReplicas(e.target.value)}
+            error={!replicasOk ? "Whole number ≥ 0." : undefined}
+            hint="Leave as-is to keep the current count."
+            style={{ width: 160 }}
+          />
+        ) : (
+          <span className="text-xs muted">
+            This is a <span className="mono">{target?.mode || "global"}</span> service: it has no replica count to change.
+          </span>
+        )}
         <div className="col" style={{ gap: "var(--sp-2)" }}>
           <label className="checkbox-row">
             <input type="checkbox" checked={setEnvOn} onChange={(e) => setSetEnvOn(e.target.checked)} />
@@ -1531,13 +1680,13 @@ function UpdateServiceModal({
                 <span className="field-label" style={{ margin: 0 }}>
                   Secrets
                 </span>
-                <AttachRowsEditor kind="secret" rows={secretRows} options={secretOptions} onChange={setSecretRows} />
+                <AttachRowsEditor kind="secret" rows={secretRows} options={secretOptions} note={secretNote} onChange={setSecretRows} />
               </div>
               <div className="col" style={{ gap: "var(--sp-2)" }}>
                 <span className="field-label" style={{ margin: 0 }}>
                   Configs
                 </span>
-                <AttachRowsEditor kind="config" rows={configRows} options={configOptions} onChange={setConfigRows} />
+                <AttachRowsEditor kind="config" rows={configRows} options={configOptions} note={configNote} onChange={setConfigRows} />
               </div>
               <span className="text-xs muted">
                 This REPLACES the full set of attached secrets/configs (empty = detach all).

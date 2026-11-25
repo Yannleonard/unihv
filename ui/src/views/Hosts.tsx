@@ -14,7 +14,16 @@ import { LoadingFill } from "../components/Spinner";
 import { EmptyState } from "../components/EmptyState";
 import { ActionButton } from "../components/ActionButton";
 import { IconHosts, IconRefresh, IconExternal } from "../components/icons";
+import { QueryError } from "../components/QueryError";
+import { engineState, type EngineTone } from "../lib/engine";
 import type { Capability, HostSummaryEntry, ProviderInfo } from "../lib/types";
+
+const TONE_COLOR: Record<EngineTone, string> = {
+  success: "var(--success)",
+  neutral: "var(--text-secondary)",
+  danger: "var(--danger)",
+  pending: "var(--state-pending)",
+};
 
 export function Hosts() {
   const hostsQ = useHosts();
@@ -37,7 +46,12 @@ export function Hosts() {
         }
       />
 
-      {hosts.length === 0 ? (
+      {hostsQ.isError ? <QueryError what="the hosts" error={hostsQ.error} onRetry={() => hostsQ.refetch()} /> : null}
+      {providersQ.isError ? (
+        <QueryError what="the orchestrators" error={providersQ.error} onRetry={() => providersQ.refetch()} />
+      ) : null}
+
+      {hostsQ.isError && !hostsQ.data ? null : hosts.length === 0 ? (
         <EmptyState icon={<IconHosts size={40} />} title="No hosts registered" />
       ) : (
         <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(380px, 1fr))", gap: "var(--sp-4)" }}>
@@ -59,10 +73,13 @@ function HostCard({ host, providers }: { host: HostSummaryEntry; providers: Prov
   // fall back to the list payload so the card fills in as soon as either arrives.
   const e = detailQ.data?.engine ?? host.engine ?? null;
 
-  const owned = providers.filter((p) => host.providerIds.includes(p.id));
+  const owned = providers.filter((p) => (host.providerIds ?? []).includes(p.id));
 
-  const statusLabel =
-    host.status === "connected" ? "Connected" : host.status === "pending" ? "Pending" : "Down";
+  // "not_connected" (no container engine ever answered) is a normal state on a
+  // hypervisor-only install: neutral, explained with the server's own message.
+  // Only "down" / degraded is a fault.
+  const eng = engineState(host);
+  const showDetails = eng.connected || eng.kind === "down";
 
   return (
     <div className="card">
@@ -77,16 +94,30 @@ function HostCard({ host, providers }: { host: HostSummaryEntry; providers: Prov
         <span
           className="pill"
           style={{
-            color: host.status === "connected" ? "var(--success)" : host.status === "down" ? "var(--danger)" : "var(--state-pending)",
+            color: TONE_COLOR[eng.tone],
             background: "transparent",
             borderColor: "var(--border-strong)",
           }}
         >
-          {statusLabel}
-          {host.degraded ? " · degraded" : ""}
+          {eng.label}
         </span>
       </div>
+      {!showDetails ? (
+        <div className="card-body">
+          <EmptyState
+            icon={<IconHosts size={32} />}
+            title={eng.kind === "not_connected" ? "No container engine connected" : eng.label}
+            message={eng.message || undefined}
+          />
+        </div>
+      ) : (
       <div className="card-body col" style={{ gap: "var(--sp-4)" }}>
+        {eng.message ? (
+          <div className={`banner ${eng.isProblem ? "warning" : "neutral"}`} role="status">
+            <span>{eng.message}</span>
+          </div>
+        ) : null}
+        {detailQ.isError ? <QueryError what="the host details" error={detailQ.error} onRetry={() => detailQ.refetch()} /> : null}
         <div className="col" style={{ gap: "var(--sp-2)" }}>
           <span className="text-xs muted">Orchestrators</span>
           <div className="row-wrap">
@@ -148,6 +179,7 @@ function HostCard({ host, providers }: { host: HostSummaryEntry; providers: Prov
           </ActionButton>
         </div>
       </div>
+      )}
     </div>
   );
 }

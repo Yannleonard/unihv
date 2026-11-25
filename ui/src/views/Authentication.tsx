@@ -11,7 +11,7 @@
 // Gated by auth.provider.read (view) + auth.provider.write (create/update/
 // test/delete + mappings). The backend re-checks every call (admin "*" only).
 
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { api } from "../lib/api";
 import { useAuth } from "../lib/auth";
@@ -19,6 +19,7 @@ import { useAuthProviders, useProviderMappings, useRoles } from "../lib/hooks";
 import { PageHeader } from "../components/PageHeader";
 import { DataTable, type Column } from "../components/DataTable";
 import { LoadingFill } from "../components/Spinner";
+import { QueryError } from "../components/QueryError";
 import { ActionButton } from "../components/ActionButton";
 import { Modal } from "../components/Modal";
 import { ConfirmDestructiveDialog } from "../components/ConfirmDestructiveDialog";
@@ -68,6 +69,8 @@ export function Authentication() {
 
   const providers = providersQ.data ?? EMPTY;
   const roles = rolesQ.data ?? EMPTY_ROLES;
+  // Set only when the role list could not be read at all (≠ "no roles").
+  const rolesError = rolesQ.data ? null : rolesQ.error;
   const roleName = useMemo(() => {
     const m = new Map<string, string>();
     for (const r of roles) m.set(r.id, r.name);
@@ -248,8 +251,12 @@ export function Authentication() {
         }
       />
 
-      {providersQ.isLoading ? (
-        <LoadingFill label="Loading providers…" />
+      {/* Exactly one of: loading · error · (stale) data. */}
+      {providersQ.error ? (
+        <QueryError what="the identity providers" error={providersQ.error} onRetry={() => providersQ.refetch()} />
+      ) : null}
+      {!providersQ.data ? (
+        providersQ.error ? null : <LoadingFill label="Loading providers…" />
       ) : (
         <DataTable
           columns={columns}
@@ -262,10 +269,28 @@ export function Authentication() {
         />
       )}
 
-      {createOpen ? <ProviderModal roles={roles} onClose={() => setCreateOpen(false)} onDone={invalidate} /> : null}
-      {editTarget ? <ProviderModal provider={editTarget} roles={roles} onClose={() => setEditTarget(null)} onDone={invalidate} /> : null}
+      {createOpen ? (
+        <ProviderModal roles={roles} rolesError={rolesError} onRetryRoles={() => rolesQ.refetch()} onClose={() => setCreateOpen(false)} onDone={invalidate} />
+      ) : null}
+      {editTarget ? (
+        <ProviderModal
+          provider={editTarget}
+          roles={roles}
+          rolesError={rolesError}
+          onRetryRoles={() => rolesQ.refetch()}
+          onClose={() => setEditTarget(null)}
+          onDone={invalidate}
+        />
+      ) : null}
       {mappingsTarget ? (
-        <MappingsModal provider={mappingsTarget} roles={roles} canWrite={canWrite} onClose={() => setMappingsTarget(null)} />
+        <MappingsModal
+          provider={mappingsTarget}
+          roles={roles}
+          rolesError={rolesError}
+          onRetryRoles={() => rolesQ.refetch()}
+          canWrite={canWrite}
+          onClose={() => setMappingsTarget(null)}
+        />
       ) : null}
 
       <ConfirmDestructiveDialog
@@ -352,11 +377,15 @@ function publicCallbackURL(): string {
 function ProviderModal({
   provider,
   roles,
+  rolesError,
+  onRetryRoles,
   onClose,
   onDone,
 }: {
   provider?: AuthProvider;
   roles: RoleRecord[];
+  rolesError: unknown;
+  onRetryRoles: () => void;
   onClose: () => void;
   onDone: () => void;
 }) {
@@ -399,10 +428,13 @@ function ProviderModal({
 
   const hasStoredSecret = editing && (provider!.kind === "ldap" ? provider!.hasBindPassword : provider!.hasClientSecret);
 
+  // Mirrors validateProviderRequest (admin_auth.go): name; LDAP host + base DN +
+  // port 0-65535; OIDC issuer + client id.
+  const portOk = Number.isInteger(ldapPort) && ldapPort >= 0 && ldapPort <= 65535;
   const valid =
     name.trim().length > 0 &&
     (kind === "ldap"
-      ? ldapHost.trim().length > 0 && ldapBaseDn.trim().length > 0
+      ? ldapHost.trim().length > 0 && ldapBaseDn.trim().length > 0 && portOk
       : oidcIssuer.trim().length > 0 && oidcClientId.trim().length > 0);
 
   // Resolve the three-state secret to the request field (undefined => keep).
@@ -569,6 +601,7 @@ function ProviderModal({
         ) : null}
 
         {/* Shared: default role + enabled. */}
+        {rolesError ? <QueryError what="the roles" error={rolesError} onRetry={onRetryRoles} /> : null}
         <SelectField
           label="Default role (fallback)"
           value={defaultRoleId}
@@ -576,6 +609,8 @@ function ProviderModal({
           hint="Assigned at sign-in when no group mapping matches. Leave as “No default” to grant nothing until an admin does."
         >
           <option value="">No default (deny by default)</option>
+          {/* Keep the stored role selectable even when the role list is unavailable. */}
+          {defaultRoleId && !roles.some((r) => r.id === defaultRoleId) ? <option value={defaultRoleId}>{defaultRoleId}</option> : null}
           {roles.map((r) => (
             <option key={r.id} value={r.id}>
               {r.name}
@@ -652,7 +687,7 @@ function LDAPFields(p: {
         value={p.bindDn}
         mono
         onChange={(e) => p.setBindDn(e.target.value)}
-        placeholder="CN=castor-svc,OU=Service,DC=corp,DC=example,DC=com"
+        placeholder="CN=unihv-svc,OU=Service,DC=corp,DC=example,DC=com"
         hint="A read-only service account used to search for users. Leave blank for anonymous bind."
       />
       <TextField
@@ -785,19 +820,28 @@ function SectionLabel({ children }: { children: React.ReactNode }) {
 function MappingsModal({
   provider,
   roles,
+  rolesError,
+  onRetryRoles,
   canWrite,
   onClose,
 }: {
   provider: AuthProvider;
   roles: RoleRecord[];
+  rolesError: unknown;
+  onRetryRoles: () => void;
   canWrite: boolean;
   onClose: () => void;
 }) {
   const queryClient = useQueryClient();
   const mappingsQ = useProviderMappings(provider.id);
   const [externalGroup, setExternalGroup] = useState("");
-  const [roleId, setRoleId] = useState(roles[0]?.id ?? "");
+  const [roleId, setRoleId] = useState("");
   const [busy, setBusy] = useState(false);
+
+  // The roles may load after the modal opened: select the first one once known.
+  useEffect(() => {
+    if (roles.length && !roles.some((r) => r.id === roleId)) setRoleId(roles[0].id);
+  }, [roles, roleId]);
 
   const mappings = mappingsQ.data ?? [];
   const roleName = (id: string) => roles.find((r) => r.id === id)?.name ?? id;
@@ -833,21 +877,24 @@ function MappingsModal({
 
   const groupCaption =
     provider.kind === "ldap"
-      ? "Match against the LDAP group DN or its CN (e.g. CN=Castor-Admins,OU=Groups,DC=corp,DC=example,DC=com or Castor-Admins). Matching is case-insensitive."
+      ? "Match against the LDAP group DN or its CN (e.g. CN=UniHV-Admins,OU=Groups,DC=corp,DC=example,DC=com or UniHV-Admins). Matching is case-insensitive."
       : "Match against the Entra group's object id (GUID) or its display name as it appears in the token's groups claim. Matching is case-insensitive.";
 
   return (
     <Modal open wide title={`Group mappings · ${provider.name}`} busy={busy} onClose={onClose} footer={<button className="btn" onClick={onClose}>Done</button>}>
       <div className="col" style={{ gap: "var(--sp-4)" }}>
         <div className="text-sm secondary">
-          At sign-in, the union of the user's external groups is resolved to Castor roles. A user matching no mapping receives the provider's
+          At sign-in, the union of the user's external groups is resolved to UniHV roles. A user matching no mapping receives the provider's
           default role.
         </div>
 
         <div className="col" style={{ gap: "var(--sp-2)" }}>
           <span className="text-sm muted">Current mappings</span>
-          {mappingsQ.isLoading ? (
-            <LoadingFill label="Loading mappings…" />
+          {mappingsQ.error ? (
+            <QueryError what="the group mappings" error={mappingsQ.error} onRetry={() => mappingsQ.refetch()} />
+          ) : null}
+          {!mappingsQ.data ? (
+            mappingsQ.error ? null : <LoadingFill label="Loading mappings…" />
           ) : mappings.length === 0 ? (
             <span className="muted text-sm">No group mappings yet.</span>
           ) : (
@@ -867,7 +914,7 @@ function MappingsModal({
                     iconOnly
                     aria-label="Remove mapping"
                     tooltip={canWrite ? "Remove mapping" : "Requires auth.provider.write"}
-                    disabled={!canWrite}
+                    disabled={!canWrite || busy}
                     onClick={() => remove(m.id)}
                     style={canWrite ? { color: "var(--danger)" } : undefined}
                   >
@@ -888,9 +935,10 @@ function MappingsModal({
             value={externalGroup}
             mono
             onChange={(e) => setExternalGroup(e.target.value)}
-            placeholder={provider.kind === "ldap" ? "Castor-Admins" : "Castor-Admins or a group GUID"}
+            placeholder={provider.kind === "ldap" ? "UniHV-Admins" : "UniHV-Admins or a group GUID"}
             hint={groupCaption}
           />
+          {rolesError ? <QueryError what="the roles" error={rolesError} onRetry={onRetryRoles} /> : null}
           <div className="row-wrap" style={{ gap: "var(--sp-3)", alignItems: "flex-end" }}>
             <SelectField label="Role" value={roleId} onChange={(e) => setRoleId(e.target.value)}>
               {roles.map((r) => (

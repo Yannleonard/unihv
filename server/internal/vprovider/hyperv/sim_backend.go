@@ -254,7 +254,7 @@ func (b *simBackend) powerOp(_ context.Context, vmID string, op vp.PowerOp) erro
 	switch op {
 	case vp.PowerStart, vp.PowerResume, vp.PowerReset:
 		vm.State = enabledRunning
-	case vp.PowerStop:
+	case vp.PowerStop, vp.PowerOff:
 		vm.State = enabledStopped
 	case vp.PowerSuspend:
 		vm.State = enabledSaved

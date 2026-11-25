@@ -3,14 +3,20 @@
 // UniHV's cross-domain insights feed — actionable drift / health / best-practice
 // findings spanning VMs (every hypervisor) AND containers (every orchestrator),
 // each with a severity and a concrete next step. Rendered as severity-grouped
-// cards with a filterable severity/category bar. No competitor offers one feed
-// over both domains.
+// cards with a filterable severity/category bar.
+//
+// States: loading → LoadingFill; failed with nothing cached → QueryError (never
+// the green "All clear"); a failed rescan keeps the last feed under the banner.
+// A container host whose engine is simply NOT CONNECTED (hypervisor-only
+// install) is reported by the server as a critical "provider degraded" finding;
+// that one is shown as a neutral "not applicable" note instead of an alarm.
 
 import { useMemo, useState } from "react";
-import { useInsights } from "../lib/hooks";
+import { useInsights, useContainerEngine, DEFAULT_HOST } from "../lib/hooks";
 import { PageHeader } from "../components/PageHeader";
 import { StatCard } from "../components/StatCard";
 import { LoadingFill } from "../components/Spinner";
+import { QueryError } from "../components/QueryError";
 import { EmptyState } from "../components/EmptyState";
 import { timeAgo } from "../lib/format";
 import { IconAlert, IconCheck, IconShield, IconRefresh } from "../components/icons";
@@ -40,37 +46,79 @@ export function Insights() {
   const [sevFilter, setSevFilter] = useState<InsightSeverity | "all">("all");
   const [catFilter, setCatFilter] = useState<InsightCategory | "all">("all");
 
+  const engine = useContainerEngine();
   const feed = q.data;
-  const counts = feed?.counts ?? { critical: 0, warn: 0, info: 0 };
 
-  const filtered = useMemo(() => {
-    const items = feed?.insights ?? [];
-    return items.filter(
-      (i) =>
-        (sevFilter === "all" || i.severity === sevFilter) &&
-        (catFilter === "all" || i.category === catFilter),
+  // The local container host with no engine connected is not a fault: drop the
+  // server's "provider degraded" finding for it and say so calmly instead.
+  const engineNotConnected = engine.state.kind === "not_connected";
+  const notApplicableId = `provider.degraded:container-host:${DEFAULT_HOST}`;
+  const items = useMemo(
+    () => (feed?.insights ?? []).filter((i) => !(engineNotConnected && i.id === notApplicableId)),
+    [feed, engineNotConnected, notApplicableId],
+  );
+  const containerChecksSkipped = engineNotConnected && (feed?.insights ?? []).length !== items.length;
+
+  // Counted from the findings actually listed, so tiles and feed always agree.
+  const counts = useMemo(() => {
+    const c: Record<InsightSeverity, number> = { critical: 0, warn: 0, info: 0 };
+    for (const i of items) if (i.severity in c) c[i.severity]++;
+    return c;
+  }, [items]);
+
+  const filtered = useMemo(
+    () =>
+      items.filter(
+        (i) =>
+          (sevFilter === "all" || i.severity === sevFilter) &&
+          (catFilter === "all" || i.category === catFilter),
+      ),
+    [items, sevFilter, catFilter],
+  );
+
+  const header = (
+    <PageHeader
+      title="Insights"
+      subtitle="Drift, health and best-practice findings across VMs and containers"
+      actions={
+        <button className="btn" onClick={() => q.refetch()} disabled={q.isFetching}>
+          <IconRefresh size={16} /> {q.isFetching ? "Scanning…" : "Rescan"}
+        </button>
+      }
+    />
+  );
+
+  // No feed yet: loading or failed. Nothing is known, so nothing is "clear".
+  if (!feed) {
+    return (
+      <div className="page">
+        {header}
+        {q.error ? (
+          <QueryError what="the insights" error={q.error} onRetry={() => q.refetch()} />
+        ) : (
+          <LoadingFill label="Scanning the inventory…" />
+        )}
+      </div>
     );
-  }, [feed, sevFilter, catFilter]);
-
-  if (q.isLoading && !feed) {
-    return <LoadingFill label="Scanning your fleet…" />;
   }
 
-  const total = (feed?.insights ?? []).length;
+  const total = items.length;
 
   return (
     <div className="page">
-      <PageHeader
-        title="Insights"
-        subtitle="Drift, health and best-practice findings across VMs and containers"
-        actions={
-          <button className="btn" onClick={() => q.refetch()} disabled={q.isFetching}>
-            <IconRefresh size={16} /> {q.isFetching ? "Scanning…" : "Rescan"}
-          </button>
-        }
-      />
+      {header}
 
-      {q.isError ? <div className="banner danger">Failed to load insights.</div> : null}
+      {q.error ? (
+        <QueryError what="the latest insights (showing the last scan)" error={q.error} onRetry={() => q.refetch()} />
+      ) : null}
+      {containerChecksSkipped ? (
+        <div className="banner neutral" role="status">
+          <span>
+            No container engine is connected on this host, so container checks are not applicable. Virtual machine and
+            hypervisor findings are complete.
+          </span>
+        </div>
+      ) : null}
 
       {/* ---- severity KPIs (also act as filters) ---- */}
       <div
@@ -108,7 +156,7 @@ export function Insights() {
           label="Total findings"
           icon={<IconShield size={18} />}
           value={total}
-          sub={feed ? `scanned ${timeAgo(feed.generatedAt)}` : ""}
+          sub={`scanned ${timeAgo(feed.generatedAt)}`}
         />
       </div>
 
@@ -131,7 +179,7 @@ export function Insights() {
           <EmptyState
             icon={<IconCheck size={36} />}
             title={total === 0 ? "All clear" : "No findings match the filter"}
-            message={total === 0 ? "No drift or best-practice issues detected across your fleet." : undefined}
+            message={total === 0 ? "The last scan found no drift, health or best-practice issue in the connected inventory." : undefined}
           />
         ) : (
           filtered.map((i) => <InsightCard key={i.id} insight={i} />)
@@ -164,7 +212,7 @@ function FilterPill({
 }
 
 function InsightCard({ insight }: { insight: Insight }) {
-  const color = SEV_COLOR[insight.severity];
+  const color = SEV_COLOR[insight.severity] ?? "var(--text-muted)";
   return (
     <div
       className="card card-pad"
@@ -182,7 +230,7 @@ function InsightCard({ insight }: { insight: Insight }) {
           <span style={{ fontWeight: 700 }}>{insight.title}</span>
           <span className="row" style={{ gap: "var(--sp-1)" }}>
             <span className="badge" style={{ background: color, color: "#fff" }}>
-              {SEV_LABEL[insight.severity]}
+              {SEV_LABEL[insight.severity] ?? insight.severity}
             </span>
             <span className="badge">{CAT_LABEL[insight.category] ?? insight.category}</span>
           </span>

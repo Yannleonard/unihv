@@ -1,10 +1,15 @@
 // ui/src/views/FinOps.tsx
 //
-// UniHV's unified FinOps cost dashboard — the demo wow-factor. It prices every
-// VM AND container across every hypervisor AND orchestrator from one rate card,
-// then surfaces total spend, by-hypervisor / by-cluster breakdowns, the top
-// spenders, and rightsizing recommendations with projected $ savings. No
-// competitor does this across both domains in one pane.
+// UniHV's unified FinOps cost dashboard. It prices every VM AND container across
+// every hypervisor AND orchestrator from one rate card, then surfaces estimated
+// spend, by-hypervisor / by-cluster breakdowns, the top spenders, and rightsizing
+// recommendations with projected savings.
+//
+// States: the dashboard is only drawn from a real /finops/summary answer. While
+// it loads → LoadingFill; when it failed with nothing cached → QueryError; a
+// failed background refresh keeps the last figures under the banner. Container
+// figures read "not applicable" when no container engine is connected (a
+// hypervisor-only install), never a misleading zero.
 
 import { useMemo, useState } from "react";
 import {
@@ -20,14 +25,15 @@ import {
   Cell,
 } from "recharts";
 import { useAuth } from "../lib/auth";
-import { useFinOpsSummary, useFinOpsRightsizing, useRateCard, qk } from "../lib/hooks";
+import { useFinOpsSummary, useFinOpsRightsizing, useRateCard, useContainerEngine, qk } from "../lib/hooks";
 import { useQueryClient } from "@tanstack/react-query";
 import { api } from "../lib/api";
-import { toast } from "../lib/toast";
+import { toast, toastError } from "../lib/toast";
 import { PageHeader } from "../components/PageHeader";
 import { StatCard } from "../components/StatCard";
 import { DataTable, type Column } from "../components/DataTable";
 import { LoadingFill } from "../components/Spinner";
+import { QueryError } from "../components/QueryError";
 import { EmptyState } from "../components/EmptyState";
 import { Modal } from "../components/Modal";
 import { IconStats, IconVM, IconWorkloads, IconScale, IconSettings, IconCheck } from "../components/icons";
@@ -47,6 +53,10 @@ function money(v: number | undefined, currency: string, digits = 2): string {
   }
 }
 
+// Billing month used by the server to turn hourly rates into monthly figures
+// (finops.HoursPerMonth).
+const HOURS_PER_MONTH = 730;
+
 const PALETTE = ["#2496ED", "#13A688", "#7C6BD0", "#E08A00", "#8B5E3C", "#326CE5"];
 
 export function FinOps() {
@@ -55,32 +65,57 @@ export function FinOps() {
   const rsQ = useFinOpsRightsizing();
   const [showRateCard, setShowRateCard] = useState(false);
 
+  const engine = useContainerEngine();
+
   const s = summaryQ.data;
-  const cur = s?.currency ?? "USD";
   const canEdit = can("settings.update");
 
-  if (summaryQ.isLoading && !s) {
-    return <LoadingFill label="Crunching cost data…" />;
+  const header = (
+    <PageHeader
+      title="Cost (FinOps)"
+      subtitle="Estimated spend, breakdowns and rightsizing across hypervisors and orchestrators"
+      actions={
+        canEdit ? (
+          <button className="btn" onClick={() => setShowRateCard(true)}>
+            <IconSettings size={16} /> Rate card
+          </button>
+        ) : null
+      }
+    />
+  );
+
+  // No summary yet: loading or failed. Never draw the dashboard from fallbacks.
+  if (!s) {
+    return (
+      <div className="page">
+        {header}
+        {summaryQ.error ? (
+          <QueryError what="the cost data" error={summaryQ.error} onRetry={() => summaryQ.refetch()} />
+        ) : (
+          <LoadingFill label="Loading cost data…" />
+        )}
+        {showRateCard ? <RateCardModal onClose={() => setShowRateCard(false)} /> : null}
+      </div>
+    );
   }
 
-  const recs = rsQ.data?.recommendations ?? [];
+  const cur = s.currency;
+  const rs = rsQ.data;
+  const recs = rs?.recommendations ?? [];
+
+  // Container figures: with no container engine connected AND nothing priced on
+  // the container side, "0" would read as "containers cost nothing" — the truth
+  // is "not applicable". (A Kubernetes provider can still price workloads, so
+  // a non-zero figure is always shown as-is.)
+  const containerCount = (s.byDomain ?? []).find((g) => g.key === "container")?.count ?? 0;
+  const containersNotApplicable = !engine.isLoading && !engine.state.connected && containerCount === 0;
 
   return (
     <div className="page">
-      <PageHeader
-        title="Cost (FinOps)"
-        subtitle="Unified spend, breakdowns and rightsizing across hypervisors and orchestrators"
-        actions={
-          canEdit ? (
-            <button className="btn" onClick={() => setShowRateCard(true)}>
-              <IconSettings size={16} /> Rate card
-            </button>
-          ) : null
-        }
-      />
+      {header}
 
-      {summaryQ.isError ? (
-        <div className="banner danger">Failed to load cost data.</div>
+      {summaryQ.error ? (
+        <QueryError what="the latest cost data (showing the last loaded figures)" error={summaryQ.error} onRetry={() => summaryQ.refetch()} />
       ) : null}
 
       {/* ---- headline KPIs ---- */}
@@ -95,35 +130,35 @@ export function FinOps() {
           label="Projected monthly spend"
           icon={<IconStats size={18} />}
           accent="var(--accent)"
-          value={money(s?.totalMonthly, cur, 0)}
-          sub={`${money(s?.totalHourly, cur, 3)} / hour`}
+          value={money(s.totalMonthly, cur, 0)}
+          sub={`${money(s.totalHourly, cur, 3)} / hour`}
         />
         <StatCard
           label="VM spend / month"
           icon={<IconVM size={18} />}
           accent="var(--chart-1)"
-          value={money((s?.vmHourly ?? 0) * 730, cur, 0)}
+          value={money(s.vmHourly * HOURS_PER_MONTH, cur, 0)}
           sub="across all hypervisors"
         />
         <StatCard
           label="Container spend / month"
           icon={<IconWorkloads size={18} />}
           accent="var(--success)"
-          value={money((s?.containerHourly ?? 0) * 730, cur, 0)}
-          sub="across all orchestrators"
+          value={containersNotApplicable ? "—" : money(s.containerHourly * HOURS_PER_MONTH, cur, 0)}
+          sub={containersNotApplicable ? "not applicable: no container engine connected" : "across all orchestrators"}
         />
         <StatCard
           label="Potential savings / month"
           icon={<IconScale size={18} />}
           accent="var(--warning)"
-          value={money(s?.potentialMonthlySavings, cur, 0)}
-          sub={`${s?.recommendations ?? 0} rightsizing actions`}
+          value={money(s.potentialMonthlySavings, cur, 0)}
+          sub={`${s.recommendations} rightsizing ${s.recommendations === 1 ? "action" : "actions"}`}
         />
         <StatCard
           label="Priced entities"
           icon={<IconStats size={18} />}
-          value={s?.entities ?? 0}
-          sub={`${s?.runningEntities ?? 0} running`}
+          value={s.entities}
+          sub={`${s.runningEntities} running`}
         />
       </div>
 
@@ -135,7 +170,7 @@ export function FinOps() {
             <span className="dash-card-hint">{cur}/mo</span>
           </div>
           <div className="dash-card-body">
-            <GroupBars groups={s?.byHypervisor ?? []} currency={cur} />
+            <GroupBars groups={s.byHypervisor ?? []} currency={cur} />
           </div>
         </div>
 
@@ -145,7 +180,7 @@ export function FinOps() {
             <span className="dash-card-hint">share of spend</span>
           </div>
           <div className="dash-card-body">
-            <DomainDonut groups={s?.byDomain ?? []} currency={cur} />
+            <DomainDonut groups={s.byDomain ?? []} currency={cur} />
           </div>
         </div>
 
@@ -155,7 +190,7 @@ export function FinOps() {
             <span className="dash-card-hint">{cur}/mo</span>
           </div>
           <div className="dash-card-body">
-            <GroupBars groups={s?.byCluster ?? []} currency={cur} />
+            <GroupBars groups={s.byCluster ?? []} currency={cur} emptyTitle="No clustered entities" />
           </div>
         </div>
       </div>
@@ -166,7 +201,7 @@ export function FinOps() {
           <span className="dash-card-title">Top spenders</span>
           <span className="dash-card-hint">monthly cost, descending</span>
         </div>
-        <TopSpenders rows={s?.topSpenders ?? []} currency={cur} />
+        <TopSpenders rows={s.topSpenders ?? []} currency={cur} />
       </div>
 
       {/* ---- rightsizing recommendations ---- */}
@@ -174,22 +209,36 @@ export function FinOps() {
         <div className="dash-card-head">
           <span className="dash-card-title">Rightsizing recommendations</span>
           <span className="dash-card-hint">
-            {recs.length > 0
-              ? `${money(rsQ.data?.potentialMonthlySavings, cur, 0)} / month reclaimable`
-              : "no waste detected"}
+            {!rs
+              ? rsQ.error
+                ? "unavailable"
+                : "analyzing…"
+              : recs.length > 0
+                ? `${money(rs.potentialMonthlySavings, rs.currency || cur, 0)} / month reclaimable`
+                : "none found"}
           </span>
         </div>
-        <RightsizingTable rows={recs} currency={cur} loading={rsQ.isLoading} />
+        {/* Exactly one of: loading · error · (stale) data. */}
+        {rsQ.error ? (
+          <div style={{ padding: "var(--sp-3)" }}>
+            <QueryError what="the rightsizing recommendations" error={rsQ.error} onRetry={() => rsQ.refetch()} />
+          </div>
+        ) : null}
+        {rs ? (
+          <RightsizingTable rows={recs} currency={rs.currency || cur} />
+        ) : rsQ.error ? null : (
+          <LoadingFill label="Analyzing utilization…" />
+        )}
       </div>
 
-      {showRateCard ? <RateCardModal currency={cur} onClose={() => setShowRateCard(false)} /> : null}
+      {showRateCard ? <RateCardModal onClose={() => setShowRateCard(false)} /> : null}
     </div>
   );
 }
 
 /* ----------------------------- breakdown charts ----------------------------- */
 
-function GroupBars({ groups, currency }: { groups: GroupCost[]; currency: string }) {
+function GroupBars({ groups, currency, emptyTitle = "No cost data" }: { groups: GroupCost[]; currency: string; emptyTitle?: string }) {
   const rows = useMemo(
     () =>
       groups
@@ -198,7 +247,7 @@ function GroupBars({ groups, currency }: { groups: GroupCost[]; currency: string
     [groups],
   );
   if (rows.length === 0) {
-    return <EmptyState icon={<IconStats size={28} />} title="No cost data" />;
+    return <EmptyState icon={<IconStats size={28} />} title={emptyTitle} />;
   }
   return (
     <div className="dash-chart-frame" style={{ height: Math.max(160, rows.length * 38 + 24) }}>
@@ -307,16 +356,7 @@ function TopSpenders({ rows, currency }: { rows: EntityCost[]; currency: string 
   );
 }
 
-function RightsizingTable({
-  rows,
-  currency,
-  loading,
-}: {
-  rows: Recommendation[];
-  currency: string;
-  loading: boolean;
-}) {
-  if (loading && rows.length === 0) return <LoadingFill label="Analyzing utilization…" />;
+function RightsizingTable({ rows, currency }: { rows: Recommendation[]; currency: string }) {
   const columns: Column<Recommendation>[] = [
     {
       key: "name",
@@ -378,38 +418,43 @@ function RightsizingTable({
       defaultSortDir="desc"
       emptyIcon={<IconCheck size={32} />}
       emptyTitle="No rightsizing opportunities"
-      emptyMessage="Every running VM with metrics is appropriately sized."
+      emptyMessage="No idle or oversized VM was found among the running VMs that report metrics. VMs without metrics and containers are not evaluated."
     />
   );
 }
 
 /* ----------------------------- rate card editor ----------------------------- */
 
-function RateCardModal({ currency, onClose }: { currency: string; onClose: () => void }) {
+function RateCardModal({ onClose }: { onClose: () => void }) {
   const rcQ = useRateCard();
   const qc = useQueryClient();
   const [form, setForm] = useState<RateCard | null>(null);
   const [saving, setSaving] = useState(false);
 
   const rc = form ?? rcQ.data ?? null;
+  // Every rate must be a number ≥ 0 and the currency a non-empty code; the
+  // server would otherwise silently clamp / default them.
+  const rates: (keyof RateCard)[] = ["vcpuHour", "gbRamHour", "gbStorageMonth", "containerVcpuHour", "containerGbRamHour"];
+  const formValid =
+    !!rc && rc.currency.trim() !== "" && rates.every((k) => typeof rc[k] === "number" && Number.isFinite(rc[k]) && (rc[k] as number) >= 0);
 
   const setField = (k: keyof RateCard, v: string) => {
     if (!rc) return;
-    setForm({ ...rc, [k]: k === "currency" ? v : Number(v) });
+    setForm({ ...rc, [k]: k === "currency" ? v : v.trim() === "" ? Number.NaN : Number(v) });
   };
 
   const save = async () => {
-    if (!rc) return;
+    if (!rc || !formValid) return;
     setSaving(true);
     try {
-      await api.finopsRateCardUpdate(rc);
+      await api.finopsRateCardUpdate({ ...rc, currency: rc.currency.trim() });
       await qc.invalidateQueries({ queryKey: qk.finopsRateCard });
       await qc.invalidateQueries({ queryKey: qk.finopsSummary });
       await qc.invalidateQueries({ queryKey: qk.finopsRightsizing });
       toast.success("Rate card updated");
       onClose();
     } catch (e) {
-      toast.error(e instanceof Error ? e.message : "Failed to update rate card");
+      toastError("Rate card update failed", e);
     } finally {
       setSaving(false);
     }
@@ -418,11 +463,16 @@ function RateCardModal({ currency, onClose }: { currency: string; onClose: () =>
   return (
     <Modal open title="Cost rate card" onClose={onClose} busy={saving}>
       {!rc ? (
-        <LoadingFill />
+        rcQ.error ? (
+          <QueryError what="the rate card" error={rcQ.error} onRetry={() => rcQ.refetch()} />
+        ) : (
+          <LoadingFill label="Loading rate card…" />
+        )
       ) : (
         <div style={{ display: "flex", flexDirection: "column", gap: "var(--sp-3)", minWidth: 360 }}>
           <p className="text-sm muted">
-            Prices used to estimate spend. Compute is billed per hour; storage per GiB per month.
+            Prices used to estimate spend. Compute is billed per hour; storage per GiB per month. A container rate
+            of 0 uses the matching VM rate.
           </p>
           <Num label={`Currency`} value={rc.currency} onChange={(v) => setField("currency", v)} text />
           <Num label="VM vCPU / hour" value={rc.vcpuHour} onChange={(v) => setField("vcpuHour", v)} />
@@ -432,11 +482,15 @@ function RateCardModal({ currency, onClose }: { currency: string; onClose: () =>
           <Num label="Container GiB RAM / hour" value={rc.containerGbRamHour} onChange={(v) => setField("containerGbRamHour", v)} />
           <div className="row" style={{ justifyContent: "flex-end", gap: "var(--sp-2)", marginTop: "var(--sp-2)" }}>
             <button className="btn" onClick={onClose} disabled={saving}>Cancel</button>
-            <button className="btn primary" onClick={save} disabled={saving}>
+            <button className="btn primary" onClick={save} disabled={saving || !formValid}>
               {saving ? "Saving…" : "Save rate card"}
             </button>
           </div>
-          <span className="text-xs muted">Display currency: {currency}</span>
+          {!formValid ? (
+            <span className="field-error" role="alert">
+              Enter a currency code and a rate of 0 or more in every field.
+            </span>
+          ) : null}
         </div>
       )}
     </Modal>
@@ -462,7 +516,7 @@ function Num({
         type={text ? "text" : "number"}
         step={text ? undefined : "0.0001"}
         min={text ? undefined : "0"}
-        value={value}
+        value={typeof value === "number" && Number.isNaN(value) ? "" : value}
         onChange={(e) => onChange(e.target.value)}
       />
     </label>

@@ -1,8 +1,8 @@
 // ui/src/views/Volumes.tsx
 //
 // Docker volumes: read + admin-gated remove (docker.volume.remove, CapVolumes).
-// The /data volume is self-protected server-side (→ 409 protected_resource); the
-// UI also disables it proactively.
+// The data volume is self-protected server-side (→ 409 protected_resource); the
+// UI disables its remove action using the SAME name rule as the server.
 
 import { useMemo, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
@@ -13,6 +13,7 @@ import { useSelectedHost } from "../lib/hostStore";
 import { PageHeader } from "../components/PageHeader";
 import { DataTable, type Column } from "../components/DataTable";
 import { LoadingFill } from "../components/Spinner";
+import { QueryError } from "../components/QueryError";
 import { ActionButton } from "../components/ActionButton";
 import { CapabilityGate } from "../components/CapabilityGate";
 import { ConfirmDestructiveDialog } from "../components/ConfirmDestructiveDialog";
@@ -20,14 +21,12 @@ import { ProtectedTag } from "../components/ProtectedTag";
 import { IconVolumes, IconTrash, IconRefresh, IconSearch, IconDownload } from "../components/icons";
 import { toast, toastError } from "../lib/toast";
 import { timeAgo } from "../lib/format";
+import { isRealTime } from "../lib/vmNames";
+import { isProtectedVolumeName } from "../lib/containers";
 import type { DockerVolume } from "../lib/types";
 
 const EMPTY_VOLUMES: DockerVolume[] = [];
 
-// Heuristic for the self-protected data volume name.
-function looksProtected(name: string, mountpoint: string): boolean {
-  return name === "castor-data" || /\/data(\/|$)/.test(mountpoint);
-}
 
 export function Volumes() {
   const hostId = useSelectedHost();
@@ -88,7 +87,7 @@ export function Volumes() {
           <span className="mono" style={{ fontWeight: 600 }}>
             {v.name}
           </span>
-          {looksProtected(v.name, v.mountpoint) ? <ProtectedTag title="Castor data volume — removal is blocked" /> : null}
+          {isProtectedVolumeName(v.name) ? <ProtectedTag title="UniHV data volume — removal is blocked" /> : null}
         </div>
       ),
     },
@@ -103,18 +102,32 @@ export function Volumes() {
         </span>
       ),
     },
-    { key: "created", header: "Created", sortValue: (v) => v.createdAt, cell: (v) => <span className="text-xs muted nowrap">{timeAgo(v.createdAt)}</span> },
+    {
+      key: "created",
+      header: "Created",
+      // The daemon does not always report a creation date; the server then sends
+      // Go's zero time, which is shown as unknown rather than as a date.
+      sortValue: (v) => (isRealTime(v.createdAt) ? v.createdAt : ""),
+      cell: (v) =>
+        isRealTime(v.createdAt) ? (
+          <span className="text-xs muted nowrap">{timeAgo(v.createdAt)}</span>
+        ) : (
+          <span className="muted" title="The Docker daemon did not report a creation date">
+            —
+          </span>
+        ),
+    },
     {
       key: "actions",
       header: "",
       align: "right",
       width: "96px",
       cell: (v) => {
-        const isProtected = looksProtected(v.name, v.mountpoint);
+        const isProtected = isProtectedVolumeName(v.name);
         const removeReason = !hasVolumesCap
           ? "Provider does not manage volumes"
           : isProtected
-            ? "Castor data volume is protected"
+            ? "UniHV data volume is protected"
             : "Requires docker.volume.remove (admin)";
         const backupReason = !hasVolumesCap
           ? "Provider does not manage volumes"
@@ -184,16 +197,19 @@ export function Volumes() {
         </div>
       </div>
 
+      {query.isError ? <QueryError what="the volumes" error={query.error} onRetry={() => query.refetch()} /> : null}
+
       {query.isLoading ? (
         <LoadingFill label="Loading volumes…" />
-      ) : (
+      ) : query.isError && !query.data ? null : (
         <DataTable
           columns={columns}
           rows={filtered}
           rowKey={(v) => v.name}
           defaultSortKey="name"
           emptyIcon={<IconVolumes size={40} />}
-          emptyTitle="No volumes"
+          emptyTitle={volumes.length === 0 ? "No volumes" : "No matching volumes"}
+          emptyMessage={volumes.length === 0 ? undefined : "Try a different search term."}
         />
       )}
 

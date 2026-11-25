@@ -344,6 +344,7 @@ var extTokens = []struct {
 	{CapHardwareOptions, "hardware_options"},
 	{CapDiskEncryption, "disk_encryption"},
 	{CapDevicePassthrough, "device_passthrough"},
+	{CapConsoleStream, "console_stream"},
 }
 
 // ExtStrings returns the active EXTENSION capability tokens (console/network_write/
@@ -581,7 +582,7 @@ type BackupResult struct {
 type BackupCheckpoint struct {
 	Name      string    `json:"name"`
 	ParentID  string    `json:"parentId,omitempty"`
-	CreatedAt time.Time `json:"createdAt,omitempty"`
+	CreatedAt time.Time `json:"createdAt,omitzero"`
 }
 
 // IncrementalBackuper is implemented by providers with changed-block-tracking
@@ -822,4 +823,24 @@ type AdvancedSnapshotter interface {
 	// ConsolidateDisks merges the overlay chains left by external snapshots back into
 	// each disk's base image and drops those snapshots.
 	ConsolidateDisks(ctx context.Context, vmID string) (*Task, error)
+}
+
+// --- graphical console as a byte stream ---
+
+// CapConsoleStream declares that the provider can hand the VM's graphical console
+// over as a raw RFB (VNC) byte stream (ConsoleStreamProvider). It is the console
+// of hypervisors that do not expose a dialable VNC port (Xen: XAPI tunnels the
+// console over an HTTP CONNECT). Wire token: "console_stream". Bit 44 is free in
+// both ranges above (32-43 and 48-61).
+const CapConsoleStream CapabilityMatrix = 1 << 44
+
+// ConsoleStreamProvider is implemented by providers that open a VM's graphical
+// console themselves and return it as a byte stream. Requires CapConsoleStream.
+//
+// The stream is the RFB protocol from its very first byte (the server's
+// "RFB 003.00x\n" ProtocolVersion banner): nothing has been read from it and no
+// security handshake has been run. The caller owns the stream and closes it.
+// A VM that is not running is ErrConflict; an unknown VM is ErrNotFound.
+type ConsoleStreamProvider interface {
+	ConsoleStream(ctx context.Context, vmID string) (io.ReadWriteCloser, error)
 }

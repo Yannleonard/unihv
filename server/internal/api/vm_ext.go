@@ -1,11 +1,10 @@
 package api
 
 import (
+	"errors"
 	"net/http"
 	"strings"
 	"time"
-
-	"github.com/go-chi/chi/v5"
 
 	"github.com/gtek-it/castor/server/internal/authz"
 	"github.com/gtek-it/castor/server/internal/store"
@@ -32,9 +31,9 @@ func (s *Server) VMConsole(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := contextWithTimeout(r, 10*time.Second)
 	defer cancel()
-	ep, err := cp.Console(ctx, chi.URLParam(r, "vmID"))
+	ep, err := cp.Console(ctx, pathParam(r, "vmID"))
 	if err != nil {
-		authz.WriteError(w, r, vmProviderError(err))
+		writeVMError(w, r, err)
 		return
 	}
 	// The console password is a one-shot ticket; it is returned to the authenticated,
@@ -64,7 +63,7 @@ func (s *Server) VMNetworkCreate(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	task, err := nw.CreateNetwork(ctx, spec)
 	if err != nil {
-		authz.WriteError(w, r, vmProviderError(err))
+		writeVMError(w, r, err)
 		return
 	}
 	created(w, task)
@@ -83,9 +82,9 @@ func (s *Server) VMNetworkDelete(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := contextWithTimeout(r, 30*time.Second)
 	defer cancel()
-	task, err := nw.DeleteNetwork(ctx, chi.URLParam(r, "networkID"))
+	task, err := nw.DeleteNetwork(ctx, pathParam(r, "networkID"))
 	if err != nil {
-		authz.WriteError(w, r, vmProviderError(err))
+		writeVMError(w, r, err)
 		return
 	}
 	ok(w, task)
@@ -101,17 +100,21 @@ func (s *Server) VMVolumes(w http.ResponseWriter, r *http.Request) {
 	}
 	sp, impl := p.(vprovider.StorageProvider)
 	if !impl {
-		authz.WriteError(w, r, authz.ErrMethodNotAllowed)
+		writeUnavailableList(w, "This hypervisor does not expose storage volumes.")
 		return
 	}
 	ctx, cancel := contextWithTimeout(r, 15*time.Second)
 	defer cancel()
-	vols, err := sp.ListVolumes(ctx, chi.URLParam(r, "storageID"))
+	vols, err := sp.ListVolumes(ctx, pathParam(r, "storageID"))
 	if err != nil {
-		authz.WriteError(w, r, vmProviderError(err))
+		if reason, unavailable := vmReadUnavailable(err); unavailable {
+			writeUnavailableList(w, reason)
+			return
+		}
+		writeVMError(w, r, err)
 		return
 	}
-	ok(w, vols)
+	okList(w, vols)
 }
 
 // VMVolumeCreate provisions a disk volume in a pool.
@@ -130,12 +133,12 @@ func (s *Server) VMVolumeCreate(w http.ResponseWriter, r *http.Request) {
 		authz.WriteError(w, r, err)
 		return
 	}
-	spec.StorageID = chi.URLParam(r, "storageID")
+	spec.StorageID = pathParam(r, "storageID")
 	ctx, cancel := contextWithTimeout(r, 60*time.Second)
 	defer cancel()
 	task, err := sp.CreateVolume(ctx, spec)
 	if err != nil {
-		authz.WriteError(w, r, vmProviderError(err))
+		writeVMError(w, r, err)
 		return
 	}
 	created(w, task)
@@ -154,9 +157,9 @@ func (s *Server) VMVolumeDelete(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := contextWithTimeout(r, 30*time.Second)
 	defer cancel()
-	task, err := sp.DeleteVolume(ctx, chi.URLParam(r, "storageID"), chi.URLParam(r, "volumeID"))
+	task, err := sp.DeleteVolume(ctx, pathParam(r, "storageID"), pathParam(r, "volumeID"))
 	if err != nil {
-		authz.WriteError(w, r, vmProviderError(err))
+		writeVMError(w, r, err)
 		return
 	}
 	ok(w, task)
@@ -184,9 +187,9 @@ func (s *Server) VMISOUpload(w http.ResponseWriter, r *http.Request) {
 	defer body.Close()
 	ctx, cancel := contextWithTimeout(r, 30*time.Minute)
 	defer cancel()
-	vol, err := sp.UploadISO(ctx, chi.URLParam(r, "storageID"), name, r.ContentLength, body)
+	vol, err := sp.UploadISO(ctx, pathParam(r, "storageID"), name, r.ContentLength, body)
 	if err != nil {
-		authz.WriteError(w, r, vmProviderError(err))
+		writeVMError(w, r, err)
 		return
 	}
 	created(w, vol)
@@ -207,7 +210,7 @@ func (s *Server) vmDeviceManager(w http.ResponseWriter, r *http.Request) (vprovi
 		authz.WriteError(w, r, authz.ErrMethodNotAllowed)
 		return nil, "", false
 	}
-	return dm, chi.URLParam(r, "vmID"), true
+	return dm, pathParam(r, "vmID"), true
 }
 
 // VMDiskAttach hot-attaches a disk to a RUNNING VM (no reboot).
@@ -225,7 +228,7 @@ func (s *Server) VMDiskAttach(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	task, err := dm.AttachDisk(ctx, vmID, spec)
 	if err != nil {
-		authz.WriteError(w, r, vmProviderError(err))
+		writeVMError(w, r, err)
 		return
 	}
 	created(w, task)
@@ -239,9 +242,9 @@ func (s *Server) VMDiskDetach(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := contextWithTimeout(r, 30*time.Second)
 	defer cancel()
-	task, err := dm.DetachDisk(ctx, vmID, chi.URLParam(r, "diskID"))
+	task, err := dm.DetachDisk(ctx, vmID, pathParam(r, "diskID"))
 	if err != nil {
-		authz.WriteError(w, r, vmProviderError(err))
+		writeVMError(w, r, err)
 		return
 	}
 	ok(w, task)
@@ -262,7 +265,7 @@ func (s *Server) VMNICAttach(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	task, err := dm.AttachNIC(ctx, vmID, spec)
 	if err != nil {
-		authz.WriteError(w, r, vmProviderError(err))
+		writeVMError(w, r, err)
 		return
 	}
 	created(w, task)
@@ -276,9 +279,9 @@ func (s *Server) VMNICDetach(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := contextWithTimeout(r, 30*time.Second)
 	defer cancel()
-	task, err := dm.DetachNIC(ctx, vmID, chi.URLParam(r, "nicID"))
+	task, err := dm.DetachNIC(ctx, vmID, pathParam(r, "nicID"))
 	if err != nil {
-		authz.WriteError(w, r, vmProviderError(err))
+		writeVMError(w, r, err)
 		return
 	}
 	ok(w, task)
@@ -304,7 +307,7 @@ func (s *Server) VMISOMount(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	task, err := dm.MountISO(ctx, vmID, body.ISOPath)
 	if err != nil {
-		authz.WriteError(w, r, vmProviderError(err))
+		writeVMError(w, r, err)
 		return
 	}
 	created(w, task)
@@ -320,7 +323,7 @@ func (s *Server) VMISOUnmount(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	task, err := dm.UnmountISO(ctx, vmID)
 	if err != nil {
-		authz.WriteError(w, r, vmProviderError(err))
+		writeVMError(w, r, err)
 		return
 	}
 	ok(w, task)
@@ -328,10 +331,23 @@ func (s *Server) VMISOUnmount(w http.ResponseWriter, r *http.Request) {
 
 // --- guest agent (qemu-ga) ---
 
+// vmGuestView is GET .../guest: the provider's GuestInfo plus an explicit
+// availability flag. available=false means the hypervisor cannot answer the
+// question at all for this VM (no guest-agent support, or the VM is not in a
+// state where a guest exists — e.g. powered off); agentConnected is then false
+// and unavailableReason says why. available=true with agentConnected=false is
+// the "supported, but no agent answered" soft state. Guest data is never
+// synthesized.
+type vmGuestView struct {
+	vprovider.GuestInfo
+	Available         bool   `json:"available"`
+	UnavailableReason string `json:"unavailableReason,omitempty"`
+}
+
 // VMGuestInfo returns the in-guest agent view (hostname, OS, IPs, agent-connected
-// flag). Requires the provider to implement GuestAgentProvider + advertise
-// CapGuestAgent. When the agent is simply NOT running in the guest the handler
-// still returns 200 with agentConnected=false (a soft state, not a 405/500).
+// flag). It is a READ polled by the VM pages, so "no guest information exists"
+// is a 200 with available=false — not a 405/409/422. Unknown VMs stay 404 and
+// hypervisor failures stay 502/503.
 func (s *Server) VMGuestInfo(w http.ResponseWriter, r *http.Request) {
 	p, found := s.resolveVMProvider(w, r)
 	if !found {
@@ -339,17 +355,25 @@ func (s *Server) VMGuestInfo(w http.ResponseWriter, r *http.Request) {
 	}
 	ga, impl := p.(vprovider.GuestAgentProvider)
 	if !impl || !p.Capabilities().Has(vprovider.CapGuestAgent) {
-		authz.WriteError(w, r, authz.ErrMethodNotAllowed)
+		ok(w, vmGuestView{UnavailableReason: "This hypervisor does not expose guest-agent information."})
 		return
 	}
 	ctx, cancel := contextWithTimeout(r, 15*time.Second)
 	defer cancel()
-	gi, err := ga.GuestInfo(ctx, chi.URLParam(r, "vmID"))
+	gi, err := ga.GuestInfo(ctx, pathParam(r, "vmID"))
 	if err != nil {
-		authz.WriteError(w, r, vmProviderError(err))
+		if reason, unavailable := vmReadUnavailable(err); unavailable {
+			ok(w, vmGuestView{UnavailableReason: reason})
+			return
+		}
+		writeVMError(w, r, err)
 		return
 	}
-	ok(w, gi)
+	view := vmGuestView{Available: true}
+	if gi != nil {
+		view.GuestInfo = *gi
+	}
+	ok(w, view)
 }
 
 // --- snapshot management (delete-single) ---
@@ -368,9 +392,9 @@ func (s *Server) VMSnapshotDelete(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := contextWithTimeout(r, 60*time.Second)
 	defer cancel()
-	task, err := sm.DeleteSnapshot(ctx, chi.URLParam(r, "vmID"), chi.URLParam(r, "snapID"))
+	task, err := sm.DeleteSnapshot(ctx, pathParam(r, "vmID"), pathParam(r, "snapID"))
 	if err != nil {
-		authz.WriteError(w, r, vmProviderError(err))
+		writeVMError(w, r, err)
 		return
 	}
 	ok(w, task)
@@ -402,9 +426,9 @@ func (s *Server) VMDiskResize(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := contextWithTimeout(r, 60*time.Second)
 	defer cancel()
-	task, err := dr.ResizeDisk(ctx, chi.URLParam(r, "vmID"), chi.URLParam(r, "diskID"), body.CapacityGB)
+	task, err := dr.ResizeDisk(ctx, pathParam(r, "vmID"), pathParam(r, "diskID"), body.CapacityGB)
 	if err != nil {
-		authz.WriteError(w, r, vmProviderError(err))
+		writeVMError(w, r, err)
 		return
 	}
 	ok(w, task)
@@ -436,9 +460,9 @@ func (s *Server) VMMarkTemplate(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := contextWithTimeout(r, 30*time.Second)
 	defer cancel()
-	task, err := tm.MarkTemplate(ctx, chi.URLParam(r, "vmID"), body.IsTemplate)
+	task, err := tm.MarkTemplate(ctx, pathParam(r, "vmID"), body.IsTemplate)
 	if err != nil {
-		authz.WriteError(w, r, vmProviderError(err))
+		writeVMError(w, r, err)
 		return
 	}
 	ok(w, task)
@@ -465,9 +489,9 @@ func (s *Server) VMSetResources(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := contextWithTimeout(r, 30*time.Second)
 	defer cancel()
-	task, err := rc.SetResources(ctx, chi.URLParam(r, "vmID"), spec)
+	task, err := rc.SetResources(ctx, pathParam(r, "vmID"), spec)
 	if err != nil {
-		authz.WriteError(w, r, vmProviderError(err))
+		writeVMError(w, r, err)
 		return
 	}
 	ok(w, task)
@@ -492,9 +516,9 @@ func (s *Server) VMDiskQoS(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := contextWithTimeout(r, 30*time.Second)
 	defer cancel()
-	task, err := qm.SetDiskQoS(ctx, chi.URLParam(r, "vmID"), chi.URLParam(r, "diskID"), qos)
+	task, err := qm.SetDiskQoS(ctx, pathParam(r, "vmID"), pathParam(r, "diskID"), qos)
 	if err != nil {
-		authz.WriteError(w, r, vmProviderError(err))
+		writeVMError(w, r, err)
 		return
 	}
 	ok(w, task)
@@ -524,9 +548,9 @@ func (s *Server) VMStorageMigrate(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := contextWithTimeout(r, 10*time.Minute)
 	defer cancel()
-	task, err := sm.MigrateStorage(ctx, chi.URLParam(r, "vmID"), chi.URLParam(r, "diskID"), body.TargetStorageID)
+	task, err := sm.MigrateStorage(ctx, pathParam(r, "vmID"), pathParam(r, "diskID"), body.TargetStorageID)
 	if err != nil {
-		authz.WriteError(w, r, vmProviderError(err))
+		writeVMError(w, r, err)
 		return
 	}
 	ok(w, task)
@@ -541,7 +565,7 @@ func (s *Server) VMTemplates(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !p.Capabilities().Has(vprovider.CapTemplates) {
-		authz.WriteError(w, r, authz.ErrMethodNotAllowed)
+		writeUnavailableList(w, "This hypervisor does not support VM templates.")
 		return
 	}
 	ctx, cancel := contextWithTimeout(r, 10*time.Second)
@@ -550,10 +574,14 @@ func (s *Server) VMTemplates(w http.ResponseWriter, r *http.Request) {
 		Labels: map[string]string{"unihv.template": "true"},
 	})
 	if err != nil {
-		authz.WriteError(w, r, vmProviderError(err))
+		if reason, unavailable := vmReadUnavailable(err); unavailable {
+			writeUnavailableList(w, reason)
+			return
+		}
+		writeVMError(w, r, err)
 		return
 	}
-	ok(w, vms)
+	okList(w, vms)
 }
 
 // --- Lot 5A: resource pools (persisted, assignable, reported) ---
@@ -562,26 +590,30 @@ func (s *Server) VMTemplates(w http.ResponseWriter, r *http.Request) {
 // UI can show "budget vs. used". MemberVMIDs are the VMs labeled unihv.pool=<id>.
 type poolView struct {
 	store.ResourcePool
-	MemberVMIDs   []string `json:"memberVmIds"`
-	MemberCount   int      `json:"memberCount"`
-	UsedVCPUs     int      `json:"usedVcpus"`
-	UsedMemoryMB  int64    `json:"usedMemoryMb"`
-	Note          string   `json:"note,omitempty"`
+	MemberVMIDs  []string `json:"memberVmIds"`
+	MemberCount  int      `json:"memberCount"`
+	UsedVCPUs    int      `json:"usedVcpus"`
+	UsedMemoryMB int64    `json:"usedMemoryMb"`
+	Note         string   `json:"note,omitempty"`
+	// MembersError is set when the pool's members could not be read from the
+	// hypervisor: the member list/usage are then UNKNOWN (reported empty), not zero.
+	MembersError string `json:"membersError,omitempty"`
 }
 
 // poolMembers lists the VMs assigned to a pool (label unihv.pool=<id>) on the pool's
-// provider, returning ids + aggregate vCPU/memory. Best-effort: a provider read
-// failure yields an empty member set (the pool definition is still valid).
-func (s *Server) poolMembers(r *http.Request, pl *store.ResourcePool) ([]string, int, int64) {
+// provider, returning ids + aggregate vCPU/memory. A provider read failure is
+// returned as an error (the pool definition is still valid, but its members are
+// unknown — never reported as a silent empty/null set).
+func (s *Server) poolMembers(r *http.Request, pl *store.ResourcePool) ([]string, int, int64, error) {
 	p, ok := s.vreg.Get(pl.ProviderID)
 	if !ok {
-		return nil, 0, 0
+		return []string{}, 0, 0, errors.New("hypervisor provider " + pl.ProviderID + " is not connected")
 	}
 	ctx, cancel := contextWithTimeout(r, 10*time.Second)
 	defer cancel()
 	vms, err := p.ListVMs(ctx, vprovider.ListOptions{Labels: map[string]string{labelPool: pl.ID}})
 	if err != nil {
-		return nil, 0, 0
+		return []string{}, 0, 0, errors.New(sanitizeHVMessage(err.Error()))
 	}
 	ids := make([]string, 0, len(vms))
 	var vcpu int
@@ -591,11 +623,18 @@ func (s *Server) poolMembers(r *http.Request, pl *store.ResourcePool) ([]string,
 		vcpu += v.VCPUs
 		mem += v.MemoryMB
 	}
-	return ids, vcpu, mem
+	return ids, vcpu, mem, nil
 }
 
 func (s *Server) toPoolView(r *http.Request, pl *store.ResourcePool) poolView {
-	ids, vcpu, mem := s.poolMembers(r, pl)
+	ids, vcpu, mem, merr := s.poolMembers(r, pl)
+	membersError := ""
+	if merr != nil {
+		membersError = "Pool members could not be read: " + merr.Error()
+	}
+	if ids == nil {
+		ids = []string{}
+	}
 	return poolView{
 		ResourcePool: *pl,
 		MemberVMIDs:  ids,
@@ -603,6 +642,7 @@ func (s *Server) toPoolView(r *http.Request, pl *store.ResourcePool) poolView {
 		UsedVCPUs:    vcpu,
 		UsedMemoryMB: mem,
 		Note:         "Pool limits are an advisory/reported allocation budget; plain libvirt has no native parent-cgroup pool enforcement.",
+		MembersError: membersError,
 	}
 }
 
@@ -660,7 +700,7 @@ func (s *Server) VMPoolCreate(w http.ResponseWriter, r *http.Request) {
 
 // VMPoolUpdate updates a pool's budget + notes.
 func (s *Server) VMPoolUpdate(w http.ResponseWriter, r *http.Request) {
-	id := chi.URLParam(r, "poolID")
+	id := pathParam(r, "poolID")
 	rec, err := s.store.GetResourcePool(r.Context(), id)
 	if err != nil {
 		authz.WriteError(w, r, err)
@@ -669,6 +709,16 @@ func (s *Server) VMPoolUpdate(w http.ResponseWriter, r *http.Request) {
 	var in poolInput
 	if err := decodeJSON(w, r, &in); err != nil {
 		authz.WriteError(w, r, err)
+		return
+	}
+	// A pool's name and provider are immutable (the store never updates them).
+	// Refuse a rename explicitly instead of answering 200 and ignoring it.
+	if n := strings.TrimSpace(in.Name); n != "" && n != rec.Name {
+		authz.WriteError(w, r, authz.Errorf(authz.ErrValidation, "A resource pool cannot be renamed: delete it and create a new one."))
+		return
+	}
+	if pid := strings.TrimSpace(in.ProviderID); pid != "" && pid != rec.ProviderID {
+		authz.WriteError(w, r, authz.Errorf(authz.ErrValidation, "A resource pool cannot be moved to another provider."))
 		return
 	}
 	rec.CPUShares, rec.CPULimitMHz = in.CPUShares, in.CPULimitMHz
@@ -684,7 +734,7 @@ func (s *Server) VMPoolUpdate(w http.ResponseWriter, r *http.Request) {
 // VMPoolDelete removes a pool. Member VMs keep running; their unihv.pool label is
 // left as-is (clearing labels is a reconfigure the caller can do separately).
 func (s *Server) VMPoolDelete(w http.ResponseWriter, r *http.Request) {
-	if err := s.store.DeleteResourcePool(r.Context(), chi.URLParam(r, "poolID")); err != nil {
+	if err := s.store.DeleteResourcePool(r.Context(), pathParam(r, "poolID")); err != nil {
 		authz.WriteError(w, r, err)
 		return
 	}
@@ -716,13 +766,12 @@ func (s *Server) VMPoolAssign(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := contextWithTimeout(r, 30*time.Second)
 	defer cancel()
-	task, err := p.ReconfigureVM(ctx, chi.URLParam(r, "vmID"), vprovider.VMReconfigureSpec{
+	task, err := p.ReconfigureVM(ctx, pathParam(r, "vmID"), vprovider.VMReconfigureSpec{
 		Labels: map[string]string{labelPool: body.PoolID},
 	})
 	if err != nil {
-		authz.WriteError(w, r, vmProviderError(err))
+		writeVMError(w, r, err)
 		return
 	}
 	ok(w, task)
 }
-

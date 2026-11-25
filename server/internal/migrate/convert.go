@@ -50,7 +50,7 @@ func (QemuImgConverter) Convert(ctx context.Context, src io.Reader, dst io.Write
 	if !ok1 || !ok2 {
 		return 0, fmt.Errorf("disk conversion %s -> %s is not supported", from, to)
 	}
-	qemuImg, lookErr := exec.LookPath("qemu-img")
+	qemuImg, lookErr := lookPath("qemu-img")
 	if lookErr != nil {
 		// The formats differ and there is no converter. Copying the bytes through
 		// would hand the caller an image in the WRONG format labelled as the right
@@ -101,3 +101,26 @@ type PassthroughConverter struct{}
 func (PassthroughConverter) Convert(_ context.Context, src io.Reader, dst io.Writer, _, _ vp.DiskFormat) (int64, error) {
 	return io.Copy(dst, src)
 }
+
+// Available reports whether this server can convert from -> to: identical formats
+// need nothing; otherwise both formats must be known to qemu-img and qemu-img
+// must be installed. The message names qemu-img and both formats so a pre-flight
+// can show it to the operator verbatim.
+func (QemuImgConverter) Available(from, to vp.DiskFormat) error {
+	if from == to {
+		return nil
+	}
+	if _, ok := qemuImgFormat(from); !ok {
+		return fmt.Errorf("disk conversion %s -> %s is not supported", from, to)
+	}
+	if _, ok := qemuImgFormat(to); !ok {
+		return fmt.Errorf("disk conversion %s -> %s is not supported", from, to)
+	}
+	if _, err := lookPath("qemu-img"); err != nil {
+		return fmt.Errorf("disk conversion %s -> %s requires qemu-img, which is not installed on the UniHV server", from, to)
+	}
+	return nil
+}
+
+// lookPath is exec.LookPath, replaceable in tests.
+var lookPath = exec.LookPath

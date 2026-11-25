@@ -56,12 +56,16 @@ const (
 	PowerReset   PowerOp = "reset"   // hard reset
 	PowerSuspend PowerOp = "suspend" // save state / pause
 	PowerResume  PowerOp = "resume"  // resume from suspend
+	// PowerOff is a HARD power-off: the virtual power cord is pulled, the guest gets
+	// no chance to shut down. It exists because PowerStop is graceful and a guest
+	// with no operating system (or a hung one) never honours it.
+	PowerOff PowerOp = "poweroff"
 )
 
 // Valid reports whether op is a known power operation.
 func (op PowerOp) Valid() bool {
 	switch op {
-	case PowerStart, PowerStop, PowerReset, PowerSuspend, PowerResume:
+	case PowerStart, PowerStop, PowerReset, PowerSuspend, PowerResume, PowerOff:
 		return true
 	}
 	return false

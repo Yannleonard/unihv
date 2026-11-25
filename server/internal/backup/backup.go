@@ -86,7 +86,23 @@ type Record struct {
 	Status     string         `json:"status"`
 	Error      string         `json:"error,omitempty"`
 	CreatedAt  int64          `json:"createdAt"`
+	// Consistency is what the consistency point of THIS run really was (see the
+	// Consistency* constants); ConsistencyNote says why it is weaker than asked.
+	// Both are set by BackupNow and written to the manifest.
+	Consistency     string `json:"consistency,omitempty"`
+	ConsistencyNote string `json:"consistencyNote,omitempty"`
 }
+
+// Consistency levels of a backup, strongest first. A level is recorded only when
+// the corresponding snapshot was really taken.
+const (
+	// ConsistencyApplication: a guest-quiesced snapshot was taken.
+	ConsistencyApplication = "application"
+	// ConsistencyCrash: a plain (non-quiesced) snapshot was taken.
+	ConsistencyCrash = "crash"
+	// ConsistencyNone: no snapshot could be taken; the disks were exported live.
+	ConsistencyNone = "none"
+)
 
 // manifest is the JSON descriptor uploaded alongside the disk artifacts; Restore
 // reads it to reconstruct the VM spec.
@@ -100,6 +116,9 @@ type manifest struct {
 	DiskGB    float64        `json:"diskGb,omitempty"` // virtual size of the (single) disk
 	Disks     []DiskArtifact `json:"disks"`
 	CreatedAt int64          `json:"createdAt"`
+	// Consistency / ConsistencyNote mirror Record: what the snapshot really was.
+	Consistency     string `json:"consistency,omitempty"`
+	ConsistencyNote string `json:"consistencyNote,omitempty"`
 }
 
 const manifestKey = "manifest.json"
@@ -309,6 +328,11 @@ func (e *Engine) BackupNow(ctx context.Context, req BackupRequest) (*Record, err
 	if !src.Capabilities().Has(vp.CapExport) {
 		return nil, fmt.Errorf("backup: provider %q cannot export disks", req.ProviderID)
 	}
+	// A backup is stored as qcow2. When the source's native format differs, the
+	// converter must be usable BEFORE anything is snapshotted or exported.
+	if cerr := migrate.ConverterAvailable(e.conv, nativeFormat(src.Kind()), vp.DiskQcow2); cerr != nil {
+		return nil, fmt.Errorf("backup: %w", cerr)
+	}
 	objs, err := e.backends.ObjectStore(ctx, req.BackendID)
 	if err != nil {
 		return nil, fmt.Errorf("backup: storage backend: %w", err)
@@ -351,16 +375,8 @@ func (e *Engine) BackupNow(ctx context.Context, req BackupRequest) (*Record, err
 
 	// --- step 1: consistency snapshot (quiesce via guest agent when available) ---
 	snapName := fmt.Sprintf("unihv-backup-%d", ts.Unix())
-	snapTaken := false
-	if src.Capabilities().Has(vp.CapSnapshot) {
-		quiesce := src.Capabilities().Has(vp.CapGuestAgent)
-		if _, serr := src.Snapshot(ctx, req.VMID, vp.SnapshotOptions{
-			Name: snapName, Description: "UniHV backup consistency point", Quiesce: quiesce,
-		}); serr == nil {
-			snapTaken = true
-		}
-		// A failed snapshot is non-fatal (crash-consistent export still protects data).
-	}
+	snapTaken, consistency, consistencyNote := e.consistencySnapshot(ctx, src, req.VMID, snapName)
+	rec.Consistency, rec.ConsistencyNote = consistency, consistencyNote
 
 	// --- steps 2-3: export each disk -> convert to qcow2 -> upload ---
 	disks, total, err := e.exportAndUpload(ctx, src, objs, req.VMID, keyPrefix, diskCount)
@@ -387,7 +403,8 @@ func (e *Engine) BackupNow(ctx context.Context, req BackupRequest) (*Record, err
 
 	// --- step 4: write the manifest + finalize the record ---
 	man := manifest{VMID: req.VMID, VMName: vmName, GuestOS: guestOS, Firmware: firmware,
-		VCPUs: vcpus, MemoryMB: memMB, DiskGB: diskGB, Disks: disks, CreatedAt: ts.Unix()}
+		VCPUs: vcpus, MemoryMB: memMB, DiskGB: diskGB, Disks: disks, CreatedAt: ts.Unix(),
+		Consistency: consistency, ConsistencyNote: consistencyNote}
 	manBytes, _ := json.Marshal(man)
 	if _, perr := objs.PutObject(ctx, keyPrefix+manifestKey, byteReader(manBytes), int64(len(manBytes))); perr != nil {
 		rec.Status = "error"
@@ -409,6 +426,51 @@ func (e *Engine) BackupNow(ctx context.Context, req BackupRequest) (*Record, err
 		}
 	}
 	return rec, nil
+}
+
+// consistencySnapshot takes the backup's consistency point and reports what it
+// really is. A quiesced (application-consistent) snapshot is requested when the
+// provider advertises the guest agent; when the hypervisor refuses it (no agent
+// in THIS guest, or a platform without the call, e.g. XCP-ng 8.3 and
+// VM.snapshot_with_quiesce) a plain snapshot is taken instead and the backup is
+// recorded crash-consistent. A failed snapshot is non-fatal: the export still
+// runs, recorded as ConsistencyNone.
+func (e *Engine) consistencySnapshot(ctx context.Context, src vp.HypervisorProvider, vmID, snapName string) (taken bool, consistency, note string) {
+	if !src.Capabilities().Has(vp.CapSnapshot) {
+		return false, ConsistencyNone, "the provider cannot snapshot: disks exported without a consistency point"
+	}
+	opts := vp.SnapshotOptions{Name: snapName, Description: "UniHV backup consistency point"}
+	if src.Capabilities().Has(vp.CapGuestAgent) {
+		q := opts
+		q.Quiesce = true
+		qerr := snapshotErr(src.Snapshot(ctx, vmID, q))
+		if qerr == nil {
+			return true, ConsistencyApplication, ""
+		}
+		note = "quiesced snapshot refused (" + qerr.Error() + "); "
+	}
+	if serr := snapshotErr(src.Snapshot(ctx, vmID, opts)); serr != nil {
+		return false, ConsistencyNone, note + "snapshot failed (" + serr.Error() + "): disks exported without a consistency point"
+	}
+	if note != "" {
+		note += "a plain snapshot was taken instead"
+	}
+	return true, ConsistencyCrash, note
+}
+
+// snapshotErr folds a Snapshot result into one error: the call error, or the
+// failure of the task it returned.
+func snapshotErr(t *vp.Task, err error) error {
+	if err != nil {
+		return err
+	}
+	if t != nil && (t.State == vp.TaskFailed || t.State == vp.TaskCancelled) {
+		if t.Error != "" {
+			return fmt.Errorf("snapshot task %s: %s", t.State, t.Error)
+		}
+		return fmt.Errorf("snapshot task %s", t.State)
+	}
+	return nil
 }
 
 // exportAndUpload exports each disk, converts it to qcow2, and uploads it. The
@@ -550,6 +612,11 @@ func (e *Engine) Restore(ctx context.Context, req RestoreRequest) (string, error
 	srcFmt := man.Disks[0].Format
 	if srcFmt == "" {
 		srcFmt = vp.DiskQcow2
+	}
+	// Check the converter before downloading the artifact: a restore that can only
+	// fail at the conversion step must not pull the whole image first.
+	if cerr := migrate.ConverterAvailable(e.conv, srcFmt, tgtFmt); cerr != nil {
+		return "", fmt.Errorf("backup: %w", cerr)
 	}
 	dr, err := objs.GetObject(ctx, man.Disks[0].Key)
 	if err != nil {

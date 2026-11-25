@@ -19,11 +19,18 @@ func (m *Manager) runWatcher(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		err := m.watchOnce(ctx)
+		healthy, err := m.watchOnce(ctx)
 		if ctx.Err() != nil {
 			return
 		}
-		if err != nil {
+		if healthy {
+			// The stream delivered events before ending: start the backoff over.
+			backoff = m.cfg.EventReconnectBackoff
+		}
+		// Log a dropped stream only while the engine is believed up. When the engine
+		// is absent/stopped, the resync poll below reports that ONCE (state change)
+		// and every further reconnect attempt stays silent.
+		if err != nil && m.engineIsUp() {
 			log.Printf("cache: docker event stream ended (%v); reconnecting in %s", err, backoff)
 		}
 		// Force a full resync on (re)connect so we never serve stale data after
@@ -46,26 +53,22 @@ func (m *Manager) runWatcher(ctx context.Context) {
 // clean run (stream closed without error) it returns nil; the caller resyncs
 // and reconnects regardless. It resets backoff implicitly by returning once the
 // stream has been healthy (handled by the caller re-reading cfg each loop).
-func (m *Manager) watchOnce(ctx context.Context) error {
+func (m *Manager) watchOnce(ctx context.Context) (healthy bool, err error) {
 	evCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
 	events, errs := m.docker.Events(evCtx)
 	// Successful subscription resets backoff for the next loop iteration.
-	healthy := false
 
 	for {
 		select {
 		case <-ctx.Done():
-			return nil
+			return healthy, nil
 		case err := <-errs:
-			return err
+			return healthy, err
 		case ev, ok := <-events:
 			if !ok {
-				if healthy {
-					return nil
-				}
-				return nil
+				return healthy, nil
 			}
 			healthy = true
 			m.handleEvent(ctx, ev)

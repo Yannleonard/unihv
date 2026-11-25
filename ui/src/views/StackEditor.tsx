@@ -26,6 +26,8 @@ import { useSelectedHost } from "../lib/hostStore";
 import { isHostBindSource, isAlwaysBlockedHostPath } from "../lib/mounts";
 import { PageHeader } from "../components/PageHeader";
 import { LoadingFill } from "../components/Spinner";
+import { QueryError } from "../components/QueryError";
+import { EmptyState } from "../components/EmptyState";
 import { ActionButton } from "../components/ActionButton";
 import { TextField, SelectField } from "../components/Field";
 import { IconStacks, IconPlus, IconTrash, IconCheck, IconAlert, IconLock } from "../components/icons";
@@ -248,6 +250,38 @@ export function StackEditor() {
     return <LoadingFill label="Loading stack…" />;
   }
 
+  // View mode without the stored document: never render a blank editor. A 404
+  // is "not found"; anything else is an error shown with the server's message.
+  if (isView && !detail) {
+    const backToStacks = (
+      <ActionButton variant="ghost" onClick={() => navigate("/stacks")}>
+        Back to stacks
+      </ActionButton>
+    );
+    if (detailQuery.error instanceof ApiError && detailQuery.error.status === 404) {
+      return (
+        <div className="page">
+          <PageHeader title="Stack" />
+          <EmptyState
+            icon={<IconStacks size={40} />}
+            title="Stack not found"
+            message="No stack with this id exists on this host. It may have been brought down."
+            action={backToStacks}
+          />
+        </div>
+      );
+    }
+    if (detailQuery.isError) {
+      return (
+        <div className="page">
+          <PageHeader title="Stack" actions={backToStacks} />
+          <QueryError what="the stack" error={detailQuery.error} onRetry={() => detailQuery.refetch()} />
+        </div>
+      );
+    }
+    return <LoadingFill label="Loading stack…" />;
+  }
+
   return (
     <div className="page">
       <PageHeader
@@ -270,6 +304,14 @@ export function StackEditor() {
           </ActionButton>
         }
       />
+
+      {isView && detailQuery.isError ? (
+        <QueryError
+          what="the latest state of this stack"
+          error={detailQuery.error}
+          onRetry={() => detailQuery.refetch()}
+        />
+      ) : null}
 
       <div className="tabs">
         <button className={`tab${tab === "yaml" ? " active" : ""}`} onClick={() => setTab("yaml")}>

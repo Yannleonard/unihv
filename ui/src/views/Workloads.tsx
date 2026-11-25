@@ -18,6 +18,7 @@ import { OrchestratorBadge } from "../components/OrchestratorBadge";
 import { ProtectedTag } from "../components/ProtectedTag";
 import { WorkloadActionButtons } from "../components/WorkloadActionButtons";
 import { LoadingFill } from "../components/Spinner";
+import { QueryError } from "../components/QueryError";
 import { ActionButton } from "../components/ActionButton";
 import { IconRefresh, IconSearch, IconWorkloads } from "../components/icons";
 import { cleanName, shortId, timeAgo } from "../lib/format";
@@ -227,9 +228,11 @@ export function Workloads() {
         </div>
       </div>
 
+      {query.isError ? <QueryError what="the workloads" error={query.error} onRetry={() => query.refetch()} /> : null}
+
       {query.isLoading ? (
         <LoadingFill label="Loading workloads…" />
-      ) : (
+      ) : query.isError && !query.data ? null : (
         <DataTable
           columns={columns}
           rows={filtered}
@@ -237,8 +240,12 @@ export function Workloads() {
           defaultSortKey="name"
           onRowClick={(w) => navigate(`/workloads/${encodeURIComponent(hostId)}/${encodeURIComponent(w.id)}`)}
           emptyIcon={<IconWorkloads size={40} />}
-          emptyTitle="No workloads match"
-          emptyMessage="Adjust the filters above, or start some containers."
+          emptyTitle={workloads.length === 0 ? "No workloads" : "No workloads match"}
+          emptyMessage={
+            workloads.length === 0
+              ? "The host reported no workloads for the selected orchestrator and state options."
+              : "Adjust the filters above."
+          }
         />
       )}
 

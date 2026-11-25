@@ -1,13 +1,15 @@
 // ui/src/views/workload/LogsTab.tsx
 //
 // Logs tab: opens a WS `logs` subscription (follow), demuxed into the LogViewer.
-// On mount it also fetches the recent tail via the one-shot REST endpoint so the
-// view isn't empty before the stream warms up. Multiple logs subs are allowed
-// (scoped to open views); the sub closes on unmount.
+// The subscription itself delivers the backlog: the server starts every logs
+// stream with the last BACKLOG_LINES lines and then follows. So there is no
+// separate REST tail — fetching one as well showed every recent line twice.
+// (Asking the WS for tail=0 is not an option: the server reads 0 as "all".)
+// Multiple logs subs are allowed (scoped to open views); the sub closes on
+// unmount.
 
 import { useEffect, useRef, useState } from "react";
 import { subscribeLogs } from "../../lib/ws";
-import { api } from "../../lib/api";
 import { LogViewer, type LogLine } from "../../components/LogViewer";
 import { toastError } from "../../lib/toast";
 import type { WsRefKind } from "../../lib/types";
@@ -23,12 +25,16 @@ interface Props {
 }
 
 const MAX_LINES = 5000;
+// Backlog replayed by the server at the start of each logs subscription.
+const BACKLOG_LINES = 200;
 
 export function LogsTab({ hostId, workloadId, refKind, containers }: Props) {
   const [lines, setLines] = useState<LogLine[]>([]);
   const [follow, setFollow] = useState(true);
   const [connected, setConnected] = useState(false);
   const [error, setError] = useState("");
+  // The server closed the stream (container exited/removed, or after an error).
+  const [ended, setEnded] = useState(false);
   const [containerIdx, setContainerIdx] = useState(0);
   const seqRef = useRef(0);
 
@@ -43,38 +49,27 @@ export function LogsTab({ hostId, workloadId, refKind, containers }: Props) {
     });
   };
 
-  // initial tail via REST one-shot. Reset on a container switch so the backlog
-  // belongs to the newly selected container before the WS stream warms up.
-  useEffect(() => {
-    let alive = true;
-    setLines([]);
-    seqRef.current = 0;
-    api
-      .logsOnce(hostId, workloadId, { tail: 200, timestamps: false, container })
-      .then((text) => {
-        if (!alive || !text) return;
-        const initial = text
-          .split("\n")
-          .filter((l) => l.length > 0)
-          .map<LogLine>((line) => ({ seq: ++seqRef.current, stream: "stdout", line }));
-        append(initial);
-      })
-      .catch(() => {
-        /* tail is best-effort; WS will provide live output */
-      });
-    return () => {
-      alive = false;
-    };
-  }, [hostId, workloadId, container]);
-
-  // live follow via WS
+  // Backlog + live follow via WS. Every (re)subscription — first open, a
+  // container switch, or a reconnect after the socket dropped — is acknowledged
+  // and then replays the backlog, so the buffer restarts on each ack instead of
+  // accumulating a second copy of the same lines.
   useEffect(() => {
     setError("");
+    setConnected(false);
+    setEnded(false);
+    setLines([]);
+    seqRef.current = 0;
     const sub = subscribeLogs(
       hostId,
       { kind: refKind, id: workloadId },
       {
-        onAck: () => setConnected(true),
+        onAck: () => {
+          setLines([]);
+          seqRef.current = 0;
+          setError("");
+          setEnded(false);
+          setConnected(true);
+        },
         onData: (payload) => {
           append([{ seq: ++seqRef.current, stream: payload.stream, line: payload.line }]);
         },
@@ -85,9 +80,12 @@ export function LogsTab({ hostId, workloadId, refKind, containers }: Props) {
             toastError("Logs", new Error(err.message || err.code));
           }
         },
-        onEnd: () => setConnected(false),
+        onEnd: () => {
+          setConnected(false);
+          setEnded(true);
+        },
       },
-      container ? { container } : undefined,
+      container ? { tail: BACKLOG_LINES, container } : { tail: BACKLOG_LINES },
     );
     return () => sub.close();
   }, [hostId, workloadId, refKind, container]);
@@ -121,7 +119,7 @@ export function LogsTab({ hostId, workloadId, refKind, containers }: Props) {
         follow={follow}
         onToggleFollow={setFollow}
         onClear={() => setLines([])}
-        status={connected ? "streaming" : "connecting…"}
+        status={connected ? "streaming" : error ? "error" : ended ? "stream ended" : "connecting…"}
       />
     </div>
   );

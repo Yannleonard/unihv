@@ -9,7 +9,10 @@
 import { useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { useAuth } from "../lib/auth";
-import { useInventory, useVMCapabilityLookup } from "../lib/hooks";
+import { useInventory, useVMCapabilityLookup, useVMObjectNames } from "../lib/hooks";
+import { degradedProviderIds, kindLabel } from "../lib/vmNames";
+import { splitProtected } from "../lib/vmForms";
+import { QueryError } from "../components/QueryError";
 import { useVMActions } from "./useVMActions";
 import { PageHeader } from "../components/PageHeader";
 import { DataTable, type Column } from "../components/DataTable";
@@ -34,18 +37,21 @@ const STATES: { value: "" | VMState; label: string }[] = [
   { value: "stopped", label: "Stopped" },
   { value: "suspended", label: "Suspended" },
   { value: "paused", label: "Paused" },
+  { value: "creating", label: "Creating" },
+  { value: "migrating", label: "Migrating" },
+  { value: "error", label: "Error" },
   { value: "unknown", label: "Unknown" },
 ];
 
 // A hypervisor-kind badge, styled like OrchestratorBadge but over the open VM
 // kind vocabulary (vsphere / proxmox / libvirt / hyperv / …).
-function HypervisorBadge({ kind }: { kind: string }) {
-  const label = kind ? kind.charAt(0).toUpperCase() + kind.slice(1) : "Hypervisor";
+function HypervisorBadge({ kind, name }: { kind: string; name?: string }) {
+  const label = kindLabel(kind);
   return (
     <span
       className="pill"
       style={{ color: "var(--accent)", background: "transparent", borderColor: "var(--accent)" }}
-      title={label}
+      title={name ? `${name} · ${label}` : label}
     >
       <span
         aria-hidden
@@ -59,7 +65,8 @@ function HypervisorBadge({ kind }: { kind: string }) {
 export function VirtualMachines() {
   const navigate = useNavigate();
   const { permissions, can } = useAuth();
-  const { capsForProvider, providers } = useVMCapabilityLookup();
+  const { capsForProvider, providers, providerName, providerLabel } = useVMCapabilityLookup();
+  const names = useVMObjectNames();
 
   // The "Create VM" button shows only when some provider advertises create_vm and
   // the user can vm.create (the wizard re-checks both per the selected provider).
@@ -87,19 +94,28 @@ export function VirtualMachines() {
       if (provider && v.providerId !== provider) return false;
       if (state && v.state !== state) return false;
       if (s) {
-        const hay = `${v.name} ${v.id} ${v.guestOs ?? ""} ${v.hostId ?? ""} ${v.clusterId ?? ""} ${(v.ipAddresses ?? []).join(" ")}`.toLowerCase();
+        const hay = `${v.name} ${v.id} ${v.guestOs ?? ""} ${names.host(v.providerId, v.hostId)} ${names.cluster(v.providerId, v.clusterId)} ${providerName(v.providerId)} ${(v.ipAddresses ?? []).join(" ")}`.toLowerCase();
         if (!hay.includes(s)) return false;
       }
       return true;
     });
-  }, [vms, provider, state, search]);
+  }, [vms, provider, state, search, names, providerName]);
 
-  const providerIds = useMemo(() => {
+  // Filter options, labelled with the connection name (never the raw UUID) and
+  // sorted by that label.
+  const providerOptions = useMemo(() => {
     const set = new Set<string>();
     for (const v of vms) set.add(v.providerId);
     for (const p of providers) set.add(p.id);
-    return Array.from(set).sort();
-  }, [vms, providers]);
+    return Array.from(set)
+      .map((id) => ({ id, label: providerLabel(id) }))
+      .sort((a, b) => a.label.localeCompare(b.label));
+  }, [vms, providers, providerLabel]);
+
+  // Per-provider health: a hypervisor that failed this refresh is called out by
+  // name; its rows (if any) are the last ones it reported, not live.
+  const degradedIds = degradedProviderIds(inventoryQ.data);
+  const staleIds = new Set(inventoryQ.data?.staleProviders ?? []);
 
   // The currently-selected VM objects (only those still present after filtering).
   const selectedVMs = useMemo(() => filtered.filter((v) => selected.has(vmKey(v))), [filtered, selected]);
@@ -143,12 +159,17 @@ export function VirtualMachines() {
         targets: eligible.map((v) => ({ providerId: v.providerId, vmId: v.id })),
       });
       const verb = req.op ?? req.action;
+      // Name the first VM that failed, with the server's reason for it.
+      const firstFailure = (res.results ?? []).find((r) => !r.ok);
+      const failureText = firstFailure
+        ? `${names.vm(firstFailure.providerId, firstFailure.vmId)}: ${firstFailure.error || "no reason given"}`
+        : undefined;
       if (res.failed === 0) {
-        toast.success(`Bulk ${verb}: ${res.succeeded} succeeded`);
+        toast.success(`Bulk ${verb}: ${res.succeeded} accepted`);
       } else if (res.succeeded === 0) {
-        toast.warning(`Bulk ${verb}: all ${res.failed} failed`, res.results.find((r) => r.error)?.error);
+        toast.error(`Bulk ${verb}: all ${res.failed} failed`, failureText);
       } else {
-        toast.warning(`Bulk ${verb}: ${res.succeeded} ok, ${res.failed} failed`, res.results.find((r) => r.error)?.error);
+        toast.warning(`Bulk ${verb}: ${res.succeeded} accepted, ${res.failed} failed`, failureText);
       }
       clearSelection();
       inventoryQ.refetch();
@@ -162,8 +183,16 @@ export function VirtualMachines() {
   // Eligibility per action: a VM is eligible when its provider advertises the cap
   // AND the user holds the permission (gateVMAction), so we never send a target
   // the backend would 405/403. resume/start share the start gate.
-  const eligibleFor = (action: "start" | "stop" | "snapshot" | "delete_vm") =>
+  const permittedFor = (action: "start" | "stop" | "snapshot" | "delete_vm") =>
     selectedVMs.filter((v) => gateVMAction(action, capsForProvider(v.providerId), permissions).allowed);
+  // Protected VMs are never powered off or deleted in bulk (the server does not
+  // check the protection on POST /vm/bulk, so it is enforced here): they are left
+  // out and counted, and must be handled one by one from their own menu.
+  const startVMs = permittedFor("start");
+  const snapshotVMs = permittedFor("snapshot");
+  const stopSplit = splitProtected(permittedFor("stop"));
+  const deleteSplit = splitProtected(permittedFor("delete_vm"));
+  const skippedNote = (n: number) => (n > 0 ? ` — ${n} protected VM${n === 1 ? "" : "s"} skipped` : "");
 
   const columns: Column<VM>[] = [
     {
@@ -212,8 +241,15 @@ export function VirtualMachines() {
     {
       key: "kind",
       header: "Hypervisor",
-      sortValue: (v) => v.kind,
-      cell: (v) => <HypervisorBadge kind={v.kind} />,
+      sortValue: (v) => `${v.kind} ${providerName(v.providerId)}`,
+      cell: (v) => (
+        <div className="col" style={{ gap: 2 }}>
+          <HypervisorBadge kind={v.kind} name={providerName(v.providerId)} />
+          <span className="text-xs muted truncate" style={{ maxWidth: 180 }} title={providerName(v.providerId)}>
+            {providerName(v.providerId)}
+          </span>
+        </div>
+      ),
     },
     {
       key: "state",
@@ -224,14 +260,28 @@ export function VirtualMachines() {
     {
       key: "host",
       header: "Host",
-      sortValue: (v) => v.hostId ?? "",
-      cell: (v) => (v.hostId ? <span className="mono text-xs truncate">{v.hostId}</span> : <span className="muted">—</span>),
+      sortValue: (v) => (v.hostId ? names.host(v.providerId, v.hostId) : ""),
+      cell: (v) =>
+        v.hostId ? (
+          <span className="text-xs truncate" title={v.hostId}>
+            {names.host(v.providerId, v.hostId)}
+          </span>
+        ) : (
+          <span className="muted">—</span>
+        ),
     },
     {
       key: "cluster",
       header: "Cluster",
-      sortValue: (v) => v.clusterId ?? "",
-      cell: (v) => (v.clusterId ? <span className="chip">{v.clusterId}</span> : <span className="muted">—</span>),
+      sortValue: (v) => (v.clusterId ? names.cluster(v.providerId, v.clusterId) : ""),
+      cell: (v) =>
+        v.clusterId ? (
+          <span className="chip" title={v.clusterId}>
+            {names.cluster(v.providerId, v.clusterId)}
+          </span>
+        ) : (
+          <span className="muted">—</span>
+        ),
     },
     {
       key: "vcpus",
@@ -315,16 +365,16 @@ export function VirtualMachines() {
             </span>
             <input
               className="input"
-              placeholder="Search name, id, guest OS, IP…"
+              placeholder="Search name, host, hypervisor, guest OS, IP…"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
             />
           </div>
           <select className="select" style={{ width: 200 }} value={provider} onChange={(e) => setProvider(e.target.value)}>
             <option value="">All hypervisors</option>
-            {providerIds.map((p) => (
-              <option key={p} value={p}>
-                {p}
+            {providerOptions.map((p) => (
+              <option key={p.id} value={p.id}>
+                {p.label}
               </option>
             ))}
           </select>
@@ -342,6 +392,23 @@ export function VirtualMachines() {
         </div>
       </div>
 
+      {inventoryQ.isError ? (
+        <QueryError what="the inventory" error={inventoryQ.error} onRetry={() => inventoryQ.refetch()}>
+          {inventoryQ.data ? " Showing the last successful snapshot." : null}
+        </QueryError>
+      ) : null}
+      {degradedIds.map((id) => (
+        <div key={id} className="banner warning" role="status">
+          <span>
+            <strong>{providerLabel(id)}</strong> did not answer the last refresh.{" "}
+            {staleIds.has(id)
+              ? "Its rows below are the last ones it reported and may be out of date."
+              : "Some of its objects may be missing below."}{" "}
+            The other hypervisors are unaffected.
+          </span>
+        </div>
+      ))}
+
       {selectedVMs.length > 0 ? (
         <div
           className="card card-pad row-wrap"
@@ -355,46 +422,61 @@ export function VirtualMachines() {
             size="sm"
             variant="ghost"
             loading={bulkBusy}
-            disabled={bulkBusy || eligibleFor("start").length === 0}
-            tooltip={eligibleFor("start").length === 0 ? "No selected VM can be powered on" : `Power on ${eligibleFor("start").length}`}
-            onClick={() => runBulk({ action: "power", op: "start" }, eligibleFor("start"))}
+            disabled={bulkBusy || startVMs.length === 0}
+            tooltip={startVMs.length === 0 ? "No selected VM can be powered on" : `Power on ${startVMs.length}`}
+            onClick={() => runBulk({ action: "power", op: "start" }, startVMs)}
           >
             <IconPlay size={14} />
-            Power On ({eligibleFor("start").length})
+            Power On ({startVMs.length})
           </ActionButton>
           <ActionButton
             size="sm"
             variant="ghost"
             loading={bulkBusy}
-            disabled={bulkBusy || eligibleFor("stop").length === 0}
-            tooltip={eligibleFor("stop").length === 0 ? "No selected VM can be powered off" : `Power off ${eligibleFor("stop").length}`}
-            onClick={() => runBulk({ action: "power", op: "stop" }, eligibleFor("stop"))}
+            disabled={bulkBusy || stopSplit.eligible.length === 0}
+            tooltip={
+              stopSplit.eligible.length === 0
+                ? `No selected VM can be powered off${skippedNote(stopSplit.skipped.length)}`
+                : `Power off ${stopSplit.eligible.length}${skippedNote(stopSplit.skipped.length)}`
+            }
+            onClick={() => runBulk({ action: "power", op: "stop" }, stopSplit.eligible)}
           >
             <IconStop size={14} />
-            Power Off ({eligibleFor("stop").length})
+            Power Off ({stopSplit.eligible.length})
           </ActionButton>
           <ActionButton
             size="sm"
             variant="ghost"
             loading={bulkBusy}
-            disabled={bulkBusy || eligibleFor("snapshot").length === 0}
-            tooltip={eligibleFor("snapshot").length === 0 ? "No selected VM supports snapshots" : `Snapshot ${eligibleFor("snapshot").length}`}
-            onClick={() => runBulk({ action: "snapshot", name: `bulk-${new Date().toISOString().slice(0, 19)}` }, eligibleFor("snapshot"))}
+            disabled={bulkBusy || snapshotVMs.length === 0}
+            tooltip={snapshotVMs.length === 0 ? "No selected VM supports snapshots" : `Snapshot ${snapshotVMs.length}`}
+            onClick={() => runBulk({ action: "snapshot", name: `bulk-${new Date().toISOString().slice(0, 19)}` }, snapshotVMs)}
           >
             <IconSnapshot size={14} />
-            Snapshot ({eligibleFor("snapshot").length})
+            Snapshot ({snapshotVMs.length})
           </ActionButton>
           <ActionButton
             size="sm"
             variant="ghost"
-            disabled={bulkBusy || eligibleFor("delete_vm").length === 0}
-            tooltip={eligibleFor("delete_vm").length === 0 ? "No selected VM can be deleted" : `Delete ${eligibleFor("delete_vm").length}`}
+            disabled={bulkBusy || deleteSplit.eligible.length === 0}
+            tooltip={
+              deleteSplit.eligible.length === 0
+                ? `No selected VM can be deleted${skippedNote(deleteSplit.skipped.length)}`
+                : `Delete ${deleteSplit.eligible.length}${skippedNote(deleteSplit.skipped.length)}`
+            }
             onClick={() => setBulkDeleteOpen(true)}
-            style={eligibleFor("delete_vm").length > 0 ? { color: "var(--danger)" } : undefined}
+            style={deleteSplit.eligible.length > 0 ? { color: "var(--danger)" } : undefined}
           >
             <IconTrash size={14} />
-            Delete ({eligibleFor("delete_vm").length})
+            Delete ({deleteSplit.eligible.length})
           </ActionButton>
+          {stopSplit.skipped.length > 0 || deleteSplit.skipped.length > 0 ? (
+            <span className="text-xs muted" role="status">
+              {Math.max(stopSplit.skipped.length, deleteSplit.skipped.length)} protected VM
+              {Math.max(stopSplit.skipped.length, deleteSplit.skipped.length) === 1 ? " is" : "s are"} left out of bulk
+              power-off and delete.
+            </span>
+          ) : null}
           <ActionButton size="sm" variant="ghost" iconOnly tooltip="Clear selection" aria-label="Clear selection" onClick={clearSelection}>
             <IconClose size={15} />
           </ActionButton>
@@ -403,7 +485,7 @@ export function VirtualMachines() {
 
       {inventoryQ.isLoading ? (
         <LoadingFill label="Loading virtual machines…" />
-      ) : (
+      ) : !inventoryQ.data ? null : (
         <DataTable
           columns={columns}
           rows={filtered}
@@ -411,8 +493,12 @@ export function VirtualMachines() {
           defaultSortKey="name"
           onRowClick={(v) => navigate(`/vms/${encodeURIComponent(v.providerId)}/${encodeURIComponent(v.id)}`)}
           emptyIcon={<IconVM size={40} />}
-          emptyTitle="No virtual machines match"
-          emptyMessage="Adjust the filters above, or connect a hypervisor provider."
+          emptyTitle={vms.length === 0 ? "No virtual machines" : "No virtual machines match"}
+          emptyMessage={
+            vms.length === 0
+              ? "No connected hypervisor reports a virtual machine."
+              : "Adjust the search or the filters above."
+          }
         />
       )}
 
@@ -420,14 +506,24 @@ export function VirtualMachines() {
         open={bulkDeleteOpen}
         title="Delete selected VMs"
         variant="danger"
-        confirmLabel={`Delete ${eligibleFor("delete_vm").length}`}
+        confirmLabel={`Delete ${deleteSplit.eligible.length}`}
         description={
           <>
-            Permanently delete <strong>{eligibleFor("delete_vm").length}</strong> selected virtual machine(s)? This destroys the guests and cannot be undone.
+            Delete <strong>{deleteSplit.eligible.length}</strong> selected virtual machine
+            {deleteSplit.eligible.length === 1 ? "" : "s"}? A running VM is powered off without a guest shutdown, then
+            each VM is removed from its hypervisor. This cannot be undone. The virtual disks are <strong>not</strong>{" "}
+            deleted by a bulk delete: they stay on storage and keep using space until removed from the storage page.
+            {deleteSplit.skipped.length > 0 ? (
+              <>
+                {" "}
+                {deleteSplit.skipped.length} protected VM{deleteSplit.skipped.length === 1 ? " is" : "s are"} left out;
+                delete {deleteSplit.skipped.length === 1 ? "it" : "them"} one by one from the VM&apos;s own menu.
+              </>
+            ) : null}
           </>
         }
         onConfirm={async () => {
-          await runBulk({ action: "delete", force: true }, eligibleFor("delete_vm"));
+          await runBulk({ action: "delete", force: true }, deleteSplit.eligible);
           setBulkDeleteOpen(false);
         }}
         onClose={() => setBulkDeleteOpen(false)}

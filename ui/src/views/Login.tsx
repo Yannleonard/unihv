@@ -2,7 +2,10 @@
 //
 // Username/password login + enterprise SSO. On local success:
 //   - requiresTotp=false → session authenticated, refresh /auth/me, go to "/".
-//   - requiresTotp=true  → session minted at amr=pwd, route to /totp.
+//   - requiresTotp=true  → session minted at amr=pwd; the response carries only
+//     {requiresTotp, amr, csrfToken} (no user), so we keep the CSRF token, read
+//     /auth/me (allowed at amr=pwd) to load the pending session, then route to
+//     /totp.
 // Errors are uniform (no enumeration): bad creds → unauthenticated; locked →
 // forbidden with code account_locked.
 //
@@ -48,7 +51,7 @@ export function Login() {
   const navigate = useNavigate();
   const location = useLocation();
   const [searchParams] = useSearchParams();
-  const { applySession, setNeedsTotp, refresh } = useAuth();
+  const { applySession, refresh } = useAuth();
 
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
@@ -127,12 +130,17 @@ export function Login() {
       permissions: res.permissions,
       roles: [],
     });
-    if (res.requiresTotp) {
-      setNeedsTotp(true);
+    // /auth/me is the source of truth for the session just minted (user, roles,
+    // and whether the TOTP step is still pending).
+    const me = await refresh();
+    if (!me) {
+      setError("You were signed in, but the session could not be loaded. Please try again.");
+      return;
+    }
+    if (res.requiresTotp || (me.amr === "pwd" && me.user.totpEnabled)) {
       navigate("/totp", { replace: true, state: { from: { pathname: from } } });
       return;
     }
-    await refresh();
     navigate(from, { replace: true });
   };
 
@@ -205,7 +213,7 @@ export function Login() {
   if (!bootChecked) {
     return (
       <div className="auth-screen">
-        <div className="auth-card">
+        <div className="auth-card" aria-busy="true">
           <AuthBrand />
         </div>
       </div>
@@ -215,7 +223,7 @@ export function Login() {
   return (
     <div className="auth-screen">
       <div className="auth-card">
-        <AuthBrand />
+        <AuthBrand title="Sign in" subtitle="Manage your hypervisors and virtual machines from one console." />
         <form className="auth-form" onSubmit={submit}>
           <TextField
             name="username"
@@ -301,7 +309,7 @@ export function Login() {
         ) : null}
 
         <div className="auth-footnote">
-          First time here? <Link to="/bootstrap">Initialize Castor</Link>
+          First time here? <Link to="/bootstrap">Initialize UniHV</Link>
         </div>
       </div>
     </div>

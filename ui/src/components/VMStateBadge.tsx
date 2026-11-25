@@ -12,15 +12,21 @@ const LABEL: Record<VMState, string> = {
   stopped: "Stopped",
   suspended: "Suspended",
   paused: "Paused",
+  creating: "Creating",
+  migrating: "Migrating",
+  error: "Error",
   unknown: "Unknown",
 };
 
 const TINT: Record<VMState, { bg: string; fg: string }> = {
   running: { bg: "var(--success-bg)", fg: "var(--state-running)" },
-  stopped: { bg: "rgba(110,138,166,0.16)", fg: "var(--state-stopped)" },
-  suspended: { bg: "rgba(142,124,195,0.18)", fg: "var(--state-pending)" },
+  stopped: { bg: "var(--neutral-bg)", fg: "var(--text-secondary)" },
+  suspended: { bg: "var(--pending-bg)", fg: "var(--state-pending)" },
   paused: { bg: "var(--warning-bg)", fg: "var(--state-paused)" },
-  unknown: { bg: "rgba(110,138,166,0.16)", fg: "var(--state-unknown)" },
+  creating: { bg: "var(--pending-bg)", fg: "var(--state-pending)" },
+  migrating: { bg: "var(--accent-soft)", fg: "var(--accent-text)" },
+  error: { bg: "var(--danger-bg)", fg: "var(--danger)" },
+  unknown: { bg: "var(--neutral-bg)", fg: "var(--text-secondary)" },
 };
 
 // Map a VMState onto a WorkloadState-shaped color for the dot (StatusDot only
@@ -30,6 +36,9 @@ const DOT_COLOR: Record<VMState, string> = {
   stopped: "var(--state-stopped)",
   suspended: "var(--state-pending)",
   paused: "var(--state-paused)",
+  creating: "var(--state-pending)",
+  migrating: "var(--state-restarting)",
+  error: "var(--danger)",
   unknown: "var(--state-unknown)",
 };
 
@@ -48,7 +57,7 @@ export function VMStateBadge({ state, raw }: Props) {
       style={{ background: tint.bg, color: tint.fg, borderColor: "transparent" }}
       title={raw || LABEL[state]}
     >
-      <StatusDot color={DOT_COLOR[state] ?? DOT_COLOR.unknown} pulse={state === "running"} />
+      <StatusDot color={DOT_COLOR[state] ?? DOT_COLOR.unknown} pulse={state === "running" || state === "creating" || state === "migrating"} />
       {LABEL[state] ?? state}
     </span>
   );

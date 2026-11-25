@@ -5,9 +5,9 @@
 // from the right edge, has a sticky header (title + subtitle + close) and a
 // sticky footer (Cancel / primary action), a scrollable body, ESC + scrim-click
 // to close, a focus trap, and a smooth enter/exit transition. It matches the
-// Castor surface/border tokens (same design system as Modal).
+// UniHV surface/border tokens (same design system as Modal).
 
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { IconClose } from "./icons";
 
@@ -37,6 +37,7 @@ export function Drawer({ open, title, subtitle, icon, onClose, children, footer,
   const [entered, setEntered] = useState(false);
   const panelRef = useRef<HTMLDivElement>(null);
   const prevFocus = useRef<HTMLElement | null>(null);
+  const titleId = useId();
 
   useEffect(() => {
     if (open) {
@@ -120,17 +121,19 @@ export function Drawer({ open, title, subtitle, icon, onClose, children, footer,
         className={`drawer drawer-${size}${entered ? " is-open" : ""}`}
         role="dialog"
         aria-modal="true"
+        aria-labelledby={titleId}
         tabIndex={-1}
       >
         <div className="drawer-header">
           <div className="drawer-heading">
             {icon ? <span className="drawer-icon">{icon}</span> : null}
             <div className="col" style={{ gap: 2, minWidth: 0 }}>
-              <h2 className="drawer-title">{title}</h2>
+              <h2 className="drawer-title" id={titleId}>{title}</h2>
               {subtitle ? <div className="drawer-subtitle">{subtitle}</div> : null}
             </div>
           </div>
           <button
+            type="button"
             className="btn btn-ghost btn-icon btn-sm"
             onClick={onClose}
             disabled={busy}

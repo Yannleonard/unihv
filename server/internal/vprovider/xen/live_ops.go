@@ -499,6 +499,10 @@ func (b *liveBackend) power(ctx context.Context, vm string, op vp.PowerOp) error
 			return b.void(ctx, "VM.hard_shutdown", ref)
 		}
 		return err
+	case vp.PowerOff:
+		// Hard power-off, whatever the guest can or cannot do. XAPI refuses it on a
+		// halted VM (VM_BAD_POWER_STATE -> conflict).
+		return b.void(ctx, "VM.hard_shutdown", ref)
 	case vp.PowerReset:
 		return b.void(ctx, "VM.hard_reboot", ref)
 	case vp.PowerSuspend:
@@ -581,14 +585,21 @@ func (b *liveBackend) reconfigure(ctx context.Context, vm string, spec vp.VMReco
 	if err != nil {
 		return err
 	}
-	if spec.Resources != nil {
-		return unsupported("CPU/memory reservation, limit and shares are not implemented for XAPI")
-	}
 	if spec.VCPUs != nil && *spec.VCPUs <= 0 {
 		return invalidSpec("vcpus must be > 0")
 	}
 	if spec.MemoryMB != nil && *spec.MemoryMB <= 0 {
 		return invalidSpec("memoryMb must be > 0")
+	}
+	var resPlan resourcePlan
+	if spec.Resources != nil {
+		staticB := int64(0)
+		if spec.MemoryMB != nil {
+			staticB = *spec.MemoryMB * (1 << 20)
+		}
+		if resPlan, err = b.planResources(ctx, rec, *spec.Resources, staticB); err != nil {
+			return err
+		}
 	}
 	plans := make([]diskPlan, 0, len(spec.AddDisks))
 	for _, d := range spec.AddDisks {
@@ -657,6 +668,9 @@ func (b *liveBackend) reconfigure(ctx context.Context, vm string, spec vp.VMReco
 		if err := b.void(ctx, "VM.add_to_other_config", ref, xmlrpcString(k), xmlrpcString(spec.Labels[k])); err != nil {
 			return err
 		}
+	}
+	if spec.Resources != nil {
+		return b.applyResources(ctx, vm, resPlan)
 	}
 	return nil
 }
@@ -1066,6 +1080,11 @@ func (b *liveBackend) mountISO(ctx context.Context, vm, iso string) error {
 	if err != nil {
 		return err
 	}
+	state, err := b.powerState(ctx, vm)
+	if err != nil {
+		return err
+	}
+	running := state == psRunning
 	vdi, err := b.resolveVDI(ctx, iso)
 	if err != nil {
 		return asInvalidSpec(err, "ISO (VDI)", iso)
@@ -1075,6 +1094,20 @@ func (b *liveBackend) mountISO(ctx context.Context, vm, iso string) error {
 			return err
 		}
 		empty = true
+		if running {
+			// A drive added to a running VM only exists for the guest once it is
+			// plugged. If XAPI cannot hot-plug it (an HVM guest without PV drivers), the
+			// drive is removed again: the ISO would otherwise look mounted while the
+			// guest sees nothing until its next boot.
+			if perr := b.void(ctx, "VBD.plug", xmlrpcString(vbd)); perr != nil {
+				cctx, cancel := cleanupCtx(ctx)
+				defer cancel()
+				if derr := b.void(cctx, "VBD.destroy", xmlrpcString(vbd)); derr != nil {
+					perr = fmt.Errorf("%w (rollback: %v)", perr, derr)
+				}
+				return fmt.Errorf("the running VM has no CD drive and one could not be hot-added (stop the VM to add it): %w", perr)
+			}
+		}
 	}
 	if !empty {
 		if err := b.void(ctx, "VBD.eject", xmlrpcString(vbd)); err != nil {

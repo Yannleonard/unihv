@@ -37,7 +37,7 @@ func (s *Server) Router() http.Handler {
 		api.Get("/healthz", s.Healthz)
 		api.Get("/bootstrap/status", s.BootstrapStatus)
 		api.Post("/bootstrap", s.Bootstrap)
-		api.Post("/auth/login", s.bootstrapGate(http.HandlerFunc(s.Login)).ServeHTTP)
+		api.Post("/auth/login", s.audited("auth.login", s.bootstrapGate(http.HandlerFunc(s.Login))))
 
 		// ---- public SSO routes (pre-auth) ----
 		// Enumerating enabled providers is a non-sensitive read (no secrets, no
@@ -59,6 +59,9 @@ func (s *Server) Router() http.Handler {
 		api.Group(func(pr chi.Router) {
 			pr.Use(s.bootstrapGateMW)
 			pr.Use(az.BearerOrSession)
+			// A password-only session of a TOTP-enabled account may only reach the
+			// challenge, logout and /auth/me until the second factor is verified.
+			pr.Use(az.RequireSecondFactor)
 			pr.Use(az.CSRF)
 
 			// auth surfaces (SessionAuth only; AAL handled per-route where needed)

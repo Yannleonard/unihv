@@ -2,6 +2,8 @@ package backup
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"io"
 	"sort"
 	"strings"
@@ -387,4 +389,110 @@ func TestPolicySchedulingTick(t *testing.T) {
 	if mr.count() < 1 {
 		t.Fatal("scheduler did not produce a backup within the deadline")
 	}
+}
+
+// quiesceRefusingProvider is the sim provider with a hypervisor that advertises
+// the guest agent but refuses quiesced snapshots (what XCP-ng 8.3 answers to
+// VM.snapshot_with_quiesce). failPlain makes the plain snapshot fail as well.
+type quiesceRefusingProvider struct {
+	*sim.Provider
+	failPlain bool
+	calls     []vp.SnapshotOptions
+}
+
+func (q *quiesceRefusingProvider) Snapshot(ctx context.Context, vmID string, opts vp.SnapshotOptions) (*vp.Task, error) {
+	q.calls = append(q.calls, opts)
+	if opts.Quiesce {
+		return nil, fmt.Errorf("%w: a quiesced snapshot is not available for this guest", vp.ErrUnsupported)
+	}
+	if q.failPlain {
+		return nil, vp.ErrConflict
+	}
+	return q.Provider.Snapshot(ctx, vmID, opts)
+}
+
+// readManifest returns the manifest uploaded for rec.
+func readManifest(t *testing.T, ms *memStore, rec *Record) manifest {
+	t.Helper()
+	rc, err := ms.GetObject(context.Background(), rec.KeyPrefix+manifestKey)
+	if err != nil {
+		t.Fatalf("manifest: %v", err)
+	}
+	defer rc.Close()
+	var m manifest
+	if err := json.NewDecoder(rc).Decode(&m); err != nil {
+		t.Fatalf("decode manifest: %v", err)
+	}
+	return m
+}
+
+// TestBackupQuiesceFallback: a refused quiesced snapshot falls back to a plain
+// one and the backup says it is crash-consistent; it never claims a quiescing
+// that did not happen. With no snapshot at all the backup still runs and says so.
+func TestBackupQuiesceFallback(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("quiesced snapshot accepted", func(t *testing.T) {
+		e, p, ms, _ := newEngine(t)
+		if !p.Capabilities().Has(vp.CapGuestAgent) {
+			t.Skip("sim provider does not advertise the guest agent")
+		}
+		rec, err := e.BackupNow(ctx, BackupRequest{ProviderID: "sim-1", VMID: firstVMID(t, p), BackendID: "be-1"})
+		if err != nil || rec.Consistency != ConsistencyApplication || rec.ConsistencyNote != "" {
+			t.Fatalf("rec = %+v, %v; want application-consistent", rec, err)
+		}
+		if m := readManifest(t, ms, rec); m.Consistency != ConsistencyApplication {
+			t.Errorf("manifest consistency = %q", m.Consistency)
+		}
+	})
+
+	newRefusing := func(t *testing.T, failPlain bool) (*Engine, *quiesceRefusingProvider, *memStore) {
+		p := &quiesceRefusingProvider{Provider: sim.New("sim-1"), failPlain: failPlain}
+		if !p.Capabilities().Has(vp.CapGuestAgent) || !p.Capabilities().Has(vp.CapSnapshot) {
+			t.Skip("sim provider does not advertise guest agent + snapshot")
+		}
+		ms := newMemStore()
+		return New(&singleReg{id: "sim-1", p: p}, fixedBackends{store: ms}, newMemRecorder(), migrate.PassthroughConverter{}, nil), p, ms
+	}
+
+	t.Run("quiesce refused -> plain snapshot, crash-consistent", func(t *testing.T) {
+		e, p, ms := newRefusing(t, false)
+		vmID := firstVMID(t, p.Provider)
+		rec, err := e.BackupNow(ctx, BackupRequest{ProviderID: "sim-1", VMID: vmID, BackendID: "be-1"})
+		if err != nil || rec.Status != "completed" {
+			t.Fatalf("BackupNow = %+v, %v", rec, err)
+		}
+		if len(p.calls) != 2 || !p.calls[0].Quiesce || p.calls[1].Quiesce || p.calls[0].Name != p.calls[1].Name {
+			t.Fatalf("snapshot calls = %+v; want a quiesced attempt then a plain one with the same name", p.calls)
+		}
+		if rec.Consistency != ConsistencyCrash || !strings.Contains(rec.ConsistencyNote, "quiesced snapshot refused") {
+			t.Errorf("record consistency = %q (%q); want crash + the refusal", rec.Consistency, rec.ConsistencyNote)
+		}
+		m := readManifest(t, ms, rec)
+		if m.Consistency != ConsistencyCrash || !strings.Contains(m.ConsistencyNote, "not available for this guest") {
+			t.Errorf("manifest consistency = %q (%q)", m.Consistency, m.ConsistencyNote)
+		}
+		// the fallback snapshot is dropped like any backup snapshot
+		if snaps, _ := p.ListSnapshots(ctx, vmID); len(snaps) != 0 {
+			for _, s := range snaps {
+				if s.Name == p.calls[1].Name {
+					t.Errorf("backup snapshot %q was left behind", s.Name)
+				}
+			}
+		}
+	})
+
+	t.Run("no snapshot at all -> recorded as none", func(t *testing.T) {
+		e, p, ms := newRefusing(t, true)
+		rec, err := e.BackupNow(ctx, BackupRequest{ProviderID: "sim-1", VMID: firstVMID(t, p.Provider), BackendID: "be-1"})
+		if err != nil || rec.Status != "completed" {
+			t.Fatalf("BackupNow = %+v, %v", rec, err)
+		}
+		if rec.Consistency != ConsistencyNone || !strings.Contains(rec.ConsistencyNote, "without a consistency point") {
+			t.Errorf("record consistency = %q (%q); want none", rec.Consistency, rec.ConsistencyNote)
+		}
+		if m := readManifest(t, ms, rec); m.Consistency != ConsistencyNone {
+			t.Errorf("manifest consistency = %q", m.Consistency)
+		}
+	})
 }

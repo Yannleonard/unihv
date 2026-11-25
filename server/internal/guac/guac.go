@@ -17,6 +17,7 @@ package guac
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"net"
 	"strconv"
@@ -46,10 +47,39 @@ type Conn struct {
 	br  *bufio.Reader
 }
 
+// ErrUnreachable marks a failure to open the TCP connection to guacd (daemon
+// not running, wrong address, unresolvable host name) — as opposed to a
+// handshake failure once connected. Test with errors.Is.
+var ErrUnreachable = errors.New("guac: guacd unreachable")
+
+// Default timeouts of Dial.
+const (
+	DefaultConnectTimeout   = 10 * time.Second
+	DefaultHandshakeTimeout = 15 * time.Second
+)
+
 // Dial connects to guacd and performs the full handshake for p, returning a Conn
 // whose Read/Write tunnel the instruction stream. guacdAddr is host:port (e.g.
 // "guacd:4822"). On any handshake error the socket is closed.
 func Dial(guacdAddr string, p Params) (*Conn, error) {
+	return DialTimeout(guacdAddr, p, DefaultConnectTimeout)
+}
+
+// Probe reports whether a TCP connection to guacd can be opened within timeout
+// (nil) or why not (an error wrapping ErrUnreachable). It sends nothing.
+func Probe(guacdAddr string, timeout time.Duration) error {
+	tcp, err := net.DialTimeout("tcp", guacdAddr, timeout)
+	if err != nil {
+		return fmt.Errorf("%w: dial %s: %v", ErrUnreachable, guacdAddr, err)
+	}
+	return tcp.Close()
+}
+
+// DialTimeout is Dial with an explicit TCP connect timeout. A connect failure
+// wraps ErrUnreachable. The handshake is bounded by DefaultHandshakeTimeout (a
+// guacd that accepts but never answers must not hang the caller); the deadline
+// is cleared before the Conn is returned for tunnelling.
+func DialTimeout(guacdAddr string, p Params, connectTimeout time.Duration) (*Conn, error) {
 	if p.Width == 0 {
 		p.Width = 1024
 	}
@@ -59,15 +89,17 @@ func Dial(guacdAddr string, p Params) (*Conn, error) {
 	if p.DPI == 0 {
 		p.DPI = 96
 	}
-	tcp, err := net.DialTimeout("tcp", guacdAddr, 10*time.Second)
+	tcp, err := net.DialTimeout("tcp", guacdAddr, connectTimeout)
 	if err != nil {
-		return nil, fmt.Errorf("guac: dial guacd %s: %w", guacdAddr, err)
+		return nil, fmt.Errorf("%w: dial %s: %v", ErrUnreachable, guacdAddr, err)
 	}
 	c := &Conn{tcp: tcp, br: bufio.NewReader(tcp)}
+	_ = tcp.SetDeadline(time.Now().Add(DefaultHandshakeTimeout))
 	if err := c.handshake(p); err != nil {
 		_ = tcp.Close()
 		return nil, err
 	}
+	_ = tcp.SetDeadline(time.Time{})
 	return c, nil
 }
 

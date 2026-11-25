@@ -2,8 +2,9 @@
 //
 // Hypervisor connections admin: register a REAL hypervisor (KVM/libvirt, Hyper-V,
 // VMware/ESXi, Xen) so UniHV connects to it and exposes its VMs as a live
-// provider. List connections, add one (with a live "Test" probe before saving),
-// and delete (which deregisters the live provider). Secrets are sealed
+// provider. List connections (with the reason when one is in error), add one
+// (with a live "Test" probe before saving), reconnect a failed one, and delete
+// (which deregisters the live provider). Secrets are sealed
 // server-side and NEVER rendered — the API only reports whether one is stored
 // (hasSecret); the UI shows a "•••• set" pill.
 //
@@ -25,6 +26,7 @@ import { TextField, SelectField } from "../components/Field";
 import { StatusDot } from "../components/StatusDot";
 import { IconVM, IconPlus, IconTrash, IconRefresh } from "../components/icons";
 import { toast, toastError } from "../lib/toast";
+import { describeError, errorLine } from "../lib/vmNames";
 import { timeAgo } from "../lib/format";
 import type { HvConn, HvConnInput, HvConnKind, HvConnStatus } from "../lib/types";
 
@@ -90,7 +92,37 @@ export function HypervisorConnections() {
   const [createOpen, setCreateOpen] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<HvConn | null>(null);
 
-  const invalidate = () => queryClient.invalidateQueries({ queryKey: ["hvConnections"] });
+  // A connection change also changes the provider list, their names and the
+  // inventory, so refresh those too.
+  const invalidate = () => {
+    queryClient.invalidateQueries({ queryKey: ["hvConnections"] });
+    queryClient.invalidateQueries({ queryKey: ["vmProviders"] });
+    queryClient.invalidateQueries({ queryKey: ["inventory"] });
+  };
+
+  // Reconnect (re-dial) one connection. The endpoint answers 200 with the refreshed
+  // view whether or not the hypervisor could be reached, so the outcome is read
+  // from `status` — an "error" status is reported as a failure, never a success.
+  const [reconnectingId, setReconnectingId] = useState<string | null>(null);
+  const reconnect = async (c: HvConn) => {
+    setReconnectingId(c.id);
+    try {
+      const fresh = await api.vmConnectionReconnect(c.id);
+      queryClient.setQueryData<HvConn[]>(["hvConnections"], (cur) =>
+        cur ? cur.map((x) => (x.id === fresh.id ? fresh : x)) : cur,
+      );
+      if (fresh.status === "connected") {
+        toast.success("Reconnected", fresh.name);
+      } else {
+        toast.error(`Could not reconnect to ${fresh.name}`, fresh.lastError || `Status: ${fresh.status}`);
+      }
+      invalidate();
+    } catch (err) {
+      toastError(`Reconnect to ${c.name} failed`, err);
+    } finally {
+      setReconnectingId(null);
+    }
+  };
 
   const connections = connectionsQ.data ?? EMPTY;
 
@@ -132,14 +164,33 @@ export function HypervisorConnections() {
       cell: (c) => {
         const s = STATUS[c.status] ?? STATUS.pending;
         return (
-          <span
-            className="pill"
-            style={{ background: "transparent", color: s.color, borderColor: "transparent" }}
-            title={c.lastError || s.label}
-          >
-            <StatusDot color={s.color} pulse={c.status === "connected"} />
-            {s.label}
-          </span>
+          <div className="col" style={{ gap: 2, maxWidth: 360 }}>
+            <span
+              className="pill"
+              style={{ background: "transparent", color: s.color, borderColor: "transparent", alignSelf: "flex-start" }}
+            >
+              <StatusDot color={s.color} pulse={c.status === "connected"} />
+              {c.enabled ? s.label : `${s.label} (disabled)`}
+            </span>
+            {c.status === "error" ? (
+              <span className="text-xs" style={{ color: "var(--danger)", overflowWrap: "anywhere" }} role="alert">
+                {c.lastError || "The hypervisor reported no error detail."}
+              </span>
+            ) : null}
+            {c.enabled && c.status === "error" ? (
+              <span className="text-xs muted">
+                {c.registered
+                  ? "Still registered: its last known VMs remain listed while UniHV retries."
+                  : "Not registered: its VMs are not listed until it reconnects."}
+              </span>
+            ) : null}
+            {c.enabled && c.status === "pending" ? (
+              <span className="text-xs muted">Connection attempt in progress…</span>
+            ) : null}
+            {c.status !== "connected" && c.lastSeenAt ? (
+              <span className="text-xs muted">Last reachable {timeAgo(c.lastSeenAt)}</span>
+            ) : null}
+          </div>
         );
       },
     },
@@ -166,14 +217,33 @@ export function HypervisorConnections() {
       key: "actions",
       header: "",
       align: "right",
-      width: "70px",
+      width: "110px",
       cell: (c) => (
         <div className="dt-actions">
           <ActionButton
             size="sm"
             variant="ghost"
             iconOnly
-            disabled={!canWrite}
+            loading={reconnectingId === c.id}
+            disabled={!canWrite || reconnectingId !== null}
+            tooltip={
+              !canWrite
+                ? "Requires vm.create"
+                : c.status === "connected"
+                  ? "Reconnect (re-dial this hypervisor)"
+                  : "Reconnect — retry this connection"
+            }
+            aria-label={`Reconnect ${c.name}`}
+            onClick={() => reconnect(c)}
+            style={canWrite && c.status === "error" ? { color: "var(--warning)" } : undefined}
+          >
+            <IconRefresh size={15} />
+          </ActionButton>
+          <ActionButton
+            size="sm"
+            variant="ghost"
+            iconOnly
+            disabled={!canWrite || reconnectingId === c.id}
             tooltip={canWrite ? "Delete connection" : "Requires vm.create"}
             aria-label="Delete connection"
             onClick={() => setDeleteTarget(c)}
@@ -209,9 +279,18 @@ export function HypervisorConnections() {
         }
       />
 
+      {connectionsQ.isError ? (
+        <div className="banner danger" role="alert">
+          <span>
+            Could not load the connections: {errorLine(connectionsQ.error)}
+            {connectionsQ.data ? " — showing the last successful list." : ""}
+          </span>
+        </div>
+      ) : null}
+
       {connectionsQ.isLoading ? (
         <LoadingFill label="Loading connections…" />
-      ) : (
+      ) : connectionsQ.isError && !connectionsQ.data ? null : (
         <DataTable
           columns={columns}
           rows={connections}
@@ -269,6 +348,7 @@ function ConnectionModal({ onClose, onDone }: { onClose: () => void; onDone: () 
   const [busy, setBusy] = useState(false);
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<TestState>(null);
+  const [saveError, setSaveError] = useState<string | null>(null);
 
   const creds = needsCreds(kind);
   // hyperv targets a computer name and may be blank (local); every other kind
@@ -309,7 +389,7 @@ function ConnectionModal({ onClose, onDone }: { onClose: () => void; onDone: () 
     } catch (err) {
       // A failed test comes back as a 422 with error.message; surface it inline
       // rather than as a toast so the operator can fix the form in place.
-      setTestResult({ ok: false, message: err instanceof Error ? err.message : String(err) });
+      setTestResult({ ok: false, message: errorLine(err) });
     } finally {
       setTesting(false);
     }
@@ -318,13 +398,22 @@ function ConnectionModal({ onClose, onDone }: { onClose: () => void; onDone: () 
   const submit = async () => {
     if (!valid) return;
     setBusy(true);
+    setSaveError(null);
     try {
       const created = await api.vmConnectionCreate(buildBody(true));
-      toast.success("Connection added", created.name);
+      // The row is saved even when the first dial fails: say so instead of
+      // announcing a plain success.
+      if (created.status === "error") {
+        toast.warning(`${created.name} was saved but could not connect`, created.lastError || undefined);
+      } else {
+        toast.success("Connection added", created.name);
+      }
       onDone();
       onClose();
     } catch (err) {
-      toastError("Create failed", err);
+      const e = describeError(err);
+      setSaveError(errorLine(err));
+      toast.error("Create failed", e.message);
     } finally {
       setBusy(false);
     }
@@ -341,10 +430,10 @@ function ConnectionModal({ onClose, onDone }: { onClose: () => void; onDone: () 
           <button className="btn" onClick={onClose} disabled={busy}>
             Cancel
           </button>
-          <ActionButton variant="ghost" loading={testing} disabled={!valid || busy} onClick={runTest}>
+          <ActionButton variant="ghost" loading={testing} disabled={!valid || busy || testing} onClick={runTest}>
             Test
           </ActionButton>
-          <ActionButton variant="primary" loading={busy} disabled={!valid} onClick={submit}>
+          <ActionButton variant="primary" loading={busy} disabled={!valid || busy || testing} onClick={submit}>
             Save
           </ActionButton>
         </>
@@ -432,9 +521,15 @@ function ConnectionModal({ onClose, onDone }: { onClose: () => void; onDone: () 
             </div>
           ) : (
             <div className="banner danger" role="alert" style={{ fontSize: "0.85em" }}>
-              {testResult.message}
+              <span>Connection test failed: {testResult.message}</span>
             </div>
           )
+        ) : null}
+
+        {saveError ? (
+          <div className="banner danger" role="alert" style={{ fontSize: "0.85em" }}>
+            <span>The connection was not saved: {saveError}</span>
+          </div>
         ) : null}
       </div>
     </Modal>

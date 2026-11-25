@@ -13,11 +13,11 @@ const LABEL: Record<WorkloadState, string> = {
 
 const TINT: Record<WorkloadState, { bg: string; fg: string }> = {
   running: { bg: "var(--success-bg)", fg: "var(--state-running)" },
-  stopped: { bg: "rgba(110,138,166,0.16)", fg: "var(--state-stopped)" },
+  stopped: { bg: "var(--neutral-bg)", fg: "var(--text-secondary)" },
   paused: { bg: "var(--warning-bg)", fg: "var(--state-paused)" },
-  restarting: { bg: "rgba(36,150,237,0.16)", fg: "var(--state-restarting)" },
-  pending: { bg: "rgba(142,124,195,0.18)", fg: "var(--state-pending)" },
-  unknown: { bg: "rgba(110,138,166,0.16)", fg: "var(--state-unknown)" },
+  restarting: { bg: "var(--accent-soft)", fg: "var(--accent-text)" },
+  pending: { bg: "var(--pending-bg)", fg: "var(--state-pending)" },
+  unknown: { bg: "var(--neutral-bg)", fg: "var(--text-secondary)" },
 };
 
 interface Props {
@@ -35,7 +35,7 @@ export function StateBadge({ state, raw }: Props) {
       style={{ background: tint.bg, color: tint.fg, borderColor: "transparent" }}
       title={raw || LABEL[state]}
     >
-      <StatusDot state={state} pulse={state === "running"} />
+      <StatusDot state={state} pulse={state === "restarting"} />
       {LABEL[state] ?? state}
     </span>
   );

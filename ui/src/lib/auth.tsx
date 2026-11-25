@@ -87,15 +87,20 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const applySession = useCallback(
     (me: Partial<MeResponse> & { csrfToken: string }) => {
       setCsrfToken(me.csrfToken);
-      if (me.user && me.amr) {
-        setState({
+      // A login answered "requiresTotp" carries no user: only the CSRF token is
+      // kept here and the caller re-reads /auth/me (allowed at amr=pwd).
+      const { user, amr } = me;
+      if (user && amr) {
+        setState((prev) => ({
           status: "authenticated",
-          user: me.user,
-          amr: me.amr,
+          user,
+          amr,
           permissions: me.permissions ?? [],
-          roles: me.roles ?? [],
-          needsTotp: me.amr === "pwd" && !!me.user.totpEnabled,
-        });
+          // /auth/totp/verify sends no role bindings: keep the ones already
+          // loaded for this same user rather than blanking them.
+          roles: me.roles ?? (prev.user?.id === user.id ? prev.roles : []),
+          needsTotp: amr === "pwd" && !!user.totpEnabled,
+        }));
       }
     },
     [],

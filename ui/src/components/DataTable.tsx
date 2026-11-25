@@ -148,12 +148,34 @@ export function DataTable<T>({
             {columns.map((c) => (
               <th
                 key={c.key}
-                className={clsx(c.sortValue && "sortable")}
+                scope="col"
+                className={clsx(c.sortValue && "sortable", sortKey === c.key && "sorted")}
                 style={{ width: c.width, textAlign: c.align ?? "left" }}
+                aria-sort={
+                  c.sortValue
+                    ? sortKey === c.key
+                      ? sortDir === "asc"
+                        ? "ascending"
+                        : "descending"
+                      : "none"
+                    : undefined
+                }
                 onClick={() => c.sortValue && toggleSort(c.key)}
               >
-                {c.header}
-                {sortKey === c.key && <span className="sort-ind">{sortDir === "asc" ? "▲" : "▼"}</span>}
+                {c.sortValue ? (
+                  // The <th> keeps the mouse target; the button makes sorting
+                  // reachable from the keyboard (its click bubbles to the <th>).
+                  <button type="button" className="dt-sort">
+                    {c.header}
+                    {sortKey === c.key && (
+                      <span className="sort-ind" aria-hidden>
+                        {sortDir === "asc" ? "▲" : "▼"}
+                      </span>
+                    )}
+                  </button>
+                ) : (
+                  c.header
+                )}
               </th>
             ))}
           </tr>
@@ -180,6 +202,15 @@ function Row<T>({
       className={clsx(onRowClick && "clickable")}
       style={height ? { height } : undefined}
       onClick={onRowClick ? () => onRowClick(row) : undefined}
+      tabIndex={onRowClick ? 0 : undefined}
+      onKeyDown={
+        onRowClick
+          ? (e) => {
+              // Only when the row itself is focused, never a control inside it.
+              if (e.key === "Enter" && e.target === e.currentTarget) onRowClick(row);
+            }
+          : undefined
+      }
     >
       {columns.map((c) => (
         <td key={c.key} style={{ textAlign: c.align ?? "left" }}>

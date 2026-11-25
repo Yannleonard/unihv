@@ -70,7 +70,11 @@ export interface ProviderInfo {
   capabilities: Capability[];
 }
 
-export type HostStatus = "connected" | "down" | "pending";
+// "connected": the container engine answers. "not_connected": no container engine
+// has ever answered on this host — a normal state on a hypervisor-only install,
+// NOT an error (degraded:false). "down": the engine answered before and stopped
+// (degraded:true). "pending" is only ever a stored status of a non-local host.
+export type HostStatus = "connected" | "not_connected" | "down" | "pending";
 
 // EngineInfo mirrors docker.EngineInfo (server) — host capacity + inventory from
 // `docker info`. Present once the first info poll succeeds.
@@ -101,6 +105,10 @@ export interface HostSummaryEntry {
   status: HostStatus;
   providerIds: string[];
   degraded: boolean;
+  // Whether the container engine (Docker) currently answers on this host.
+  engineConnected: boolean;
+  // Human explanation when the engine is not connected (absent/"" when it is).
+  engineMessage?: string;
   engine?: EngineInfo | null;
 }
 
@@ -208,6 +216,17 @@ export interface MeResponse {
   roles: RoleRef[];
 }
 
+// POST /auth/totp/verify: the upgraded session WITHOUT role bindings (re-read
+// /auth/me for those).
+export interface TotpVerifyResponse {
+  user: SessionUser;
+  amr: Amr;
+  csrfToken: string;
+  permissions: string[];
+}
+
+// POST /auth/login. When `requiresTotp` is true the server sends only
+// {requiresTotp, amr, csrfToken}: no `user`, no `permissions`.
 export interface LoginResponse {
   user?: SessionUser;
   amr: Amr;
@@ -220,10 +239,18 @@ export interface BootstrapStatus {
   required: boolean;
 }
 
+// GET /hosts/{id}/workloads/{wid}/logs (one-shot tail). ts is RFC3339, present
+// only when timestamps were requested.
+export interface LogsResponse {
+  lines: { stream: "stdout" | "stderr"; line: string; ts?: string }[] | null;
+}
+
 export interface HealthzResponse {
   status: string;
   version: string;
   bootstrap: boolean;
+  // Not sent by the current server (only `version` is); shown when present.
+  commit?: string;
 }
 
 export interface BootstrapResponse {
@@ -273,7 +300,7 @@ export interface DockerImage {
   id: string;
   repoTags: string[];
   size: number;
-  created: string;
+  created: number; // unix seconds
   dangling: boolean;
 }
 
@@ -601,7 +628,8 @@ export interface IngressInfo {
   name: string;
   class: string;
   hosts: string[];
-  paths: string[];
+  // null when the ingress has host-only rules and no default backend.
+  paths: string[] | null;
   address: string;
   createdAt: string; // RFC3339
 }
@@ -836,7 +864,7 @@ export interface HelmRollbackRequest {
 export type AuditResult = "success" | "denied" | "error";
 
 export interface AuditEntry {
-  id: string;
+  id: number; // int64 row id
   ts: string; // RFC3339
   tsEpoch: number;
   actorId: string;
@@ -881,14 +909,24 @@ export interface UserRoleBinding {
   scopeId: string | null;
 }
 
+// A stored role binding (POST /users/{id}/roles response; store.Binding).
+export interface RoleBindingRecord {
+  id: string;
+  userId: string;
+  roleId: string;
+  scopeType: string;
+  scopeId: string;
+  createdAt: number; // unix seconds
+}
+
 export interface UserRecord {
   id: string;
   username: string;
   email?: string;
   isActive: boolean;
   totpEnabled: boolean;
-  lastLoginAt: string | null;
-  createdAt: string;
+  lastLoginAt: number | null; // unix seconds, null = never
+  createdAt: number; // unix seconds
   roles: UserRoleBinding[];
 }
 
@@ -898,7 +936,8 @@ export interface RoleRecord {
   description?: string;
   isBuiltin: boolean;
   permissions: string[];
-  createdAt: string;
+  createdAt: number; // unix seconds
+  updatedAt?: number; // unix seconds
 }
 
 /* ===================== Settings ===================== */
@@ -1075,6 +1114,9 @@ export type VMState =
   | "stopped"
   | "suspended"
   | "paused"
+  | "creating"
+  | "migrating"
+  | "error"
   | "unknown";
 
 // ----- Hypervisor connections (register/connect a live provider) -----
@@ -1098,9 +1140,13 @@ export interface HvConn {
   insecureTls: boolean;
   enabled: boolean;
   status: HvConnStatus;
+  // Whether a LIVE provider for this connection is currently registered (its VMs
+  // are served). A connection whose health check just failed is status "error"
+  // but stays registered until repeated failures.
+  registered: boolean;
   lastError?: string;
-  lastSeenAt?: string; // RFC3339
-  createdAt: string; // RFC3339
+  lastSeenAt?: number | string; // unix seconds (backend) — timeAgo() accepts both
+  createdAt: number | string; // unix seconds (backend)
 }
 
 // HvConnInput is the body for POST /vm/connections (create) and
@@ -1120,7 +1166,8 @@ export interface HvConnInput {
 // StorageBackendType selects which pluggable storage backend a row targets:
 // SAN/NAS (nfs|iscsi|smb, realized as a libvirt pool) or a cloud object store
 // (azureblob|s3, for images/ISO/backups).
-export type StorageBackendType = "nfs" | "iscsi" | "smb" | "azureblob" | "s3";
+// "local" is a plain directory on the UniHV server (a backup target).
+export type StorageBackendType = "nfs" | "iscsi" | "smb" | "azureblob" | "s3" | "local";
 
 // StorageBackendStatus reflects the last connectivity probe result.
 export type StorageBackendStatus = "pending" | "connected" | "error";
@@ -1142,8 +1189,8 @@ export interface StorageBackend {
   enabled: boolean;
   status: StorageBackendStatus;
   lastError?: string;
-  lastSeenAt?: string;
-  createdAt: string;
+  lastSeenAt?: number; // unix seconds
+  createdAt: number; // unix seconds
 }
 
 // StorageBackendInput is the body for POST /storage/backends (create) and
@@ -1188,6 +1235,9 @@ export type VMCapability =
   | "metrics"
   | "events"
   | "console"
+  // The provider streams the graphical console itself (live Xen). Either
+  // "console" or "console_stream" means a console can be opened.
+  | "console_stream"
   | "network_write"
   | "storage_write"
   | "hotplug"
@@ -1266,6 +1316,9 @@ export interface VMDetail extends VM {
 // One VM provider (hypervisor connection) + its capability list.
 export interface VMProvider {
   id: string;
+  // Display name of the hypervisor connection. May be empty/absent for built-in
+  // providers or an older backend — resolve through buildProviderNames().
+  name?: string;
   kind: string;
   capabilities: VMCapability[];
 }
@@ -1353,7 +1406,7 @@ export interface VMNetwork {
 }
 
 // VMNetworkType is the accepted set for a created virtual network.
-export type VMNetworkType = "bridge" | "nat" | "vlan" | "isolated";
+export type VMNetworkType = "bridge" | "nat" | "vlan" | "isolated" | "internal" | "private";
 
 // Body for POST /vm/providers/{pid}/networks (create a virtual network). bridge
 // is meaningful for type=bridge; vlan for type=vlan; cidr for nat/isolated.
@@ -1383,7 +1436,8 @@ export interface Volume {
 export interface VolumeCreateRequest {
   name: string;
   capacityGb: number;
-  format: string;
+  // Omitted where the hypervisor decides the format itself (Xen).
+  format?: string;
 }
 
 // A graphical console endpoint for a VM (GET .../console). For vnc/spice the
@@ -1413,14 +1467,31 @@ export interface VMMetricSample {
 }
 
 // Response of GET /vm/providers/{pid}/vms/{vmId}/metrics.
+// Always 200: available:false (+ unavailableReason, no samples) means the
+// hypervisor cannot report metrics for this VM right now (not an error).
 export interface VMMetricsResponse {
   entityId: string;
   samples: VMMetricSample[];
+  available: boolean;
+  unavailableReason?: string;
+}
+
+// A list read that the provider may not be able to answer: the server then
+// replies 200 [] with the `X-UniHV-Unavailable: <reason>` response header.
+export interface Listing<T> {
+  items: T[];
+  // Set when the provider cannot serve this list (show it instead of "empty").
+  unavailableReason?: string;
 }
 
 // A long-running hypervisor task returned by power/lifecycle mutations.
 export interface VMTask {
   id: string;
+  kind?: string;
+  providerId?: string;
+  // Id of the object the task acted on / created (e.g. the new VM), when known.
+  entityId?: string;
+  // pending | running | succeeded | failed | cancelled
   state?: string;
   progress?: number;
   message?: string;
@@ -1503,7 +1574,7 @@ export interface ResourcePool {
   notes?: string;
   createdAt: number;
   updatedAt: number;
-  memberVmIds: string[];
+  memberVmIds: string[] | null;
   memberCount: number;
   usedVcpus: number;
   usedMemoryMb: number;
@@ -1530,11 +1601,18 @@ export interface VMDiskResizeRequest {
 // Guest-agent reported info (GET .../guest). agentConnected is false on demo /
 // agent-less VMs — the UI then shows a subtle "not connected" hint rather than
 // an error, and hostname / ipAddresses are best-effort (may be empty).
+// Always 200. available:false (+ unavailableReason) means guest information does
+// not exist for this VM right now (no guest-agent support, VM powered off…);
+// available:true with agentConnected:false is "supported, but no agent answered"
+// (`note` may say why). Field names match the server json tags verbatim.
 export interface GuestInfo {
-  hostname?: string;
-  osName?: string;
   agentConnected: boolean;
+  available: boolean;
+  unavailableReason?: string;
+  hostname?: string;
+  os?: string;
   ipAddresses?: string[];
+  note?: string;
 }
 
 // One disk in a VMSpec (wizard). capacityGb is required; format/storageId pick
@@ -1631,7 +1709,9 @@ export interface CloudInitSpec {
 }
 
 // VM power operation tokens (path segment for the power endpoint).
-export type VMPowerOp = "start" | "stop" | "reset" | "suspend" | "resume";
+// "stop" is the graceful shut down; "poweroff" is the HARD power-off (the
+// virtual power cord is pulled). A provider that lacks it answers 405/422.
+export type VMPowerOp = "start" | "stop" | "reset" | "suspend" | "resume" | "poweroff";
 
 /* ===================== Bulk operations (Lot 4B) ===================== */
 
@@ -1709,14 +1789,6 @@ export interface InventoryCounts {
   containerHosts: number;
 }
 
-// One degraded provider/host entry on the unified inventory (best-effort
-// surfaced; fields are advisory).
-export interface InventoryDegraded {
-  id: string;
-  kind?: string;
-  message?: string;
-}
-
 // Response of GET /inventory — the unified single-pane snapshot.
 export interface Inventory {
   vms: VM[];
@@ -1726,8 +1798,14 @@ export interface Inventory {
   networks: VMNetwork[];
   workloads: Workload[];
   counts: InventoryCounts;
-  degraded: InventoryDegraded[];
+  // Sources that failed a read: "hypervisor:<providerId>" / "container-host:<id>"
+  // strings. Omitted by the backend when empty (mergeInventory() normalizes it to
+  // []). Read VM provider ids through degradedProviderIds().
+  degraded?: string[];
   generatedAt: string; // RFC3339
+  // CLIENT-SIDE ONLY (set by mergeInventory): providers whose rows were carried
+  // over from the previous snapshot because this one could not read them.
+  staleProviders?: string[];
 }
 
 /* ===================== FinOps (unified cost & rightsizing) ===================== */
@@ -1791,7 +1869,7 @@ export interface FinOpsSummary {
   byHypervisor: GroupCost[];
   byCluster: GroupCost[];
   byHost: GroupCost[];
-  topSpenders: EntityCost[];
+  topSpenders: EntityCost[] | null; // null when nothing is priced
   potentialMonthlySavings: number;
   recommendations: number;
 }
@@ -1857,7 +1935,7 @@ export interface Insight {
 
 // Response of GET /insights.
 export interface InsightsFeed {
-  insights: Insight[];
+  insights: Insight[] | null; // null (not []) when the scan found nothing
   counts: Record<InsightSeverity, number>;
   generatedAt: string; // RFC3339
 }
@@ -1915,6 +1993,8 @@ export interface AlarmInstance {
   value: number;
   stateRaw?: string;
   raisedAt: string; // RFC3339
+  // Always sent; the zero time ("0001-01-01T00:00:00Z") means "never" — test
+  // with isRealTime() before rendering.
   clearedAt?: string;
   lastNotifiedAt?: string;
 }
@@ -1972,7 +2052,8 @@ export interface V2VRequest {
 // describe the disk-format conversion that will happen.
 export interface V2VPreflightResult {
   ok: boolean;
-  issues: string[];
+  // null (not []) when the preflight passed.
+  issues: string[] | null;
   sourceFormat: string;
   targetFormat: string;
   sourceKind: string;
@@ -1987,10 +2068,9 @@ export interface V2VMigrateResponse {
 // V2V job phases (lower-case, as the backend reports them). Open union for
 // forward-compat.
 export type V2VPhase =
-  | "queued"
+  | "preflight"
   | "export"
   | "convert"
-  | "transfer"
   | "import"
   | "finalize"
   | "done"
@@ -2003,9 +2083,8 @@ export interface V2VProgress {
   phase: V2VPhase;
   percent: number;
   message?: string;
-  sourceProviderId?: string;
+  // The server does not report the source/target PROVIDER of a job.
   sourceVmId?: string;
-  targetProviderId?: string;
   targetVmId?: string;
   error?: string;
   startedAt?: string; // RFC3339
@@ -2032,7 +2111,9 @@ export interface ReplicationCycle {
 // The engine's live, observable DR state for a policy.
 export interface ReplicationState {
   status: ReplicationStatus;
-  lastSyncAt?: string; // RFC3339 (zero-value omitted)
+  // RFC3339. Never omitted: a never-synced policy carries the zero time
+  // "0001-01-01T00:00:00Z" — test it with isRealTime().
+  lastSyncAt?: string;
   lastDurationMs: number;
   bytesTransferred: number; // cumulative
   replicaVmId?: string;
@@ -2103,6 +2184,12 @@ export interface VMBackup {
   status: "pending" | "completed" | "error" | (string & {});
   error?: string;
   createdAt: number;
+  // Consistency point of the run: "application" (guest-quiesced snapshot) |
+  // "crash" (plain snapshot) | "none" (no snapshot; disks exported live), with the
+  // server's note when it is weaker than asked. Only present on the answer of
+  // POST /vm-backups/run (it is not stored with the backup row).
+  consistency?: string;
+  consistencyNote?: string;
 }
 
 // Body for POST /vm-backups/run ("Back up now").
@@ -2252,7 +2339,25 @@ export interface TemplateEnvVar {
 }
 
 // TemplateSource marks where a marketplace template comes from.
-export type TemplateSource = "builtin" | "custom";
+// GET /templates only ever returns "builtin" | "custom"; "remote:<catalog name>"
+// is the tag of a template read from GET /catalogs/{id}/templates.
+export type TemplateSource = "builtin" | "custom" | `remote:${string}`;
+
+// RemoteTemplate is one entry of GET /catalogs/{id}/templates (the server's
+// marketplaceTemplate). It is NOT the GET /templates shape: there is no `id`,
+// the logo is in `logoUrl`, and `source` is always "remote:<catalog name>".
+export interface RemoteTemplate {
+  name: string;
+  slug: string;
+  category: string;
+  image: string;
+  description: string;
+  ports: number[] | null;
+  env: TemplateEnvVar[] | null;
+  volumes: string[] | null;
+  logoUrl: string;
+  source: string;
+}
 
 // Template is a unified marketplace catalog entry from GET /templates. Built-in
 // entries have an empty `id` and carry their UI logo path in `logo`; custom

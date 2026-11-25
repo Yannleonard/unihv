@@ -2,6 +2,7 @@ package api
 
 import (
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -53,7 +54,29 @@ func (s *Server) V2VStart(w http.ResponseWriter, r *http.Request) {
 		authz.WriteError(w, r, err)
 		return
 	}
-	id := s.migEng.Start(body.toRequest())
+	req := body.toRequest()
+	if req.SourceProviderID == "" || req.SourceVMID == "" || req.TargetProviderID == "" {
+		authz.WriteError(w, r, authz.Errorf(authz.ErrValidation, "sourceProviderId, sourceVmId and targetProviderId are required."))
+		return
+	}
+	// Validate BEFORE creating a job: an unknown provider/VM or a blocking
+	// pre-flight issue is a 422 carrying the issues, not a job that is created
+	// and fails a second later.
+	ctx, cancel := contextWithTimeout(r, 15*time.Second)
+	defer cancel()
+	pf, err := s.migEng.Preflight(ctx, req)
+	if err != nil {
+		authz.WriteError(w, r, authz.Errorf(authz.ErrValidation, err.Error()))
+		return
+	}
+	if !pf.OK {
+		authz.AddAuditDetail(r, "preflightIssues", pf.Issues)
+		authz.WriteError(w, r, authz.WithExtra(
+			authz.Errorf(authz.ErrValidation, "Pre-flight failed: "+strings.Join(pf.Issues, "; ")),
+			map[string]any{"issues": pf.Issues, "preflight": pf}))
+		return
+	}
+	id := s.migEng.Start(req)
 	created(w, map[string]string{"id": id})
 }
 

@@ -20,7 +20,9 @@
 
 import { useMemo, useState, type ReactNode } from "react";
 import { useNavigate, useLocation } from "react-router-dom";
-import { useInventory, useVMProviders } from "../lib/hooks";
+import { useHvConnections, useInventory, useVMProviders } from "../lib/hooks";
+import { useAuth } from "../lib/auth";
+import { buildObjectNames, buildProviderNames, degradedProviderIds, kindLabel } from "../lib/vmNames";
 import { StatusDot } from "./StatusDot";
 import { Spinner } from "./Spinner";
 import {
@@ -51,6 +53,9 @@ const VM_DOT: Record<VMState, string> = {
   stopped: "var(--state-stopped)",
   suspended: "var(--state-pending)",
   paused: "var(--state-paused)",
+  creating: "var(--state-pending)",
+  migrating: "var(--state-restarting)",
+  error: "var(--danger)",
   unknown: "var(--state-unknown)",
 };
 const WK_DOT: Record<WorkloadState, string> = {
@@ -85,15 +90,14 @@ interface TreeNode {
   onToggle?: () => void;
 }
 
-function cap(s: string): string {
-  return s ? s.charAt(0).toUpperCase() + s.slice(1) : s;
-}
-
 export function InventoryTree() {
   const navigate = useNavigate();
   const location = useLocation();
   const inventoryQ = useInventory();
   const providersQ = useVMProviders();
+  // Connection names label the provider nodes (the provider id is a UUID).
+  const { can } = useAuth();
+  const connsQ = useHvConnections({ refetchInterval: false, staleTime: 60_000, enabled: can("vm.read") });
 
   const [filter, setFilter] = useState("");
   // Expanded state persists across navigations (localStorage), so the tree keeps
@@ -156,8 +160,9 @@ export function InventoryTree() {
     for (const v of vms) if (!providerKind.has(v.providerId)) providerKind.set(v.providerId, v.kind);
 
     // Degraded providers (alarm badge source) — best-effort from inventory.degraded.
-    const degraded = new Set<string>();
-    for (const d of inv.degraded ?? []) degraded.add(d.id);
+    const degraded = new Set<string>(degradedProviderIds(inv));
+    const provNames = buildProviderNames(providersQ.data, connsQ.data, providerKind);
+    const objNames = buildObjectNames({ hosts, clusters });
 
     const out: TreeNode[] = [];
 
@@ -175,17 +180,19 @@ export function InventoryTree() {
     });
 
     if (hvOpen) {
-      for (const pid of Array.from(providerIds).sort()) {
+      const sortedProviders = Array.from(providerIds).sort((a, b) => provNames.name(a).localeCompare(provNames.name(b)));
+      for (const pid of sortedProviders) {
         const pVms = vms.filter((v) => v.providerId === pid);
         const pHosts = hosts.filter((h) => h.providerId === pid);
         const pClusters = clusters.filter((c) => c.providerId === pid);
         const pKey = `prov:${pid}`;
         const pOpen = isOpen(pKey, false);
         const kind = providerKind.get(pid);
+        const pName = provNames.name(pid);
 
         // A provider passes the filter if it (or any descendant) matches.
         const providerMatches =
-          match(pid) ||
+          match(pName) ||
           match(kind) ||
           pVms.some((v) => match(v.name)) ||
           pHosts.some((h) => match(h.name)) ||
@@ -194,8 +201,8 @@ export function InventoryTree() {
 
         out.push({
           key: pKey,
-          label: pid,
-          title: kind ? `${pid} · ${cap(kind)}` : pid,
+          label: pName,
+          title: kind ? `${pName} · ${kindLabel(kind)}` : pName,
           icon: <IconShield size={16} />,
           depth: 1,
           expandable: pVms.length + pHosts.length + pClusters.length > 0,
@@ -255,8 +262,8 @@ export function InventoryTree() {
           if (!match(c.name) && !cHosts.some((h) => match(h.name)) && !cVms.some((v) => match(v.name))) continue;
           out.push({
             key: cKey,
-            label: c.name || c.id,
-            title: c.name || c.id,
+            label: objNames.cluster(pid, c.id),
+            title: objNames.cluster(pid, c.id),
             icon: <IconNetworks size={16} />,
             depth: 2,
             expandable: cHosts.length + cVms.length > 0,
@@ -342,7 +349,7 @@ export function InventoryTree() {
 
     return out;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [inv, providersQ.data, expanded, filter]);
+  }, [inv, providersQ.data, connsQ.data, expanded, filter]);
 
   return (
     <aside className="invtree" aria-label="Inventory">

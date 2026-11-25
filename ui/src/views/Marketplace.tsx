@@ -8,16 +8,27 @@
 // Custom templates (source:"custom") are operator-authored and editable/removable
 // by admins holding marketplace.template.* — built-ins are read-only. Deploy is
 // gated by docker.container.create (host-scoped).
+//
+// Remote catalogs: GET /templates does NOT include them. For users who may read
+// catalogs (marketplace.catalog.read), the templates of every ENABLED catalog
+// are read from GET /catalogs/{id}/templates and shown alongside, tagged with
+// the catalog name. They are read-only and deploy with their image inline (the
+// server cannot resolve a remote slug) — see DeployTemplateModal.
+//
+// This page is not behind the container-engine route gate: the catalog stays
+// browsable without an engine, and only Deploy is disabled.
 
 import { useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
-import { useQueryClient } from "@tanstack/react-query";
+import { useQueries, useQueryClient } from "@tanstack/react-query";
 import { api } from "../lib/api";
 import { useAuth } from "../lib/auth";
-import { useTemplates, useCapabilityLookup } from "../lib/hooks";
+import { useTemplates, useCatalogs, useCapabilityLookup, useContainerEngine, qk } from "../lib/hooks";
+import { engineSentence, isRemoteTemplate, remoteCatalogName, remoteToTemplate } from "../lib/containers";
 import { useSelectedHost } from "../lib/hostStore";
 import { PageHeader } from "../components/PageHeader";
 import { LoadingFill } from "../components/Spinner";
+import { QueryError } from "../components/QueryError";
 import { EmptyState } from "../components/EmptyState";
 import { ActionButton } from "../components/ActionButton";
 import { CapabilityGate } from "../components/CapabilityGate";
@@ -59,16 +70,48 @@ export function Marketplace() {
   // Deploy needs the provider's create capability AND the permission. The docker
   // provider exposes lifecycle caps; "start" is the closest proxy for "can run
   // containers" (there is no dedicated "create" capability token in V1).
-  const canDeploy = !!caps && caps.includes("start") && can("docker.container.create");
-  const deployReason = !caps?.includes("start")
-    ? "This provider cannot create containers"
-    : "Requires docker.container.create";
+  // Deploy also needs a connected engine on the selected host. While the host
+  // list is still loading nothing is disabled on its account.
+  const engine = useContainerEngine(hostId);
+  const engineOff = !engine.isLoading && !engine.state.connected;
+  const canDeploy = !engineOff && !!caps && caps.includes("start") && can("docker.container.create");
+  const deployReason = engineOff
+    ? engineSentence(engine.state.message)
+    : !caps?.includes("start")
+      ? "This provider cannot create containers"
+      : "Requires docker.container.create";
 
   const canCreate = can("marketplace.template.create");
   const canUpdate = can("marketplace.template.update");
   const canDelete = can("marketplace.template.delete");
 
-  const templates = query.data ?? EMPTY;
+  // Remote catalogs (see the header note). Reading one makes the server fetch
+  // the catalog URL, so results are kept for a few minutes and not retried.
+  const canReadCatalogs = can("marketplace.catalog.read");
+  const catalogsQ = useCatalogs({ enabled: canReadCatalogs });
+  const enabledCatalogs = useMemo(() => (catalogsQ.data ?? []).filter((c) => c.enabled), [catalogsQ.data]);
+  const remoteQs = useQueries({
+    queries: enabledCatalogs.map((c) => ({
+      queryKey: [...qk.catalogs, c.id, "templates"] as const,
+      queryFn: () => api.catalogTemplates(c.id),
+      staleTime: 5 * 60_000,
+      retry: false,
+    })),
+  });
+  const remoteStamp = remoteQs.map((q) => q.dataUpdatedAt).join(",");
+  const remoteTemplates = useMemo(
+    () => remoteQs.flatMap((q) => (q.data ?? []).map(remoteToTemplate)),
+    // remoteQs is a new array every render; its content only changes with remoteStamp.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [remoteStamp],
+  );
+  const remoteLoading = remoteQs.some((q) => q.isLoading);
+
+  const localTemplates = query.data ?? EMPTY;
+  const templates = useMemo(
+    () => (remoteTemplates.length ? [...localTemplates, ...remoteTemplates] : localTemplates),
+    [localTemplates, remoteTemplates],
+  );
 
   const categories = useMemo(() => {
     const counts = new Map<string, number>();
@@ -93,6 +136,13 @@ export function Marketplace() {
   }, [templates, search, category]);
 
   const invalidate = () => queryClient.invalidateQueries({ queryKey: ["templates"] });
+  const refreshAll = () => {
+    void query.refetch();
+    if (canReadCatalogs) {
+      void catalogsQ.refetch();
+      for (const q of remoteQs) void q.refetch();
+    }
+  };
 
   return (
     <div className="page">
@@ -110,12 +160,35 @@ export function Marketplace() {
               <IconPlus size={15} />
               Add template
             </ActionButton>
-            <ActionButton variant="ghost" iconOnly tooltip="Refresh" aria-label="Refresh" onClick={() => query.refetch()}>
+            <ActionButton variant="ghost" iconOnly tooltip="Refresh" aria-label="Refresh" onClick={refreshAll}>
               <IconRefresh size={16} />
             </ActionButton>
           </div>
         }
       />
+
+      {engineOff ? (
+        <div className="banner neutral" role="status">
+          <span>{engineSentence(engine.state.message)} Templates can be browsed, but deploying is unavailable.</span>
+        </div>
+      ) : null}
+
+      {query.isError ? (
+        <QueryError what="the templates" error={query.error} onRetry={() => query.refetch()} />
+      ) : null}
+      {canReadCatalogs && catalogsQ.isError ? (
+        <QueryError what="the remote catalogs" error={catalogsQ.error} onRetry={() => catalogsQ.refetch()} />
+      ) : null}
+      {remoteQs.map((q, i) =>
+        q.isError ? (
+          <QueryError
+            key={enabledCatalogs[i]?.id ?? i}
+            what={`the templates of the remote catalog "${enabledCatalogs[i]?.name ?? ""}"`}
+            error={q.error}
+            onRetry={() => q.refetch()}
+          />
+        ) : null,
+      )}
 
       {/* search + category filter pills */}
       <div className="card card-pad col" style={{ gap: "var(--sp-4)" }}>
@@ -133,6 +206,7 @@ export function Marketplace() {
           <span className="spacer" />
           <span className="text-sm muted">
             {filtered.length} of {templates.length}
+            {remoteLoading ? " · loading remote catalogs…" : ""}
           </span>
         </div>
         <div className="mkt-filters">
@@ -158,7 +232,7 @@ export function Marketplace() {
 
       {query.isLoading ? (
         <LoadingFill label="Loading templates…" />
-      ) : filtered.length === 0 ? (
+      ) : query.isError && templates.length === 0 ? null : filtered.length === 0 ? (
         <div className="card">
           <EmptyState
             icon={<IconMarketplace size={40} />}
@@ -172,9 +246,10 @@ export function Marketplace() {
         </div>
       ) : (
         <div className="mkt-grid">
-          {filtered.map((t) => (
+          {filtered.map((t, i) => (
             <TemplateCard
-              key={`${t.source}:${t.slug}:${t.id}`}
+              // Remote entries have no id and a catalog may repeat a slug.
+              key={isRemoteTemplate(t) ? `${t.source}:${t.slug}:${i}` : `${t.source}:${t.slug}:${t.id}`}
               t={t}
               canDeploy={canDeploy}
               deployReason={deployReason}
@@ -265,6 +340,10 @@ function TemplateCard({ t, canDeploy, deployReason, canEdit, canRemove, onDeploy
             {t.source === "custom" ? (
               <span className="pill" style={{ color: "var(--warm)", background: "rgba(139,94,60,0.16)" }}>
                 custom
+              </span>
+            ) : isRemoteTemplate(t) ? (
+              <span className="pill" title={`From the remote catalog "${remoteCatalogName(t.source)}"`}>
+                {remoteCatalogName(t.source)}
               </span>
             ) : null}
           </div>

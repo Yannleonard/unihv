@@ -14,7 +14,7 @@
 // (provider capability + RBAC k8s.hpa.write / k8s.namespace.write); the backend
 // re-checks. LIGHT BI theme; HPA + event rows carry status colors.
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { api } from "../lib/api";
 import { useAuth } from "../lib/auth";
@@ -31,16 +31,27 @@ import {
   useCapabilityLookup,
 } from "../lib/hooks";
 import { useSelectedHost } from "../lib/hostStore";
-import { gateK8sCluster } from "../lib/rbac";
+import { can, gateK8sCluster } from "../lib/rbac";
+import {
+  canReadTab,
+  firstReadableTab,
+  hpaCurrentCpu,
+  listPhase,
+  requireProvider,
+  rows,
+  type QueryLike,
+} from "../lib/orchestrators";
 import { PageHeader } from "../components/PageHeader";
 import { DataTable, type Column } from "../components/DataTable";
 import { LoadingFill } from "../components/Spinner";
+import { QueryError } from "../components/QueryError";
+import { EmptyState } from "../components/EmptyState";
 import { OrchestratorBadge } from "../components/OrchestratorBadge";
 import { ActionButton } from "../components/ActionButton";
 import { CapabilityGate } from "../components/CapabilityGate";
 import { ConfirmDestructiveDialog } from "../components/ConfirmDestructiveDialog";
 import { Modal } from "../components/Modal";
-import { IconKube, IconRefresh, IconPlus, IconTrash } from "../components/icons";
+import { IconKube, IconRefresh, IconPlus, IconTrash, IconLock } from "../components/icons";
 import { toast, toastError } from "../lib/toast";
 import { timeAgo, formatBytes } from "../lib/format";
 import type {
@@ -67,6 +78,62 @@ const NAMESPACED: Record<Tab, boolean> = {
   events: true,
 };
 
+const TABS: readonly Tab[] = ["hpa", "namespaces", "services", "ingresses", "configmaps", "secrets", "events"];
+
+const TAB_TITLE: Record<Tab, string> = {
+  hpa: "Autoscalers",
+  namespaces: "Namespaces",
+  services: "Services",
+  ingresses: "Ingresses",
+  configmaps: "ConfigMaps",
+  secrets: "Secrets",
+  events: "Events",
+};
+
+// Read permission behind each tab (mirrors the server router). A tab the user
+// may not read fires no query and shows a "not permitted" state.
+const TAB_READ_PERM: Record<Tab, string> = {
+  hpa: "k8s.hpa.read",
+  namespaces: "k8s.namespace.read",
+  services: "k8s.service.read",
+  ingresses: "k8s.ingress.read",
+  configmaps: "k8s.config.read",
+  secrets: "k8s.config.read",
+  events: "k8s.config.read",
+};
+
+const TAB_WHAT: Record<Tab, string> = {
+  hpa: "the autoscalers",
+  namespaces: "the namespaces",
+  services: "the services",
+  ingresses: "the ingresses",
+  configmaps: "the config maps",
+  secrets: "the secrets",
+  events: "the events",
+};
+
+// One list state at a time: loading · error · (stale banner +) the table. An
+// empty list is rendered by the table's own empty state.
+function ListBody({
+  q,
+  what,
+  children,
+}: {
+  q: QueryLike & { refetch: () => unknown };
+  what: string;
+  children: ReactNode;
+}) {
+  const phase = listPhase(q);
+  if (phase === "loading") return <LoadingFill label={`Loading ${what}…`} />;
+  if (phase === "error") return <QueryError what={what} error={q.error} onRetry={() => q.refetch()} />;
+  return (
+    <>
+      {phase === "stale" ? <QueryError what={what} error={q.error} onRetry={() => q.refetch()} /> : null}
+      {children}
+    </>
+  );
+}
+
 // Render CPU millicores as cores ("250m" -> "0.25", "1500m" -> "1.5").
 function milliToCores(milli: number): string {
   if (milli <= 0) return "0";
@@ -81,7 +148,8 @@ function eventColor(type: string): string {
   return "var(--text-secondary)";
 }
 
-function KeysCell({ keys }: { keys: string[] }) {
+function KeysCell({ keys: rawKeys }: { keys: string[] | null | undefined }) {
+  const keys = rows(rawKeys);
   if (!keys.length) return <span className="muted">—</span>;
   const shown = keys.slice(0, 4);
   const extra = keys.length - shown.length;
@@ -104,41 +172,56 @@ export function K8sCluster() {
   const { capsForKind } = useCapabilityLookup();
   const caps = capsForKind("kubernetes");
 
-  const [tab, setTab] = useState<Tab>("hpa");
+  const [tab, setTab] = useState<Tab>(() => firstReadableTab(TABS, TAB_READ_PERM, permissions));
   const [namespace, setNamespace] = useState("");
+  const [createHpaOpen, setCreateHpaOpen] = useState(false);
 
-  const hpasQ = useK8sHPAs(hostId, namespace, tab === "hpa");
-  const nsQ = useK8sNamespaces(hostId, true); // also feeds the selector
-  const svcQ = useK8sServices(hostId, namespace, tab === "services");
-  const ingQ = useK8sIngresses(hostId, namespace, tab === "ingresses");
-  const cmQ = useK8sConfigMaps(hostId, namespace, tab === "configmaps");
-  const secQ = useK8sSecrets(hostId, namespace, tab === "secrets");
-  const evQ = useK8sEvents(hostId, namespace, tab === "events");
+  // A query is only fired for the active tab AND when the user holds its read
+  // permission (no background 403 polling).
+  const on = (t: Tab) => tab === t && canReadTab(t, TAB_READ_PERM, permissions);
+  const canReadNamespaces = can(permissions, "k8s.namespace.read");
+  const canReadMetrics = can(permissions, "k8s.metrics.read");
+
+  const hpasQ = useK8sHPAs(hostId, namespace, on("hpa"));
+  const nsQ = useK8sNamespaces(hostId, canReadNamespaces); // also feeds the selector
+  const svcQ = useK8sServices(hostId, namespace, on("services"));
+  const ingQ = useK8sIngresses(hostId, namespace, on("ingresses"));
+  const cmQ = useK8sConfigMaps(hostId, namespace, on("configmaps"));
+  const secQ = useK8sSecrets(hostId, namespace, on("secrets"));
+  const evQ = useK8sEvents(hostId, namespace, on("events"));
   // Deployments populate the "Create HPA" target dropdown (scoped to the chosen
-  // namespace, or all when none picked).
-  const deploysQ = useK8sDeployments(hostId, namespace, tab === "hpa");
+  // namespace, or all when none picked) — only needed while that form is open.
+  const deploysQ = useK8sDeployments(
+    hostId,
+    namespace,
+    createHpaOpen && can(permissions, "k8s.deployment.read"),
+  );
   // Live node usage (metrics-server) — surfaced as a summary on the HPA tab so the
   // operator sees real cluster CPU/memory next to the autoscalers. available:false
   // when metrics-server is not installed.
-  const nodeMetricsQ = useK8sNodeMetrics(hostId, tab === "hpa");
+  const nodeMetricsQ = useK8sNodeMetrics(hostId, on("hpa") && canReadMetrics);
+  // undefined until the metrics query has answered (or when it is not permitted).
+  const metricsAvailable = nodeMetricsQ.data?.available;
 
-  const hpaGate = gateK8sCluster("hpa", caps, permissions);
-  const nsGate = gateK8sCluster("namespace", caps, permissions);
-  const ingressGate = gateK8sCluster("ingress", caps, permissions);
+  // A missing Kubernetes provider closes every write gate (nothing to write to).
+  const hpaGate = requireProvider(gateK8sCluster("hpa", caps, permissions), caps, "Kubernetes");
+  const nsGate = requireProvider(gateK8sCluster("namespace", caps, permissions), caps, "Kubernetes");
+  const ingressGate = requireProvider(gateK8sCluster("ingress", caps, permissions), caps, "Kubernetes");
 
-  const [createHpaOpen, setCreateHpaOpen] = useState(false);
   const [createNsOpen, setCreateNsOpen] = useState(false);
   const [applyIngressOpen, setApplyIngressOpen] = useState(false);
   const [hpaDeleteTarget, setHpaDeleteTarget] = useState<HPAInfo | null>(null);
   const [nsDeleteTarget, setNsDeleteTarget] = useState<NamespaceInfo | null>(null);
   const [ingressDeleteTarget, setIngressDeleteTarget] = useState<IngressInfo | null>(null);
 
-  const namespaces = useMemo(() => (nsQ.data ?? []).map((n) => n.name).sort(), [nsQ.data]);
+  const namespaces = useMemo(() => rows(nsQ.data).map((n) => n.name).sort(), [nsQ.data]);
 
   const refetch = () => {
+    if (!canReadTab(tab, TAB_READ_PERM, permissions)) return;
     switch (tab) {
       case "hpa":
         hpasQ.refetch();
+        if (canReadMetrics) nodeMetricsQ.refetch();
         break;
       case "namespaces":
         nsQ.refetch();
@@ -189,10 +272,17 @@ export function K8sCluster() {
       header: "CPU",
       sortValue: (v) => v.currentCpuPercent,
       cell: (v) => {
-        const over = v.targetCpuPercent > 0 && v.currentCpuPercent > v.targetCpuPercent;
+        // The server sends 0 when the HPA reports no current CPU metric, so a 0
+        // is only shown as "0%" when metrics-server is known to be serving.
+        const current = hpaCurrentCpu(v.currentCpuPercent, metricsAvailable);
+        const over = current.known && v.targetCpuPercent > 0 && v.currentCpuPercent > v.targetCpuPercent;
         return (
-          <span className="mono" style={{ color: over ? "var(--warning)" : "var(--text-primary)" }}>
-            {v.currentCpuPercent >= 0 ? `${v.currentCpuPercent}%` : "—"}
+          <span
+            className="mono"
+            style={{ color: over ? "var(--warning)" : "var(--text-primary)" }}
+            title={current.hint || undefined}
+          >
+            {current.known ? current.text : <span className="muted">{current.text}</span>}
             <span className="muted"> / {v.targetCpuPercent > 0 ? `${v.targetCpuPercent}%` : "—"}</span>
           </span>
         );
@@ -280,7 +370,7 @@ export function K8sCluster() {
       header: "Ports",
       cell: (v) => (
         <span className="row-wrap" style={{ gap: 4 }}>
-          {v.ports.length ? v.ports.map((p) => <span key={p} className="chip text-xs mono">{p}</span>) : <span className="muted">—</span>}
+          {rows(v.ports).length ? rows(v.ports).map((p) => <span key={p} className="chip text-xs mono">{p}</span>) : <span className="muted">—</span>}
         </span>
       ),
     },
@@ -295,8 +385,8 @@ export function K8sCluster() {
       key: "hosts",
       header: "Hosts",
       cell: (v) => (
-        <span className="row-wrap" style={{ gap: 4 }} title={v.hosts.join(", ")}>
-          {v.hosts.length ? v.hosts.map((h) => <span key={h} className="chip text-xs mono">{h}</span>) : <span className="muted">—</span>}
+        <span className="row-wrap" style={{ gap: 4 }} title={rows(v.hosts).join(", ")}>
+          {rows(v.hosts).length ? rows(v.hosts).map((h) => <span key={h} className="chip text-xs mono">{h}</span>) : <span className="muted">—</span>}
         </span>
       ),
     },
@@ -304,11 +394,14 @@ export function K8sCluster() {
       key: "paths",
       header: "Routes",
       cell: (v) => {
-        if (!v.paths.length) return <span className="muted">—</span>;
-        const shown = v.paths.slice(0, 3);
-        const extra = v.paths.length - shown.length;
+        // The server sends `paths: null` for an ingress with host-only rules and
+        // no default backend.
+        const paths = rows(v.paths);
+        if (!paths.length) return <span className="muted">—</span>;
+        const shown = paths.slice(0, 3);
+        const extra = paths.length - shown.length;
         return (
-          <span className="col" style={{ gap: 2 }} title={v.paths.join("\n")}>
+          <span className="col" style={{ gap: 2 }} title={paths.join("\n")}>
             {shown.map((p, i) => (
               <span key={i} className="mono text-xs secondary truncate" style={{ maxWidth: 320, display: "inline-block" }}>
                 {p}
@@ -349,7 +442,7 @@ export function K8sCluster() {
   const cmCols: Column<ConfigMapInfo>[] = [
     { key: "name", header: "Name", sortValue: (v) => v.name, cell: (v) => <span style={{ fontWeight: 600 }}>{v.name}</span> },
     { key: "namespace", header: "Namespace", sortValue: (v) => v.namespace, cell: (v) => <span className="chip">{v.namespace}</span> },
-    { key: "keys", header: "Keys", sortValue: (v) => v.keys.length, cell: (v) => <KeysCell keys={v.keys} /> },
+    { key: "keys", header: "Keys", sortValue: (v) => rows(v.keys).length, cell: (v) => <KeysCell keys={v.keys} /> },
     { key: "created", header: "Created", sortValue: (v) => v.createdAt, cell: (v) => <span className="text-xs muted nowrap">{timeAgo(v.createdAt)}</span> },
   ];
 
@@ -357,7 +450,7 @@ export function K8sCluster() {
     { key: "name", header: "Name", sortValue: (v) => v.name, cell: (v) => <span style={{ fontWeight: 600 }}>{v.name}</span> },
     { key: "namespace", header: "Namespace", sortValue: (v) => v.namespace, cell: (v) => <span className="chip">{v.namespace}</span> },
     { key: "type", header: "Type", sortValue: (v) => v.type, cell: (v) => <span className="mono text-xs">{v.type || "—"}</span> },
-    { key: "keys", header: "Keys", sortValue: (v) => v.keys.length, cell: (v) => <KeysCell keys={v.keys} /> },
+    { key: "keys", header: "Keys", sortValue: (v) => rows(v.keys).length, cell: (v) => <KeysCell keys={v.keys} /> },
     { key: "created", header: "Created", sortValue: (v) => v.createdAt, cell: (v) => <span className="text-xs muted nowrap">{timeAgo(v.createdAt)}</span> },
   ];
 
@@ -386,15 +479,6 @@ export function K8sCluster() {
     { key: "count", header: "Count", align: "right", sortValue: (v) => v.count, cell: (v) => <span className="mono text-xs">{v.count > 1 ? `×${v.count}` : ""}</span> },
     { key: "age", header: "Age", sortValue: (v) => v.lastSeen, cell: (v) => <span className="text-xs muted nowrap">{timeAgo(v.lastSeen)}</span> },
   ];
-
-  const loading =
-    (tab === "hpa" && hpasQ.isLoading) ||
-    (tab === "namespaces" && nsQ.isLoading) ||
-    (tab === "services" && svcQ.isLoading) ||
-    (tab === "ingresses" && ingQ.isLoading) ||
-    (tab === "configmaps" && cmQ.isLoading) ||
-    (tab === "secrets" && secQ.isLoading) ||
-    (tab === "events" && evQ.isLoading);
 
   /* ---- write handlers ---- */
   const doDeleteHPA = async () => {
@@ -494,100 +578,110 @@ export function K8sCluster() {
       />
 
       <div className="tabs">
-        <button className={`tab${tab === "hpa" ? " active" : ""}`} onClick={() => setTab("hpa")}>
-          Autoscalers
-        </button>
-        <button className={`tab${tab === "namespaces" ? " active" : ""}`} onClick={() => setTab("namespaces")}>
-          Namespaces
-        </button>
-        <button className={`tab${tab === "services" ? " active" : ""}`} onClick={() => setTab("services")}>
-          Services
-        </button>
-        <button className={`tab${tab === "ingresses" ? " active" : ""}`} onClick={() => setTab("ingresses")}>
-          Ingresses
-        </button>
-        <button className={`tab${tab === "configmaps" ? " active" : ""}`} onClick={() => setTab("configmaps")}>
-          ConfigMaps
-        </button>
-        <button className={`tab${tab === "secrets" ? " active" : ""}`} onClick={() => setTab("secrets")}>
-          Secrets
-        </button>
-        <button className={`tab${tab === "events" ? " active" : ""}`} onClick={() => setTab("events")}>
-          Events
-        </button>
+        {TABS.map((t) => (
+          <button key={t} className={`tab${tab === t ? " active" : ""}`} onClick={() => setTab(t)}>
+            {TAB_TITLE[t]}
+          </button>
+        ))}
       </div>
 
-      {loading ? (
-        <LoadingFill label="Loading cluster data…" />
+      {/* The namespace selector is fed by the namespace list: say so when that
+          list failed instead of silently offering "All namespaces" only. */}
+      {NAMESPACED[tab] && canReadNamespaces && nsQ.isError ? (
+        <QueryError what="the namespace list (the selector may be incomplete)" error={nsQ.error} onRetry={() => nsQ.refetch()} />
+      ) : null}
+
+      {!canReadTab(tab, TAB_READ_PERM, permissions) ? (
+        <div className="card">
+          <EmptyState
+            icon={<IconLock size={40} />}
+            title="Not permitted"
+            message={`You lack the ${TAB_READ_PERM[tab]} permission required to view ${TAB_WHAT[tab]}.`}
+          />
+        </div>
       ) : tab === "hpa" ? (
         <div className="col" style={{ gap: "var(--sp-3)" }}>
-          <NodeMetricsSummary metrics={nodeMetricsQ.data} />
+          {canReadMetrics ? <NodeMetricsSummary q={nodeMetricsQ} /> : null}
+          <ListBody q={hpasQ} what={TAB_WHAT.hpa}>
+            <DataTable
+              columns={hpaCols}
+              rows={rows(hpasQ.data)}
+              rowKey={(v) => `${v.namespace}/${v.name}`}
+              defaultSortKey="name"
+              emptyIcon={<IconKube size={40} />}
+              emptyTitle="No autoscalers"
+              emptyMessage="No HorizontalPodAutoscalers in this scope."
+            />
+          </ListBody>
+        </div>
+      ) : tab === "namespaces" ? (
+        <ListBody q={nsQ} what={TAB_WHAT.namespaces}>
           <DataTable
-            columns={hpaCols}
-            rows={hpasQ.data ?? []}
+            columns={nsCols}
+            rows={rows(nsQ.data)}
+            rowKey={(v) => v.name}
+            defaultSortKey="name"
+            emptyIcon={<IconKube size={40} />}
+            emptyTitle="No namespaces"
+          />
+        </ListBody>
+      ) : tab === "services" ? (
+        <ListBody q={svcQ} what={TAB_WHAT.services}>
+          <DataTable
+            columns={svcCols}
+            rows={rows(svcQ.data)}
             rowKey={(v) => `${v.namespace}/${v.name}`}
             defaultSortKey="name"
             emptyIcon={<IconKube size={40} />}
-            emptyTitle="No autoscalers"
-            emptyMessage="No HorizontalPodAutoscalers in this scope."
+            emptyTitle="No services"
           />
-        </div>
-      ) : tab === "namespaces" ? (
-        <DataTable
-          columns={nsCols}
-          rows={nsQ.data ?? []}
-          rowKey={(v) => v.name}
-          defaultSortKey="name"
-          emptyIcon={<IconKube size={40} />}
-          emptyTitle="No namespaces"
-        />
-      ) : tab === "services" ? (
-        <DataTable
-          columns={svcCols}
-          rows={svcQ.data ?? []}
-          rowKey={(v) => `${v.namespace}/${v.name}`}
-          defaultSortKey="name"
-          emptyIcon={<IconKube size={40} />}
-          emptyTitle="No services"
-        />
+        </ListBody>
       ) : tab === "ingresses" ? (
-        <DataTable
-          columns={ingCols}
-          rows={ingQ.data ?? []}
-          rowKey={(v) => `${v.namespace}/${v.name}`}
-          defaultSortKey="name"
-          emptyIcon={<IconKube size={40} />}
-          emptyTitle="No ingresses"
-          emptyMessage="No Ingress resources in this scope. Use “Apply YAML” to create one."
-        />
+        <ListBody q={ingQ} what={TAB_WHAT.ingresses}>
+          <DataTable
+            columns={ingCols}
+            rows={rows(ingQ.data)}
+            rowKey={(v) => `${v.namespace}/${v.name}`}
+            defaultSortKey="name"
+            emptyIcon={<IconKube size={40} />}
+            emptyTitle="No ingresses"
+            emptyMessage="No Ingress resources in this scope. Use “Apply YAML” to create one."
+          />
+        </ListBody>
       ) : tab === "configmaps" ? (
-        <DataTable
-          columns={cmCols}
-          rows={cmQ.data ?? []}
-          rowKey={(v) => `${v.namespace}/${v.name}`}
-          defaultSortKey="name"
-          emptyIcon={<IconKube size={40} />}
-          emptyTitle="No config maps"
-        />
+        <ListBody q={cmQ} what={TAB_WHAT.configmaps}>
+          <DataTable
+            columns={cmCols}
+            rows={rows(cmQ.data)}
+            rowKey={(v) => `${v.namespace}/${v.name}`}
+            defaultSortKey="name"
+            emptyIcon={<IconKube size={40} />}
+            emptyTitle="No config maps"
+          />
+        </ListBody>
       ) : tab === "secrets" ? (
-        <DataTable
-          columns={secCols}
-          rows={secQ.data ?? []}
-          rowKey={(v) => `${v.namespace}/${v.name}`}
-          defaultSortKey="name"
-          emptyIcon={<IconKube size={40} />}
-          emptyTitle="No secrets"
-          emptyMessage="Secret values are never shown — only key names."
-        />
+        <ListBody q={secQ} what={TAB_WHAT.secrets}>
+          <DataTable
+            columns={secCols}
+            rows={rows(secQ.data)}
+            rowKey={(v) => `${v.namespace}/${v.name}`}
+            defaultSortKey="name"
+            emptyIcon={<IconKube size={40} />}
+            emptyTitle="No secrets"
+            emptyMessage="Secret values are never shown — only key names."
+          />
+        </ListBody>
       ) : (
-        <DataTable
-          columns={evCols}
-          rows={evQ.data ?? []}
-          rowKey={(v) => `${v.namespace}/${v.object}/${v.reason}/${v.lastSeen}`}
-          defaultSortKey="age"
-          emptyIcon={<IconKube size={40} />}
-          emptyTitle="No recent events"
-        />
+        <ListBody q={evQ} what={TAB_WHAT.events}>
+          <DataTable
+            columns={evCols}
+            rows={rows(evQ.data)}
+            rowKey={(v) => `${v.namespace}/${v.object}/${v.reason}/${v.lastSeen}`}
+            defaultSortKey="age"
+            emptyIcon={<IconKube size={40} />}
+            emptyTitle="No recent events"
+          />
+        </ListBody>
       )}
 
       {/* ---- Create HPA ---- */}
@@ -595,7 +689,16 @@ export function K8sCluster() {
         open={createHpaOpen}
         hostId={hostId}
         namespaces={namespaces}
-        deployments={(deploysQ.data ?? []).map((d) => ({ namespace: d.namespace, name: d.name }))}
+        deployments={rows(deploysQ.data).map((d) => ({ namespace: d.namespace, name: d.name }))}
+        deploymentsNote={
+          !can(permissions, "k8s.deployment.read")
+            ? "You lack the k8s.deployment.read permission, so deployments cannot be listed — type the name."
+            : deploysQ.isLoading
+              ? "Loading deployments…"
+              : deploysQ.isError && !deploysQ.data
+                ? "The deployment list could not be loaded — type the name."
+                : ""
+        }
         defaultNamespace={namespace}
         onClose={() => setCreateHpaOpen(false)}
         onCreated={() => {
@@ -690,8 +793,19 @@ export function K8sCluster() {
 // Compact live cluster-usage strip rendered above the autoscalers. When metrics-
 // server is absent the API returns available:false; we show an actionable hint
 // rather than an empty/zero panel.
-function NodeMetricsSummary({ metrics }: { metrics: { available: boolean; items: NodeMetric[] } | undefined }) {
-  if (!metrics) return null;
+function NodeMetricsSummary({
+  q,
+}: {
+  q: QueryLike & { data: { available: boolean; items: NodeMetric[] | null } | undefined; refetch: () => unknown };
+}) {
+  const metrics = q.data;
+  // The metrics query itself failed (403 / 500 / cluster unreachable): show it —
+  // that is not the same thing as "metrics-server is not installed".
+  if (q.isError && !metrics) {
+    return <QueryError what="live node metrics" error={q.error} onRetry={() => q.refetch()} />;
+  }
+  if (!metrics) return null; // first load: the autoscaler list shows the spinner
+  const items = rows(metrics.items);
   if (!metrics.available) {
     return (
       <div className="card card-pad text-sm muted" style={{ display: "flex", gap: "var(--sp-2)", alignItems: "center" }}>
@@ -701,12 +815,19 @@ function NodeMetricsSummary({ metrics }: { metrics: { available: boolean; items:
       </div>
     );
   }
-  if (metrics.items.length === 0) return null;
-  const totalCpu = metrics.items.reduce((a, n) => a + n.cpuMilli, 0);
-  const totalMem = metrics.items.reduce((a, n) => a + n.memoryBytes, 0);
+  if (items.length === 0) {
+    return (
+      <div className="card card-pad text-sm muted" style={{ display: "flex", gap: "var(--sp-2)", alignItems: "center" }}>
+        <IconKube size={16} />
+        metrics-server answered but reported no node usage yet.
+      </div>
+    );
+  }
+  const totalCpu = items.reduce((a, n) => a + n.cpuMilli, 0);
+  const totalMem = items.reduce((a, n) => a + n.memoryBytes, 0);
   return (
     <div className="card card-pad row-wrap" style={{ gap: "var(--sp-5)", alignItems: "center" }}>
-      <span className="text-xs muted">Live node usage ({metrics.items.length})</span>
+      <span className="text-xs muted">Live node usage ({items.length})</span>
       <span className="text-sm">
         CPU <strong className="mono">{milliToCores(totalCpu)}</strong> cores
       </span>
@@ -781,9 +902,13 @@ function ApplyIngressModal({
     setBusy(true);
     try {
       const res = await api.k8sApply(hostId, { yaml });
-      const errors = res.results.filter((r) => r.action === "error");
-      if (errors.length === 0) {
-        toast.success("Ingress applied", `${res.results.length} resource(s).`);
+      const results = rows(res.results);
+      const errors = results.filter((r) => r.action === "error");
+      if (results.length === 0) {
+        // Nothing was applied (no document in the manifest): not a success.
+        toast.warning("Nothing applied", "The manifest contains no resource.");
+      } else if (errors.length === 0) {
+        toast.success("Ingress applied", `${results.length} resource(s).`);
         onApplied();
       } else {
         toast.warning("Applied with errors", errors[0]?.error || `${errors.length} resource(s) failed.`);
@@ -839,6 +964,7 @@ function CreateHPAModal({
   hostId,
   namespaces,
   deployments,
+  deploymentsNote,
   defaultNamespace,
   onClose,
   onCreated,
@@ -847,6 +973,8 @@ function CreateHPAModal({
   hostId: string;
   namespaces: string[];
   deployments: { namespace: string; name: string }[];
+  /** Why the deployment list is unavailable ("" when it is loaded). */
+  deploymentsNote: string;
   defaultNamespace: string;
   onClose: () => void;
   onCreated: () => void;
@@ -978,7 +1106,9 @@ function CreateHPAModal({
             />
           )}
           {nsDeployments.length === 0 ? (
-            <span className="field-hint">No deployments loaded for this namespace — type the name.</span>
+            <span className="field-hint">
+              {deploymentsNote || "No deployments loaded for this namespace — type the name."}
+            </span>
           ) : null}
         </div>
 

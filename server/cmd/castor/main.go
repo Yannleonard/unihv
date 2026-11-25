@@ -198,11 +198,18 @@ func run() error {
 
 	// 6. API server + router (REST + WS + embedded UI).
 	apiServer := api.NewServer(cfg, st, azDeps, guard, mgr, reg, vreg)
-	// Connect + register all enabled persisted hypervisor connections (real
-	// providers: KVM/libvirt, Hyper-V/WMI, ESXi/govmomi, Xen/XAPI). Best-effort.
-	apiServer.LoadHypervisorConnections(rootCtx)
+	// Start the hypervisor connection supervisor. It connects + registers every
+	// enabled persisted connection (real providers: KVM/libvirt, Hyper-V/WMI,
+	// ESXi/govmomi, Xen/XAPI) IN THE BACKGROUND, each attempt bounded by a timeout,
+	// so a slow or unreachable hypervisor never delays the HTTP listener. It then
+	// keeps health-checking registered providers and retrying failed connections
+	// (with backoff) until shutdown.
+	apiServer.StartHypervisorSupervisor(rootCtx)
+	defer apiServer.StopHypervisorSupervisor()
 	// Start the cross-hypervisor replication (DR) engine and resume enabled policies
-	// (scheduled V2V cycles + RPO tracking). After connections so providers exist.
+	// (scheduled V2V cycles + RPO tracking). Policies only reference provider ids;
+	// providers are resolved when a cycle runs, not here, so this does not wait for
+	// the background connects.
 	apiServer.LoadReplicationPolicies(rootCtx)
 	// Start the scheduled VM backup engine (Lot 5B) and resume enabled policies
 	// (snapshot -> export -> store to a storage backend, with retention pruning).

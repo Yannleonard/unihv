@@ -24,6 +24,19 @@ import { api } from "../lib/api";
 import { toast, toastError } from "../lib/toast";
 import { formatBytes } from "../lib/format";
 import type { VM, VMCluster, VMCapability } from "../lib/types";
+import { ProviderName, ObjectName } from "../components/ProviderName";
+import { useVMObjectNames } from "../lib/hooks";
+import { degradedProviderIds } from "../lib/vmNames";
+import { nodeTone, type NodeTone } from "../lib/vmForms";
+import { QueryError } from "../components/QueryError";
+
+// Dot colour per node tone. The server sends up | down | maintenance | degraded | unknown.
+const NODE_COLOR: Record<NodeTone, string> = {
+  ok: "var(--success)",
+  warn: "var(--warning)",
+  down: "var(--danger)",
+  unknown: "var(--state-pending)",
+};
 
 export function VMClusters() {
   const inventoryQ = useInventory();
@@ -31,8 +44,8 @@ export function VMClusters() {
   const allVms = inventoryQ.data?.vms ?? [];
 
   const [expanded, setExpanded] = useState<string | null>(null);
-
-  if (inventoryQ.isLoading) return <LoadingFill label="Loading clusters…" />;
+  const { providerLabel } = useVMCapabilityLookup();
+  const degradedIds = degradedProviderIds(inventoryQ.data);
 
   return (
     <div className="page">
@@ -46,7 +59,23 @@ export function VMClusters() {
         }
       />
 
-      {clusters.length === 0 ? (
+      {inventoryQ.isError ? (
+        <QueryError what="the inventory" error={inventoryQ.error} onRetry={() => inventoryQ.refetch()}>
+          {inventoryQ.data ? " Showing the last snapshot that loaded." : null}
+        </QueryError>
+      ) : null}
+      {degradedIds.map((id) => (
+        <div key={id} className="banner warning" role="status">
+          <span>
+            <strong>{providerLabel(id)}</strong> did not answer the last refresh: its clusters may be missing or out of
+            date below.
+          </span>
+        </div>
+      ))}
+
+      {inventoryQ.isLoading ? (
+        <LoadingFill label="Loading clusters…" />
+      ) : !inventoryQ.data ? null : clusters.length === 0 ? (
         <EmptyState icon={<IconNetworks size={40} />} title="No clusters" message="No hypervisor clusters are reported by any connected provider." />
       ) : (
         <div className="col" style={{ gap: "var(--sp-4)" }}>
@@ -94,8 +123,12 @@ function ClusterCard({
             <IconChevronDown size={16} />
           </span>
           <div className="col" style={{ gap: 0 }}>
-            <span className="card-title">{cluster.name}</span>
-            <span className="text-xs muted mono">{cluster.providerId}</span>
+            <span className="card-title" title={cluster.id}>
+              <ObjectName kind="cluster" providerId={cluster.providerId} id={cluster.id} />
+            </span>
+            <span className="text-xs muted" title={cluster.providerId}>
+              <ProviderName id={cluster.providerId} withKind />
+            </span>
           </div>
         </div>
         <div className="row-wrap" style={{ gap: "var(--sp-2)" }}>
@@ -135,10 +168,18 @@ function ClusterTopology({ pid, cid, vms }: { pid: string; cid: string; vms: VM[
   }, [topoQ.data, vms, pid]);
 
   if (topoQ.isLoading) return <LoadingFill label="Loading topology…" />;
-  if (topoQ.isError || !topoQ.data) {
+  if (!topoQ.data) {
     return (
       <div style={{ padding: "var(--sp-4)" }}>
-        <EmptyState icon={<IconNetworks size={28} />} title="Topology unavailable" />
+        {topoQ.isError ? (
+          <QueryError what="the topology of this cluster" error={topoQ.error} onRetry={() => topoQ.refetch()} />
+        ) : (
+          <EmptyState
+            icon={<IconNetworks size={28} />}
+            title="Topology unavailable"
+            message="The hypervisor returned no topology for this cluster."
+          />
+        )}
       </div>
     );
   }
@@ -154,6 +195,11 @@ function ClusterTopology({ pid, cid, vms }: { pid: string; cid: string; vms: VM[
 
   return (
     <div className="col" style={{ gap: "var(--sp-4)", padding: "var(--sp-4)" }}>
+      {topoQ.isError ? (
+        <QueryError what="the topology of this cluster" error={topoQ.error} onRetry={() => topoQ.refetch()}>
+          {" Showing the last topology that loaded."}
+        </QueryError>
+      ) : null}
       {nodes.map((node) => (
         <NodePanel key={node.nodeId} pid={pid} node={node} vms={vmsByNode.get(node.nodeId) ?? []} />
       ))}
@@ -170,37 +216,52 @@ function NodePanel({ pid, node, vms }: { pid: string; node: import("../lib/types
 
   const inMaintenance = node.state === "maintenance";
   const maintGate = gateVMMaintenance(caps, permissions);
+  const names = useVMObjectNames();
 
   const [maintModalOpen, setMaintModalOpen] = useState(false);
   const [evacuate, setEvacuate] = useState(true);
   const [busy, setBusy] = useState(false);
 
-  const refreshTopology = () => queryClient.invalidateQueries({ queryKey: ["vm", "topology", pid] });
+  // Maintenance changes the node state (topology) AND, with an evacuation, where
+  // the VMs run and the host state — both come from the inventory.
+  const refreshAfterMaintenance = () => {
+    queryClient.invalidateQueries({ queryKey: ["vm", "topology", pid] });
+    queryClient.invalidateQueries({ queryKey: ["inventory"] });
+    queryClient.invalidateQueries({ queryKey: ["vm", "hosts", pid] });
+  };
+  const hostName = names.host(pid, node.nodeId);
 
   const enterMaintenance = async () => {
     setBusy(true);
     try {
+      // Rejects on an HTTP error AND when the returned hypervisor task failed.
       const task = await api.vmHostEnterMaintenance(pid, node.nodeId, evacuate);
-      toast.success(`${node.nodeId}: entering maintenance`, task?.message);
+      toast.success(
+        task?.state === "succeeded" ? `${hostName} is in maintenance` : `${hostName}: maintenance requested`,
+        task?.message,
+      );
       setMaintModalOpen(false);
-      refreshTopology();
     } catch (err) {
-      toastError("Enter maintenance failed", err);
+      toastError(`${hostName} did not enter maintenance`, err);
     } finally {
       setBusy(false);
+      refreshAfterMaintenance();
     }
   };
 
   const exitMaintenance = async () => {
     setBusy(true);
     try {
-      await api.vmHostExitMaintenance(pid, node.nodeId);
-      toast.success(`${node.nodeId}: maintenance cleared`);
-      refreshTopology();
+      const task = await api.vmHostExitMaintenance(pid, node.nodeId);
+      toast.success(
+        task?.state === "succeeded" ? `${hostName} is back in service` : `${hostName}: exit from maintenance requested`,
+        task?.message,
+      );
     } catch (err) {
-      toastError("Exit maintenance failed", err);
+      toastError(`${hostName} did not leave maintenance`, err);
     } finally {
       setBusy(false);
+      refreshAfterMaintenance();
     }
   };
 
@@ -212,15 +273,15 @@ function NodePanel({ pid, node, vms }: { pid: string; node: import("../lib/types
     { key: "guestOs", header: "Guest OS", sortValue: (v) => v.guestOs ?? "", cell: (v) => <span className="text-xs muted">{v.guestOs || "—"}</span> },
   ];
 
-  const healthy = node.state === "up" || node.state === "running" || node.state === "connected";
+  const tone = nodeTone(node.state);
 
   return (
     <div className="card" style={{ background: "var(--bg-elevated, var(--bg-surface))" }}>
       <div className="card-header">
         <div className="row" style={{ gap: "var(--sp-3)" }}>
-          <StatusDot color={healthy ? "var(--success)" : "var(--state-pending)"} />
+          <StatusDot color={NODE_COLOR[tone]} />
           <div className="col" style={{ gap: 0 }}>
-            <span className="card-title">{node.nodeId}</span>
+            <span className="card-title" title={node.nodeId}>{hostName}</span>
             {node.message ? <span className="text-xs muted">{node.message}</span> : null}
           </div>
         </div>
@@ -266,7 +327,7 @@ function NodePanel({ pid, node, vms }: { pid: string; node: import("../lib/types
       {maintModalOpen ? (
         <Modal
           open
-          title={`Enter maintenance — ${node.nodeId}`}
+          title={`Enter maintenance — ${hostName}`}
           busy={busy}
           onClose={() => setMaintModalOpen(false)}
           footer={
@@ -282,7 +343,7 @@ function NodePanel({ pid, node, vms }: { pid: string; node: import("../lib/types
         >
           <div className="col" style={{ gap: "var(--sp-3)" }}>
             <p className="text-sm muted">
-              Marking <strong>{node.nodeId}</strong> for maintenance drains it from scheduling. Optionally evacuate its running VMs
+              Marking <strong>{hostName}</strong> for maintenance drains it from scheduling. Optionally evacuate its running VMs
               to another host first via live migration.
             </p>
             <label className="checkbox-row">

@@ -1,6 +1,7 @@
 package api
 
 import (
+	"errors"
 	"net/http"
 	"time"
 
@@ -17,11 +18,14 @@ type bulkTarget struct {
 // bulkRequest is the POST /vm/bulk body. Action is the verb (power|snapshot|
 // delete); Op qualifies a power action (start|stop|reset|suspend|resume).
 type bulkRequest struct {
-	Action  string       `json:"action"`
-	Op      string       `json:"op,omitempty"`
-	Name    string       `json:"name,omitempty"` // optional snapshot name
-	Force   bool         `json:"force,omitempty"`
-	Targets []bulkTarget `json:"targets"`
+	Action string `json:"action"`
+	Op     string `json:"op,omitempty"`
+	Name   string `json:"name,omitempty"` // optional snapshot name
+	Force  bool   `json:"force,omitempty"`
+	// DeleteDisks asks a bulk delete to also remove the backing disks (same meaning
+	// as ?deleteDisks=true on the single-VM DELETE).
+	DeleteDisks bool         `json:"deleteDisks,omitempty"`
+	Targets     []bulkTarget `json:"targets"`
 }
 
 // bulkResult is the per-target outcome.
@@ -123,6 +127,20 @@ func (s *Server) runBulkTarget(r *http.Request, u *authz.User, perm string, req 
 	ctx, cancel := contextWithTimeout(r, 60*time.Second)
 	defer cancel()
 
+	// Protected VMs: same server-side rule as the single-VM DELETE, extended to the
+	// bulk power-off verbs (a multi-select must not take down a system VM).
+	if req.Action == "delete" || (req.Action == "power" && bulkStopsVM(vprovider.PowerOp(req.Op))) {
+		if gerr := vmProtectedGuard(ctx, u, p, t.VMID); gerr != nil {
+			var ae *authz.APIError
+			if errors.As(gerr, &ae) && ae.Code == authz.ErrProtected.Code {
+				res.Error = "protected"
+			} else {
+				res.Error = vmProviderError(gerr).Error()
+			}
+			return res
+		}
+	}
+
 	var task *vprovider.Task
 	var err error
 	switch req.Action {
@@ -131,10 +149,16 @@ func (s *Server) runBulkTarget(r *http.Request, u *authz.User, perm string, req 
 	case "snapshot":
 		task, err = p.Snapshot(ctx, t.VMID, vprovider.SnapshotOptions{Name: req.Name})
 	case "delete":
-		task, err = p.DeleteVM(ctx, t.VMID, vprovider.DeleteOptions{Force: req.Force})
+		task, err = p.DeleteVM(ctx, t.VMID, vprovider.DeleteOptions{Force: req.Force, DeleteDisks: req.DeleteDisks})
 	}
 	if err != nil {
 		res.Error = vmProviderError(err).Error()
+		return res
+	}
+	// A task returned already failed/cancelled is a failure, not a success.
+	if reason := taskFailure(task); reason != "" {
+		res.Error = reason
+		res.TaskID = task.ID
 		return res
 	}
 	res.OK = true
@@ -142,4 +166,9 @@ func (s *Server) runBulkTarget(r *http.Request, u *authz.User, perm string, req 
 		res.TaskID = task.ID
 	}
 	return res
+}
+
+// bulkStopsVM reports whether a power operation takes a VM down.
+func bulkStopsVM(op vprovider.PowerOp) bool {
+	return op == vprovider.PowerStop || op == vprovider.PowerOff
 }

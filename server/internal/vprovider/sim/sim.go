@@ -280,7 +280,7 @@ func (p *Provider) PowerOp(ctx context.Context, vmID string, op vp.PowerOp) (*vp
 	switch op {
 	case vp.PowerStart, vp.PowerResume:
 		v.State = vp.StateRunning
-	case vp.PowerStop:
+	case vp.PowerStop, vp.PowerOff:
 		v.State = vp.StateStopped
 	case vp.PowerReset:
 		v.State = vp.StateRunning

@@ -37,6 +37,10 @@ import { IconRefresh, IconMigrate, IconAlert, IconCheck } from "../components/ic
 import { toast, toastError } from "../lib/toast";
 import { timeAgo } from "../lib/format";
 import type { ReplicationPolicyView, ReplicationStatus, VMHost } from "../lib/types";
+import { ProviderName, ObjectName, ProviderOptions } from "../components/ProviderName";
+import { QueryError } from "../components/QueryError";
+import { isRealTime } from "../lib/vmNames";
+import { parseNonNegativeInt, replicationRpo } from "../lib/vmForms";
 
 const WRITE_PERMS = ["replication.write", "*"];
 
@@ -61,17 +65,19 @@ function statusLabel(s: ReplicationStatus | string): string {
   return s === "failed_over" ? "failed over" : s;
 }
 
-// rpoText renders measured vs. target RPO, flagging a breach.
+// rpoText renders measured vs. target RPO, flagging a breach. A never-synced
+// policy carries the zero time (not null), so the measurement only counts when
+// the engine reports a real last-sync instant (see replicationRpo).
 function rpoText(p: ReplicationPolicyView): { text: string; breach: boolean } {
-  const target = p.intervalSeconds;
-  const measured = p.state?.measuredRpoSeconds;
-  if (measured == null || p.state?.lastSyncAt == null) {
-    return { text: `target ${fmtSecs(target)} · never synced`, breach: false };
+  const rpo = replicationRpo(p);
+  switch (rpo.kind) {
+    case "measured":
+      return { text: `${fmtSecs(rpo.measuredSeconds)} / ${fmtSecs(rpo.targetSeconds)}`, breach: rpo.breach };
+    case "unmeasured":
+      return { text: `target ${fmtSecs(rpo.targetSeconds)} · not measured`, breach: false };
+    default:
+      return { text: `target ${fmtSecs(rpo.targetSeconds)} · never synced`, breach: false };
   }
-  return {
-    text: `${fmtSecs(measured)} / ${fmtSecs(target)}`,
-    breach: measured > target && target > 0,
-  };
 }
 
 function fmtSecs(s: number): string {
@@ -112,8 +118,11 @@ export function Replication() {
   const runNow = async (p: ReplicationPolicyView) => {
     setBusyId(p.id);
     try {
-      await api.replicationRun(p.id);
-      toast.success("Replication cycle complete", `${p.name} synced.`);
+      const cycle = await api.replicationRun(p.id);
+      // A completed cycle can still carry a warning (e.g. the consistency snapshot
+      // or the removal of the previous replica failed).
+      if (cycle?.error) toast.warning("Replication cycle complete, with a warning", cycle.error);
+      else toast.success("Replication cycle complete", `${p.name} synced.`);
       invalidate();
     } catch (err) {
       toastError("Run failed", err);
@@ -126,10 +135,12 @@ export function Replication() {
     if (!failoverTarget) return;
     try {
       await api.replicationFailover(failoverTarget.id);
-      toast.warning("Failover triggered", `Replica of ${failoverTarget.name} is now live.`);
+      toast.warning("Failover done", `The replica of ${failoverTarget.name} was powered on; replication is paused.`);
       invalidate();
     } catch (err) {
       toastError("Failover failed", err);
+      invalidate();
+      throw err; // keep the confirm dialog open on failure
     }
   };
 
@@ -141,6 +152,7 @@ export function Replication() {
       invalidate();
     } catch (err) {
       toastError("Delete failed", err);
+      throw err; // keep the confirm dialog open on failure
     }
   };
 
@@ -152,7 +164,9 @@ export function Replication() {
       cell: (p) => (
         <div className="col" style={{ gap: 2 }}>
           <span style={{ fontWeight: 600 }}>{p.name}</span>
-          <span className="mono text-xs muted">{p.sourceVmId}</span>
+          <span className="text-xs muted" title={p.sourceVmId}>
+            <ObjectName kind="vm" providerId={p.sourceProviderId} id={p.sourceVmId} />
+          </span>
         </div>
       ),
     },
@@ -160,9 +174,14 @@ export function Replication() {
       key: "route",
       header: "Source → Target",
       cell: (p) => (
-        <span className="chip chip-mono text-xs">
-          {p.sourceProviderId} → {p.targetProviderId}
-          {p.targetHostId ? `/${p.targetHostId}` : ""}
+        <span className="chip text-xs" title={`${p.sourceProviderId} → ${p.targetProviderId}`}>
+          <ProviderName id={p.sourceProviderId} /> → <ProviderName id={p.targetProviderId} />
+          {p.targetHostId ? (
+            <>
+              {" / "}
+              <ObjectName kind="host" providerId={p.targetProviderId} id={p.targetHostId} />
+            </>
+          ) : null}
         </span>
       ),
     },
@@ -195,11 +214,24 @@ export function Replication() {
       sortValue: (p) => p.status,
       cell: (p) => {
         const st = p.state?.status ?? (p.status as ReplicationStatus);
+        const lastError = p.state?.lastError || p.lastError;
         return (
-          <span className="row" style={{ gap: "var(--sp-2)" }}>
-            <StatusDot color={statusColor(st)} pulse={st === "syncing"} />
-            {statusLabel(st)}
-          </span>
+          <div className="col" style={{ gap: 2 }}>
+            <span className="row" style={{ gap: "var(--sp-2)" }}>
+              <StatusDot color={statusColor(st)} pulse={st === "syncing"} />
+              {statusLabel(st)}
+              {p.enabled ? null : <span className="chip text-xs">schedule off</span>}
+            </span>
+            {st === "error" && lastError ? (
+              <span
+                className="text-xs truncate"
+                style={{ color: "var(--danger)", maxWidth: 260, display: "inline-block" }}
+                title={lastError}
+              >
+                {lastError}
+              </span>
+            ) : null}
+          </div>
         );
       },
     },
@@ -259,7 +291,7 @@ export function Replication() {
     <div className="page">
       <PageHeader
         title="Replication (DR)"
-        subtitle="Continuously replicate a VM to a DIFFERENT hypervisor for disaster recovery, with RPO tracking and one-click failover."
+        subtitle="Copy a VM to a different hypervisor on a schedule for disaster recovery, with RPO tracking and failover to the replica."
         actions={
           <div className="row" style={{ gap: "var(--sp-2)" }}>
             <ActionButton variant="ghost" iconOnly tooltip="Refresh" aria-label="Refresh" onClick={() => policiesQ.refetch()}>
@@ -276,12 +308,19 @@ export function Replication() {
       <div className="card">
         <div className="card-header">
           <span className="card-title">Replication policies</span>
-          <span className="text-xs muted">{policies.length}</span>
+          {policiesQ.data ? <span className="text-xs muted">{policies.length}</span> : null}
         </div>
         <div className="card-body" style={{ padding: 0 }}>
+          {policiesQ.isError ? (
+            <div style={{ padding: "var(--sp-3)" }}>
+              <QueryError what="the replication policies" error={policiesQ.error} onRetry={() => policiesQ.refetch()}>
+                {policiesQ.data ? " Showing the last list that loaded." : null}
+              </QueryError>
+            </div>
+          ) : null}
           {policiesQ.isLoading ? (
             <LoadingFill label="Loading policies…" />
-          ) : (
+          ) : policiesQ.data ? (
             <DataTable
               columns={columns}
               rows={policies}
@@ -292,7 +331,7 @@ export function Replication() {
               emptyTitle="No replication policies yet"
               emptyMessage="Create a policy to replicate a VM to another hypervisor for DR."
             />
-          )}
+          ) : null}
         </div>
       </div>
 
@@ -354,7 +393,9 @@ function CreatePolicyModal({ onClose, onCreated }: { onClose: () => void; onCrea
   const [targetProviderId, setTargetProviderId] = useState("");
   const [targetHostId, setTargetHostId] = useState("");
   const [intervalSeconds, setIntervalSeconds] = useState("300");
-  const [retain, setRetain] = useState("5");
+  // One replica is kept: each successful cycle replaces the previous one (the server
+  // rejects any other value).
+  const [retain] = useState("1");
   const [enabled, setEnabled] = useState(true);
   const [busy, setBusy] = useState(false);
 
@@ -368,6 +409,11 @@ function CreatePolicyModal({ onClose, onCreated }: { onClose: () => void; onCrea
   });
   const targetHosts = targetHostsQ.data ?? [];
 
+  // Whole numbers only. The server accepts 0 for both and then stores its own
+  // default (300 s / 5), so 0 is sent as typed and explained next to the field.
+  const intervalNum = parseNonNegativeInt(intervalSeconds);
+  const retainNum = parseNonNegativeInt(retain);
+
   const valid = useMemo(
     () =>
       name.trim() !== "" &&
@@ -375,12 +421,13 @@ function CreatePolicyModal({ onClose, onCreated }: { onClose: () => void; onCrea
       sourceVmId !== "" &&
       targetProviderId !== "" &&
       targetProviderId !== sourceProviderId &&
-      Number(intervalSeconds) > 0,
-    [name, sourceProviderId, sourceVmId, targetProviderId, intervalSeconds],
+      intervalNum !== undefined &&
+      retainNum !== undefined,
+    [name, sourceProviderId, sourceVmId, targetProviderId, intervalNum, retainNum],
   );
 
   const submit = async () => {
-    if (!valid) return;
+    if (!valid || intervalNum === undefined || retainNum === undefined) return;
     setBusy(true);
     try {
       await api.replicationCreate({
@@ -389,8 +436,8 @@ function CreatePolicyModal({ onClose, onCreated }: { onClose: () => void; onCrea
         sourceVmId,
         targetProviderId,
         targetHostId: targetHostId || undefined,
-        intervalSeconds: Number(intervalSeconds),
-        retain: Number(retain) || 5,
+        intervalSeconds: intervalNum,
+        retain: retainNum,
         enabled,
       });
       toast.success("Policy created", name.trim());
@@ -405,6 +452,15 @@ function CreatePolicyModal({ onClose, onCreated }: { onClose: () => void; onCrea
   return (
     <Modal open title="New replication policy" onClose={onClose} wide>
       <div className="col" style={{ gap: "var(--sp-4)" }}>
+        {providersQ.isError ? (
+          <QueryError what="the hypervisors" error={providersQ.error} onRetry={() => providersQ.refetch()} />
+        ) : null}
+        {sourceProviderId && sourceVmsQ.isError ? (
+          <QueryError what="the VMs of the source hypervisor" error={sourceVmsQ.error} onRetry={() => sourceVmsQ.refetch()} />
+        ) : null}
+        {targetProviderId && targetHostsQ.isError ? (
+          <QueryError what="the hosts of the target hypervisor" error={targetHostsQ.error} onRetry={() => targetHostsQ.refetch()} />
+        ) : null}
         <TextField label="Policy name" placeholder="e.g. payroll-db DR" value={name} onChange={(e) => setName(e.target.value)} />
 
         <div className="row-wrap" style={{ gap: "var(--sp-4)", alignItems: "flex-start" }}>
@@ -418,11 +474,7 @@ function CreatePolicyModal({ onClose, onCreated }: { onClose: () => void; onCrea
               }}
             >
               <option value="">Select a provider…</option>
-              {providers.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.id} ({p.kind})
-                </option>
-              ))}
+              <ProviderOptions providers={providers} role="source" />
             </SelectField>
           </div>
           <div style={{ flex: "1 1 220px" }}>
@@ -453,13 +505,7 @@ function CreatePolicyModal({ onClose, onCreated }: { onClose: () => void; onCrea
               }}
             >
               <option value="">Select a provider…</option>
-              {providers
-                .filter((p) => p.id !== sourceProviderId)
-                .map((p) => (
-                  <option key={p.id} value={p.id}>
-                    {p.id} ({p.kind})
-                  </option>
-                ))}
+              <ProviderOptions providers={providers} role="target" excludeId={sourceProviderId} />
             </SelectField>
           </div>
           <div style={{ flex: "1 1 220px" }}>
@@ -472,28 +518,29 @@ function CreatePolicyModal({ onClose, onCreated }: { onClose: () => void; onCrea
               <option value="">Auto / any host</option>
               {targetHosts.map((h) => (
                 <option key={h.id} value={h.id}>
-                  {h.name}
+                  {h.name || h.id}
                 </option>
               ))}
             </SelectField>
           </div>
         </div>
 
-        <div className="row-wrap" style={{ gap: "var(--sp-4)", alignItems: "flex-end" }}>
+        <div className="row-wrap" style={{ gap: "var(--sp-4)", alignItems: "flex-start" }}>
           <div style={{ flex: "1 1 180px" }}>
             <TextField
               label="Interval / RPO target (seconds)"
               type="number"
+              min={0}
+              step={1}
               value={intervalSeconds}
               onChange={(e) => setIntervalSeconds(e.target.value)}
+              error={intervalSeconds.trim() !== "" && intervalNum === undefined ? "Enter a whole number of seconds." : undefined}
+              hint="0 uses the server default of 300 seconds."
             />
           </div>
-          <div style={{ flex: "1 1 140px" }}>
-            <TextField label="Retain (cycles)" type="number" value={retain} onChange={(e) => setRetain(e.target.value)} />
-          </div>
-          <label className="checkbox-row" style={{ paddingBottom: 8 }}>
+          <label className="checkbox-row" style={{ paddingTop: 26 }}>
             <input type="checkbox" checked={enabled} onChange={(e) => setEnabled(e.target.checked)} />
-            <span>Enabled (schedule immediately)</span>
+            <span>Enabled (run on the schedule)</span>
           </label>
         </div>
 
@@ -530,14 +577,24 @@ function HistoryModal({ policy, onClose }: { policy: ReplicationPolicyView; onCl
         <div className="row-wrap" style={{ gap: "var(--sp-2)" }}>
           <span className="chip text-xs">cycles: {state?.cycleCount ?? 0}</span>
           <span className="chip text-xs">RPO target: {fmtSecs(policy.intervalSeconds)}</span>
-          {state?.measuredRpoSeconds != null && state?.lastSyncAt != null ? (
+          {state && isRealTime(state.lastSyncAt) ? (
             <span className="chip text-xs">measured RPO: {fmtSecs(state.measuredRpoSeconds)}</span>
-          ) : null}
+          ) : (
+            <span className="chip text-xs">measured RPO: none yet</span>
+          )}
           <span className="chip text-xs">transferred: {fmtBytes(state?.bytesTransferred ?? 0)}</span>
         </div>
 
+        {q.isError ? (
+          <QueryError what="the cycle history" error={q.error} onRetry={() => q.refetch()}>
+            {" Showing the last state that loaded."}
+          </QueryError>
+        ) : null}
+
         {history.length === 0 ? (
-          <span className="text-sm muted">No cycles have run yet.</span>
+          <span className="text-sm muted">
+            No cycle is recorded. The history is held in memory and starts empty after a UniHV server restart.
+          </span>
         ) : (
           <div className="col" style={{ gap: "var(--sp-2)" }}>
             {history.map((c, i) => (
@@ -546,12 +603,14 @@ function HistoryModal({ policy, onClose }: { policy: ReplicationPolicyView; onCl
                   {c.ok ? <IconCheck size={15} /> : <IconAlert size={15} />}
                 </span>
                 <span className="text-xs muted nowrap" style={{ width: 120 }}>
-                  {c.startedAt ? timeAgo(c.startedAt) : "—"}
+                  {isRealTime(c.startedAt) ? timeAgo(c.startedAt) : "—"}
                 </span>
                 <span className="chip text-xs">{c.firstCycle ? "initial" : "resync"}</span>
                 <span className="text-xs muted">{(c.durationMs / 1000).toFixed(1)}s</span>
                 <span className="text-xs muted">{fmtBytes(c.bytesTransferred)}</span>
-                {c.error ? <span className="text-xs" style={{ color: "var(--danger)" }}>{c.error}</span> : null}
+                {c.error ? (
+                  <span className="text-xs" style={{ color: c.ok ? "var(--warning)" : "var(--danger)" }}>{c.error}</span>
+                ) : null}
               </div>
             ))}
           </div>

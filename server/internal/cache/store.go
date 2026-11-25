@@ -37,7 +37,19 @@ type Snapshot struct {
 	Engine *docker.EngineInfo `json:"engine,omitempty"`
 
 	UpdatedAt time.Time `json:"updatedAt"`
-	Degraded  bool      `json:"degraded"` // a poll failed; serving last-good data
+	// Degraded means the engine WAS reachable and a later poll failed: the data
+	// below is last-good and stale. It is never set for an engine that has never
+	// answered (that is EngineConnected=false, a normal state on a host without
+	// Docker, not an outage).
+	Degraded bool `json:"degraded"`
+
+	// EngineConnected reports whether the container engine answered the most
+	// recent poll. EngineError is the engine/socket error of the last failed poll.
+	EngineConnected bool   `json:"engineConnected"`
+	EngineError     string `json:"engineError,omitempty"`
+
+	// everConnected: at least one poll succeeded since this process started.
+	everConnected bool
 }
 
 // clone returns a shallow copy safe to hand out to readers (slices are shared
@@ -82,6 +94,9 @@ func (s *Store) replaceDocker(hostID string, wls []provider.Workload, imgs []doc
 	snap.Volumes = vols
 	snap.UpdatedAt = time.Now().UTC()
 	snap.Degraded = false
+	snap.EngineConnected = true
+	snap.everConnected = true
+	snap.EngineError = ""
 }
 
 // replaceSwarm atomically swaps the swarm portion of a host snapshot.
@@ -112,6 +127,42 @@ func (s *Store) setEngine(hostID string, ei *docker.EngineInfo) {
 	defer s.mu.Unlock()
 	snap := s.ensure(hostID)
 	snap.Engine = ei
+}
+
+// markEngineDown records a failed docker poll. If the engine had answered
+// before, the host becomes degraded (serving last-good data); if it never did,
+// the host is simply "no container engine connected" and is NOT degraded.
+func (s *Store) markEngineDown(hostID, reason string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	snap := s.ensure(hostID)
+	snap.EngineConnected = false
+	snap.EngineError = reason
+	if snap.everConnected {
+		snap.Degraded = true
+	}
+}
+
+// EngineState is the container-engine connectivity of a host as last polled.
+type EngineState struct {
+	// Connected: the engine answered the most recent poll.
+	Connected bool
+	// EverConnected: it answered at least once since the process started. False
+	// with Connected=false means "no container engine on this host".
+	EverConnected bool
+	// Error is the last poll error ("" when connected or never polled).
+	Error string
+}
+
+// EngineState returns the container-engine connectivity of a host.
+func (s *Store) EngineState(hostID string) EngineState {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	snap, ok := s.snapshots[hostID]
+	if !ok {
+		return EngineState{}
+	}
+	return EngineState{Connected: snap.EngineConnected, EverConnected: snap.everConnected, Error: snap.EngineError}
 }
 
 // markDegraded flags a host as degraded (a poll failed), keeping last-good data.
@@ -151,9 +202,24 @@ func (s *Store) SeedSnapshotForTest(hostID string, docker ...provider.Workload) 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	snap := s.ensure(hostID)
+	// A seeded snapshot stands for a host whose engine has been polled successfully.
+	snap.EngineConnected, snap.everConnected = true, true
 	if len(docker) > 0 {
 		snap.Workloads = docker
 	}
+}
+
+// SetEngineStateForTest forces the container-engine connectivity of a host, the
+// way a sequence of polls would have left it (see EngineState). Test-only, like
+// SeedSnapshotForTest. Safe for concurrent use.
+func (s *Store) SetEngineStateForTest(hostID string, st EngineState) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	snap := s.ensure(hostID)
+	snap.EngineConnected = st.Connected
+	snap.everConnected = st.EverConnected || st.Connected
+	snap.EngineError = st.Error
+	snap.Degraded = !st.Connected && snap.everConnected
 }
 
 // FindWorkload returns the workload with the given id across docker/swarm/kube

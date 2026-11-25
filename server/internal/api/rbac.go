@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"net/http"
 	"strings"
 
@@ -121,9 +122,22 @@ func (s *Server) UpdateUser(w http.ResponseWriter, r *http.Request) {
 	}
 	authz.SetAuditTarget(r, "user", id, "")
 
-	if _, err := s.store.GetUserByID(r.Context(), id); err != nil {
+	target, err := s.store.GetUserByID(r.Context(), id)
+	if err != nil {
 		writeMapped(w, r, err)
 		return
+	}
+	// Deactivation lock-out guards: an administrator must not be able to lock
+	// themselves out, nor to leave the instance without any usable administrator.
+	if req.IsActive != nil && !*req.IsActive && target.IsActive {
+		if actor := authz.UserFrom(r); actor != nil && actor.ID == id {
+			authz.WriteError(w, r, authz.Errorf(authz.ErrConflict, "You cannot deactivate your own account."))
+			return
+		}
+		if s.isLastActiveAdmin(r.Context(), target) {
+			authz.WriteError(w, r, authz.Errorf(authz.ErrConflict, "Cannot deactivate the last active administrator."))
+			return
+		}
 	}
 	if err := s.store.UpdateUserProfile(r.Context(), id, req.Email, req.IsActive); err != nil {
 		writeMapped(w, r, err)
@@ -131,6 +145,24 @@ func (s *Server) UpdateUser(w http.ResponseWriter, r *http.Request) {
 	}
 	u, _ := s.store.GetUserByID(r.Context(), id)
 	ok(w, toUserView(u))
+}
+
+// isLastActiveAdmin reports whether target is an ACTIVE global administrator and
+// no other active global administrator exists. It fails closed (true) when the
+// count cannot be read, so a store error can never open a lock-out.
+func (s *Server) isLastActiveAdmin(ctx context.Context, target *store.User) bool {
+	if target == nil || !target.IsActive {
+		return false
+	}
+	isAdmin, err := s.store.UserHasGlobalRole(ctx, target.ID, store.RoleIDAdmin)
+	if err != nil {
+		return true
+	}
+	if !isAdmin {
+		return false
+	}
+	n, err := s.store.CountActiveGlobalAdmins(ctx, store.RoleIDAdmin)
+	return err != nil || n <= 1
 }
 
 // DeleteUser deletes a user (perm rbac.user.delete). Cannot delete self or the
@@ -220,6 +252,27 @@ func (s *Server) DeleteBinding(w http.ResponseWriter, r *http.Request) {
 	bindingID := chi.URLParam(r, "bindingId")
 	authz.SetAuditTarget(r, "binding", bindingID, "")
 	ctx := r.Context()
+
+	// Demotion guards. They only apply when the binding being removed IS a global
+	// administrator binding of this user.
+	removesAdmin := false
+	if bs, err := s.store.ListBindingsForUser(ctx, userID); err == nil {
+		for _, b := range bs {
+			if b.ID == bindingID && b.RoleID == store.RoleIDAdmin && b.ScopeType == "global" {
+				removesAdmin = true
+			}
+		}
+	}
+	if removesAdmin {
+		if actor := authz.UserFrom(r); actor != nil && actor.ID == userID {
+			authz.WriteError(w, r, authz.Errorf(authz.ErrConflict, "You cannot remove your own administrator role."))
+			return
+		}
+		if target, err := s.store.GetUserByID(ctx, userID); err == nil && s.isLastActiveAdmin(ctx, target) {
+			authz.WriteError(w, r, authz.Errorf(authz.ErrConflict, "Cannot remove the last active administrator."))
+			return
+		}
+	}
 
 	// If this is the last admin binding, refuse.
 	isAdmin, _ := s.store.UserHasGlobalRole(ctx, userID, store.RoleIDAdmin)

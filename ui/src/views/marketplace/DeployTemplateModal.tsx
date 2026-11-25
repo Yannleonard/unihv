@@ -4,6 +4,11 @@
 // from the slug and the ports / env / volume rows from the template defaults,
 // lets the operator tweak them, validates required env, then POSTs
 // /hosts/{hostID}/templates/deploy and routes to /workloads on success.
+//
+// Built-in and custom templates deploy by `templateSlug` (the server resolves
+// it). A remote-catalog template is unknown to the server's resolver — and its
+// slug may even collide with a built-in — so it deploys with its `image` inline
+// and no slug; ports / env / volumes are always sent explicitly either way.
 
 import { useMemo, useState } from "react";
 import { api } from "../../lib/api";
@@ -20,6 +25,7 @@ import {
   type DockerSwarmResourcesDraft,
 } from "../../components/ResourceFields";
 import { toast, toastError } from "../../lib/toast";
+import { isRemoteTemplate } from "../../lib/containers";
 import type { DeployPortMap, DeployVolMount, Template } from "../../lib/types";
 import { TemplateLogo } from "./TemplateLogo";
 import {
@@ -106,7 +112,7 @@ export function DeployTemplateModal({ template, hostId, onClose, onDeployed }: P
       const rsc = resourcesFromDraft(resources);
 
       const res = await api.templateDeploy(hostId, {
-        templateSlug: template.slug,
+        ...(isRemoteTemplate(template) ? { image: template.image } : { templateSlug: template.slug }),
         name: name.trim() || undefined,
         ports: portMaps,
         env: envMap,
@@ -121,7 +127,7 @@ export function DeployTemplateModal({ template, hostId, onClose, onDeployed }: P
         // rejects the always-blocked paths and non-admins regardless.
         allowHostMounts: isSuperuser && allowHostMounts && optInBinds.length > 0 ? true : undefined,
       });
-      toast.success("Deploying", `${res.name || template.name} is starting from ${res.image}.`);
+      toast.success("Deployed", `${res.name || template.name} was created and started from ${res.image}.`);
       onDeployed();
     } catch (err) {
       toastError("Deploy failed", err);

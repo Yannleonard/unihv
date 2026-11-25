@@ -4,8 +4,6 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/go-chi/chi/v5"
-
 	"github.com/gtek-it/castor/server/internal/authz"
 	"github.com/gtek-it/castor/server/internal/vprovider"
 )
@@ -39,9 +37,9 @@ func (s *Server) VMHostEnterMaintenance(w http.ResponseWriter, r *http.Request) 
 	}
 	ctx, cancel := contextWithTimeout(r, 120*time.Second)
 	defer cancel()
-	task, err := mp.EnterMaintenance(ctx, chi.URLParam(r, "hostID"), body.Evacuate)
+	task, err := mp.EnterMaintenance(ctx, pathParam(r, "hostID"), body.Evacuate)
 	if err != nil {
-		authz.WriteError(w, r, vmProviderError(err))
+		writeVMError(w, r, err)
 		return
 	}
 	ok(w, task)
@@ -60,9 +58,9 @@ func (s *Server) VMHostExitMaintenance(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := contextWithTimeout(r, 30*time.Second)
 	defer cancel()
-	task, err := mp.ExitMaintenance(ctx, chi.URLParam(r, "hostID"))
+	task, err := mp.ExitMaintenance(ctx, pathParam(r, "hostID"))
 	if err != nil {
-		authz.WriteError(w, r, vmProviderError(err))
+		writeVMError(w, r, err)
 		return
 	}
 	ok(w, task)

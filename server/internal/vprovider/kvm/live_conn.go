@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	libvirt "github.com/digitalocean/go-libvirt"
@@ -541,4 +542,38 @@ func detectVirtType(l *libvirt.Libvirt, driverURI, forced string) (virtType, not
 		return "qemu", tcgNote
 	}
 	return offered[0], ""
+}
+
+// sideConn opens a SECOND libvirt connection to the same endpoint, for one bulk data
+// stream (volume download / upload). go-libvirt delivers stream data on the
+// connection's single reader loop: while a slow or stalled consumer is not reading,
+// every other call on that connection waits behind it — an export whose consumer
+// made another libvirt call before reading froze the whole provider (found on a real
+// host, V2V migration). A stream on its own connection can only ever block itself.
+// The caller must call the returned close function when the stream is over.
+func (b *liveBackend) sideConn() (*libvirt.Libvirt, func(), error) {
+	conn, err := b.dial()
+	if err != nil {
+		return nil, nil, fmt.Errorf("kvm: dial libvirt %s://%s for a data stream: %w", b.es.transport, b.es.addr, err)
+	}
+	l := libvirt.New(conn)
+	uri := libvirt.QEMUSystem
+	if b.driverURI != "" {
+		uri = libvirt.ConnectURI(b.driverURI)
+	}
+	_ = conn.SetDeadline(time.Now().Add(liveHandshakeTimeout))
+	if err := l.ConnectToURI(uri); err != nil {
+		_ = conn.Close()
+		return nil, nil, fmt.Errorf("kvm: libvirt Connect handshake for a data stream: %w", err)
+	}
+	_ = conn.SetDeadline(time.Time{})
+	var once sync.Once
+	closeFn := func() {
+		once.Do(func() {
+			// Closing the socket first unblocks a stream that is stuck mid-transfer.
+			_ = conn.Close()
+			_ = l.Disconnect()
+		})
+	}
+	return l, closeFn, nil
 }

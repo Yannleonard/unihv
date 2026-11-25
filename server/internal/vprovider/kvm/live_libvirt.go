@@ -1074,6 +1074,7 @@ func (b *liveBackend) resizeDisk(uuid, diskID string, newCapacityGB float64) err
 		s := libvirtState(st)
 		running = s == domRunning || s == domBlocked
 	}
+	volResized := false
 	if dk.source != "" {
 		if vol, verr := l.StorageVolLookupByPath(dk.source); verr == nil {
 			if _, capBytes, _, ierr := l.StorageVolGetInfo(vol); ierr == nil {
@@ -1093,8 +1094,19 @@ func (b *liveBackend) resizeDisk(uuid, diskID string, newCapacityGB float64) err
 					b.fail(rerr)
 					return mapResizeErr(rerr)
 				}
+				volResized = true
 			}
 		}
+	}
+	if !running {
+		// A shut-off domain has no block device to resize: libvirt answers
+		// "Requested operation is not valid: domain is not running" (seen on a real
+		// KVM host). The volume resize above IS the offline resize; without a storage
+		// volume behind the disk there is nothing we can grow.
+		if volResized {
+			return nil
+		}
+		return fmt.Errorf("%w: the disk is not a libvirt storage volume, so it can only be resized while the VM is running", vp.ErrConflict)
 	}
 	// DomainBlockResize takes the disk's TARGET dev (e.g. "vda") and a size; with the
 	// BYTES flag the size is interpreted as bytes (default is KiB). On a RUNNING
@@ -2083,4 +2095,24 @@ func (b *liveBackend) resolveNICNetwork(n libvirtNIC) libvirtNIC {
 		n.Network = b.networkName(n.Network)
 	}
 	return n
+}
+
+// forceOff hard-powers a domain off (DomainDestroy): the guest gets no shutdown
+// request. A domain that is already shut off is a conflict, never a silent success.
+func (b *liveBackend) forceOff(uuid string) error {
+	l, dom, ok := b.domainHandle(uuid)
+	if !ok {
+		if l == nil {
+			return errNoConn
+		}
+		return vp.ErrNotFound
+	}
+	if st, _, err := l.DomainGetState(dom, 0); err == nil && libvirtState(st) == domShutoff {
+		return fmt.Errorf("%w: the VM is already powered off", vp.ErrConflict)
+	}
+	if err := l.DomainDestroy(dom); err != nil {
+		b.fail(err)
+		return mapLibvirtErr(err)
+	}
+	return nil
 }

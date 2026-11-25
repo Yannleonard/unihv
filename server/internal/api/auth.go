@@ -113,7 +113,7 @@ func (s *Server) bootstrapRequired(ctx context.Context) bool {
 // transaction. Single-shot and race-guarded.
 func (s *Server) Bootstrap(w http.ResponseWriter, r *http.Request) {
 	if !s.bootstrapRequired(r.Context()) {
-		authz.WriteError(w, r, authz.ErrBootstrapRequired)
+		authz.WriteError(w, r, errAlreadyInitialized)
 		return
 	}
 	var req bootstrapRequest
@@ -143,7 +143,7 @@ func (s *Server) Bootstrap(w http.ResponseWriter, r *http.Request) {
 	u, err := s.store.BootstrapFirstAdmin(r.Context(), store.NewUUID(), req.Username, req.Email, hash, store.NewUUID())
 	if err != nil {
 		if errors.Is(err, store.ErrBootstrapAlreadyDone) {
-			authz.WriteError(w, r, authz.ErrBootstrapRequired)
+			authz.WriteError(w, r, errAlreadyInitialized)
 			return
 		}
 		writeMapped(w, r, err)
@@ -166,27 +166,44 @@ func (s *Server) Login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
+	// Local sign-ins are audited like the LDAP/OIDC ones (the route is wrapped by
+	// AuditWrap). The password is NEVER recorded; an unknown username is truncated.
+	authz.AddAuditDetail(r, "authSource", "local")
+	loginDenied := func(reason string) {
+		authz.AddAuditDetail(r, "reason", reason)
+		authz.SetAuditResult(r, "denied")
+	}
 
 	u, err := s.store.GetUserByUsername(ctx, req.Username)
 	if err != nil {
+		name := req.Username
+		if len(name) > 64 {
+			name = name[:64]
+		}
+		authz.SetAuditTarget(r, "user", "", name)
+		loginDenied("unknown_user")
 		// Run a dummy hash to equalize timing and avoid user enumeration.
 		_, _ = authz.VerifyPassword(req.Password, dummyHash)
 		authz.WriteError(w, r, authz.ErrUnauthenticated)
 		return
 	}
 
+	authz.SetAuditTarget(r, "user", u.ID, u.Username)
 	now := time.Now().Unix()
 	if u.LockedUntil != nil && *u.LockedUntil > now {
+		loginDenied("account_locked")
 		authz.WriteError(w, r, authz.ErrAccountLocked)
 		return
 	}
 	if !u.IsActive {
+		loginDenied("account_disabled")
 		authz.WriteError(w, r, authz.ErrUnauthenticated)
 		return
 	}
 
 	matched, verr := authz.VerifyPassword(req.Password, u.PasswordHash)
 	if verr != nil || !matched {
+		loginDenied("bad_password")
 		_, _ = s.store.RecordLoginFailure(ctx, u.ID, loginFailThreshold, loginLockDuration)
 		authz.WriteError(w, r, authz.ErrUnauthenticated)
 		return
@@ -200,6 +217,8 @@ func (s *Server) Login(w http.ResponseWriter, r *http.Request) {
 	}
 	s.setAuthCookies(w, r, rawID, csrf)
 
+	authz.AddAuditDetail(r, "requiresTotp", u.TOTPEnabled)
+	authz.SetAuditResult(r, "success")
 	if u.TOTPEnabled {
 		authz.WriteJSON(w, http.StatusOK, map[string]any{
 			"requiresTotp": true,
@@ -540,3 +559,12 @@ func (s *Server) effectivePermissions(ctx context.Context, userID string) ([]str
 // dummyHash is a precomputed argon2id hash used to equalize login timing for
 // unknown usernames (anti-enumeration). Its plaintext is irrelevant.
 const dummyHash = "$argon2id$v=19$m=19456,t=2,p=1$YWJjZGVmZ2hpamtsbW5vcA$Wm9sYW5kb3JmZ2hpamtsbW5vcHFyc3R1dnd4eXphYmM"
+
+// errAlreadyInitialized is returned by POST /bootstrap once the instance has been
+// initialised. It is a 409 with its own code: reusing bootstrap_required here
+// told the caller the exact opposite ("has not been initialized yet").
+var errAlreadyInitialized = &authz.APIError{
+	Status:  http.StatusConflict,
+	Code:    "already_initialized",
+	Message: "This instance has already been initialized. Sign in instead.",
+}

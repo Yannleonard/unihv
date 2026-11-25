@@ -374,11 +374,16 @@ func xapiSentinel(code string) error {
 		"VM_LACKS_FEATURE_SHUTDOWN", "VM_LACKS_FEATURE_SUSPEND", "VDI_IN_USE",
 		"VBD_NOT_EMPTY", "VBD_IS_EMPTY", "DEVICE_ALREADY_ATTACHED",
 		"DEVICE_ALREADY_DETACHED", "DEVICE_ALREADY_EXISTS", "NO_HOSTS_AVAILABLE",
-		"HOST_DISABLED", "SR_FULL", "MAP_DUPLICATE_KEY":
+		"HOST_DISABLED", "SR_FULL", "MAP_DUPLICATE_KEY", "VM_NO_SUSPEND_SR",
+		"VM_NO_CRASHDUMP_SR", "SR_HAS_NO_PBDS", "SR_NOT_ATTACHED", "VDI_NOT_MANAGED",
+		"VDI_IS_A_PHYSICAL_DEVICE", "VDI_READONLY", "VDI_NOT_AVAILABLE", "VM_HVM_REQUIRED",
+		"CANNOT_EVACUATE_HOST", "HOST_IN_USE", "VM_UNSAFE_BOOT", "VBD_NOT_UNPLUGGABLE",
+		"HA_OPERATION_WOULD_BREAK_FAILOVER_PLAN", "VM_MEMORY_SIZE_TOO_LOW":
 		return vp.ErrConflict
 	case "INVALID_VALUE", "FIELD_TYPE_ERROR", "VALUE_NOT_SUPPORTED",
 		"MESSAGE_PARAMETER_COUNT_MISMATCH", "INVALID_DEVICE", "MAC_INVALID",
-		"MAC_DUPLICATE", "MEMORY_CONSTRAINT_VIOLATION", "VBD_NOT_REMOVABLE_MEDIA":
+		"MAC_DUPLICATE", "MEMORY_CONSTRAINT_VIOLATION", "VBD_NOT_REMOVABLE_MEDIA",
+		"VBD_CDS_MUST_BE_READONLY", "VDI_INCOMPATIBLE_TYPE":
 		return vp.ErrInvalidSpec
 	case "MESSAGE_METHOD_UNKNOWN", "MESSAGE_REMOVED", "NOT_IMPLEMENTED",
 		"FEATURE_RESTRICTED", "LICENCE_RESTRICTION",
@@ -388,17 +393,112 @@ func xapiSentinel(code string) error {
 	return nil
 }
 
-// mapXapiErr wraps a XAPI Failure with the matching contract sentinel while keeping
-// the XAPI code + parameters in the message (errors.Is finds the sentinel,
-// errors.As finds the *xapiFault). Transport errors and unmapped codes are returned
-// unchanged: they are still errors, never a success.
+// xapiHint returns a sentence a human can act on for the common XAPI error codes
+// ("" when there is nothing better to say than the code itself). It only rephrases
+// what XAPI reported: the raw code and parameters always stay in the error.
+func xapiHint(f *xapiFault) string {
+	arg := func(i int) string {
+		if i < len(f.params) {
+			return f.params[i]
+		}
+		return "?"
+	}
+	switch f.code {
+	case "VM_BAD_POWER_STATE": // vm, expected, actual
+		return fmt.Sprintf("the VM is %s but this operation needs it %s", arg(3), arg(2))
+	case "VM_LACKS_FEATURE", "VM_LACKS_FEATURE_SUSPEND", "VM_LACKS_FEATURE_SHUTDOWN", "VM_MISSING_PV_DRIVERS":
+		return "the guest cannot do this: it needs the Xen guest tools (PV drivers) installed and running"
+	case "HANDLE_INVALID": // class, ref
+		return fmt.Sprintf("the %s object does not exist (any more)", arg(1))
+	case "UUID_INVALID":
+		return fmt.Sprintf("no %s has that uuid", arg(1))
+	case "SR_FULL": // requested, maximum
+		return fmt.Sprintf("the storage repository is full (%s bytes requested, %s available)", arg(1), arg(2))
+	case "VDI_IN_USE":
+		return "the virtual disk is in use (attached to a running VM, or busy with another operation)"
+	case "OPERATION_NOT_ALLOWED":
+		return "XAPI does not allow this operation on the object in its current state"
+	case "OTHER_OPERATION_IN_PROGRESS":
+		return "another operation is in progress on this object; retry when it has finished"
+	case "VM_REQUIRES_SR": // vm, sr
+		return "the VM uses a storage repository the target host cannot see"
+	case "HOST_NOT_ENOUGH_FREE_MEMORY": // needed, available
+		return fmt.Sprintf("the host does not have enough free memory (%s bytes needed, %s free)", arg(1), arg(2))
+	case "NO_HOSTS_AVAILABLE":
+		return "no host can run this VM (not enough free memory or CPU, or every host is disabled)"
+	case "HOST_DISABLED":
+		return "the host is disabled (in maintenance)"
+	case "HOST_OFFLINE":
+		return "the host is offline"
+	case "CANNOT_EVACUATE_HOST":
+		return "the host cannot be evacuated: some of its VMs cannot move to another host"
+	case "SESSION_INVALID":
+		return "the XAPI session is no longer valid"
+	case "SESSION_AUTHENTICATION_FAILED":
+		return "XAPI rejected the user name or password"
+	case "VM_IS_TEMPLATE":
+		return "the VM is a template; convert it back to a VM first"
+	case "VM_NO_SUSPEND_SR":
+		return "the pool has no suspend-image storage repository configured"
+	case "VM_HVM_REQUIRED":
+		return "the operation needs an HVM guest"
+	case "VBD_NOT_EMPTY":
+		return "the CD drive already holds a medium"
+	case "VBD_IS_EMPTY":
+		return "the CD drive is empty"
+	case "VBD_NOT_REMOVABLE_MEDIA":
+		return "the device is not a removable (CD) drive"
+	case "VBD_NOT_UNPLUGGABLE":
+		return "the disk cannot be unplugged while the VM runs"
+	case "DEVICE_ALREADY_ATTACHED":
+		return "the device is already attached"
+	case "DEVICE_ALREADY_DETACHED":
+		return "the device is already detached"
+	case "VDI_READONLY":
+		return "the virtual disk is read-only"
+	case "VDI_IS_A_PHYSICAL_DEVICE":
+		return "the volume is a physical device (e.g. a host DVD drive), not a virtual disk"
+	case "SR_OPERATION_NOT_SUPPORTED":
+		return "this type of storage repository does not support the operation"
+	case "SR_HAS_NO_PBDS", "SR_NOT_ATTACHED":
+		return "the storage repository is not attached to any host"
+	case "MEMORY_CONSTRAINT_VIOLATION":
+		return "memory limits must satisfy static_min <= dynamic_min <= dynamic_max <= static_max"
+	case "MESSAGE_REMOVED", "MESSAGE_METHOD_UNKNOWN", "NOT_IMPLEMENTED":
+		return "this XAPI version does not provide the operation"
+	case "VM_SNAPSHOT_WITH_QUIESCE_NOT_SUPPORTED":
+		return "a quiesced snapshot is not available for this guest"
+	case "LICENCE_RESTRICTION", "FEATURE_RESTRICTED":
+		return "the host's licence does not include this feature"
+	case "MAC_INVALID":
+		return "the MAC address is not valid"
+	case "MAC_DUPLICATE":
+		return "the MAC address is already in use"
+	}
+	return ""
+}
+
+// mapXapiErr wraps a XAPI Failure with the matching contract sentinel and a readable
+// hint while keeping the XAPI code + parameters in the message (errors.Is finds the
+// sentinel, errors.As finds the *xapiFault). Transport errors are returned unchanged
+// and unmapped codes keep no sentinel: they are still errors, never a success.
 func mapXapiErr(err error) error {
 	var f *xapiFault
 	if err == nil || !errors.As(err, &f) {
 		return err
 	}
-	if s := xapiSentinel(f.code); s != nil && !errors.Is(err, s) {
+	hint := xapiHint(f)
+	s := xapiSentinel(f.code)
+	if s != nil && errors.Is(err, s) {
+		return err
+	}
+	switch {
+	case s != nil && hint != "":
+		return fmt.Errorf("%w: %s (%w)", s, hint, err)
+	case s != nil:
 		return fmt.Errorf("%w: %w", s, err)
+	case hint != "":
+		return fmt.Errorf("%s (%w)", hint, err)
 	}
 	return err
 }

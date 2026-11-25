@@ -19,7 +19,7 @@ export class ErrorBoundary extends Component<Props, State> {
 
   componentDidCatch(error: Error, info: ErrorInfo): void {
     // eslint-disable-next-line no-console
-    console.error("Castor UI render error:", error, info.componentStack);
+    console.error("UniHV UI render error:", error, info.componentStack);
   }
 
   render(): ReactNode {

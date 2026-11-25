@@ -13,6 +13,8 @@ const STATE_COLOR: Record<WorkloadState, string> = {
 
 const HOST_COLOR: Record<HostStatus, string> = {
   connected: "var(--state-running)",
+  // No container engine on this host: a neutral fact, not a fault.
+  not_connected: "var(--state-unknown)",
   down: "var(--danger)",
   pending: "var(--state-pending)",
 };

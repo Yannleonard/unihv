@@ -1,36 +1,42 @@
-// ui/src/components/StatCard.tsx — dashboard metric tile.
-import type { ReactNode } from "react";
+// ui/src/components/StatCard.tsx — metric tile (label, big figure, one-line detail).
+import type { KeyboardEvent, ReactNode } from "react";
 
 interface Props {
   label: string;
   value: ReactNode;
   sub?: ReactNode;
   icon?: ReactNode;
-  accent?: string; // CSS color for the icon/value accent
+  accent?: string; // CSS color for the icon accent
   onClick?: () => void;
 }
 
-export function StatCard({ label, value, sub, icon, accent = "var(--accent)", onClick }: Props) {
+export function StatCard({ label, value, sub, icon, accent, onClick }: Props) {
+  const onKeyDown = onClick
+    ? (e: KeyboardEvent<HTMLDivElement>) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          onClick();
+        }
+      }
+    : undefined;
   return (
     <div
-      className="card card-pad"
-      style={{
-        display: "flex",
-        flexDirection: "column",
-        gap: "var(--sp-2)",
-        cursor: onClick ? "pointer" : undefined,
-      }}
+      className={`stat-card${onClick ? " is-click" : ""}`}
       onClick={onClick}
+      onKeyDown={onKeyDown}
       role={onClick ? "button" : undefined}
+      tabIndex={onClick ? 0 : undefined}
     >
-      <div className="row" style={{ justifyContent: "space-between" }}>
-        <span className="text-sm muted">{label}</span>
-        {icon ? <span style={{ color: accent, opacity: 0.85 }}>{icon}</span> : null}
+      <div className="stat-card-top">
+        <span className="stat-card-label">{label}</span>
+        {icon ? (
+          <span className="stat-card-icon" style={accent ? { color: accent } : undefined} aria-hidden>
+            {icon}
+          </span>
+        ) : null}
       </div>
-      <div style={{ fontSize: "var(--fs-2xl)", fontWeight: "var(--fw-bold)", lineHeight: 1.1, color: "var(--text-primary)" }}>
-        {value}
-      </div>
-      {sub ? <div className="text-xs muted">{sub}</div> : null}
+      <div className="stat-card-value">{value}</div>
+      {sub ? <div className="stat-card-sub">{sub}</div> : null}
     </div>
   );
 }

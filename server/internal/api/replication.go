@@ -41,6 +41,12 @@ func (in replPolicyInput) validate() error {
 	if in.IntervalSeconds < 0 || in.Retain < 0 {
 		return authz.Errorf(authz.ErrValidation, "intervalSeconds and retain must be non-negative")
 	}
+	// Each cycle replaces the previous replica: exactly ONE replica is kept. A
+	// retention count is therefore refused explicitly instead of being stored and
+	// silently ignored (omitted / 0 / 1 all mean "keep the latest replica").
+	if in.Retain > 1 {
+		return authz.Errorf(authz.ErrValidation, "retain is not supported: each replication cycle replaces the previous replica, so exactly one replica is kept. Omit retain (or send 1).")
+	}
 	return nil
 }
 
@@ -52,6 +58,9 @@ type replPolicyView struct {
 
 func (s *Server) toReplView(p *store.ReplicationPolicy) replPolicyView {
 	v := replPolicyView{ReplicationPolicy: *p}
+	// Exactly one replica is ever kept (see replPolicyInput.validate); report that
+	// rather than a stored retention count nothing honours.
+	v.Retain = 1
 	if st, ok := s.replEng.State(p.ID); ok {
 		v.State = st
 	}
@@ -72,7 +81,7 @@ func toEnginePolicy(p *store.ReplicationPolicy) replication.Policy {
 func (s *Server) ListReplicationPolicies(w http.ResponseWriter, r *http.Request) {
 	rows, err := s.store.ListReplicationPolicies(r.Context())
 	if err != nil {
-		authz.WriteError(w, r, err)
+		writeMapped(w, r, err)
 		return
 	}
 	out := make([]replPolicyView, 0, len(rows))
@@ -86,7 +95,7 @@ func (s *Server) ListReplicationPolicies(w http.ResponseWriter, r *http.Request)
 func (s *Server) GetReplicationPolicy(w http.ResponseWriter, r *http.Request) {
 	p, err := s.store.GetReplicationPolicy(r.Context(), chi.URLParam(r, "id"))
 	if err != nil {
-		authz.WriteError(w, r, err)
+		writeMapped(w, r, err)
 		return
 	}
 	ok(w, s.toReplView(p))
@@ -108,11 +117,11 @@ func (s *Server) CreateReplicationPolicy(w http.ResponseWriter, r *http.Request)
 		ID: store.NewUUID(), Name: in.Name,
 		SourceProviderID: in.SourceProviderID, SourceVMID: in.SourceVMID,
 		TargetProviderID: in.TargetProviderID, TargetHostID: in.TargetHostID,
-		IntervalSeconds: in.IntervalSeconds, Retain: in.Retain, Enabled: in.Enabled,
+		IntervalSeconds: in.IntervalSeconds, Retain: 1, Enabled: in.Enabled,
 		Status: string(replication.StatusIdle),
 	}
 	if err := s.store.CreateReplicationPolicy(r.Context(), rec); err != nil {
-		authz.WriteError(w, r, err)
+		writeMapped(w, r, err)
 		return
 	}
 	s.replEng.Upsert(toEnginePolicy(rec))
@@ -124,7 +133,7 @@ func (s *Server) DeleteReplicationPolicy(w http.ResponseWriter, r *http.Request)
 	id := chi.URLParam(r, "id")
 	s.replEng.Remove(id)
 	if err := s.store.DeleteReplicationPolicy(r.Context(), id); err != nil {
-		authz.WriteError(w, r, err)
+		writeMapped(w, r, err)
 		return
 	}
 	noContent(w)
@@ -134,13 +143,13 @@ func (s *Server) DeleteReplicationPolicy(w http.ResponseWriter, r *http.Request)
 func (s *Server) RunReplicationPolicy(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
 	if _, err := s.store.GetReplicationPolicy(r.Context(), id); err != nil {
-		authz.WriteError(w, r, err)
+		writeMapped(w, r, err)
 		return
 	}
 	if _, ok := s.replEng.State(id); !ok {
 		// Engine lost the policy (e.g. after a restart with persistence) — re-register.
 		if p, err := s.store.GetReplicationPolicy(r.Context(), id); err == nil {
-			s.replEng.Upsert(toEnginePolicy(p))
+			s.restoreReplPolicy(p)
 		}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
@@ -157,7 +166,7 @@ func (s *Server) RunReplicationPolicy(w http.ResponseWriter, r *http.Request) {
 func (s *Server) FailoverReplicationPolicy(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
 	if _, err := s.store.GetReplicationPolicy(r.Context(), id); err != nil {
-		authz.WriteError(w, r, err)
+		writeMapped(w, r, err)
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Minute)
@@ -172,7 +181,7 @@ func (s *Server) FailoverReplicationPolicy(w http.ResponseWriter, r *http.Reques
 
 // LoadReplicationPolicies registers + starts all enabled persisted policies. Called
 // once at startup AFTER hypervisor connections are loaded (so the source/target
-// providers are registered). Best-effort, mirroring LoadHypervisorConnections.
+// providers are registered). Best-effort, like the hypervisor supervisor.
 func (s *Server) LoadReplicationPolicies(ctx context.Context) {
 	s.replEng.Start()
 	rows, err := s.store.ListReplicationPolicies(ctx)
@@ -180,11 +189,9 @@ func (s *Server) LoadReplicationPolicies(ctx context.Context) {
 		return
 	}
 	for _, p := range rows {
-		// Do not auto-resume a failed-over policy.
-		if p.Status == string(replication.StatusFailedOver) {
-			continue
-		}
-		s.replEng.Upsert(toEnginePolicy(p))
+		// A failed-over policy is restored too (so its replica/state stay visible and
+		// it cannot be replicated again); the engine never schedules it.
+		s.restoreReplPolicy(p)
 	}
 }
 
@@ -207,4 +214,19 @@ func (s *Server) mountReplicationRoutes(pr chi.Router) {
 		Post("/replication/policies/{id}/run", s.RunReplicationPolicy)
 	pr.With(az.AuditWrap("replication.policy.failover"), az.RequireAAL, az.RequirePermission("replication.write", nil)).
 		Post("/replication/policies/{id}/failover", s.FailoverReplicationPolicy)
+}
+
+// restoreReplPolicy registers a persisted policy in the engine together with its
+// durable DR summary (replica VM id, last sync time, status), so a restart does
+// not forget the replica.
+func (s *Server) restoreReplPolicy(p *store.ReplicationPolicy) {
+	d := replication.Durable{
+		Status:      replication.Status(p.Status),
+		ReplicaVMID: p.ReplicaVMID,
+		LastError:   p.LastError,
+	}
+	if p.LastSyncAt > 0 {
+		d.LastSyncAt = time.Unix(p.LastSyncAt, 0).UTC()
+	}
+	s.replEng.Restore(toEnginePolicy(p), d)
 }

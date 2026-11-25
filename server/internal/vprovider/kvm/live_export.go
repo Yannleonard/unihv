@@ -8,7 +8,6 @@ package kvm
 import (
 	"context"
 	"encoding/xml"
-	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -269,14 +268,21 @@ func (b *liveBackend) streamVolume(ctx context.Context, l *libvirt.Libvirt, vol 
 		size = int64(phys)
 		_ = typ
 	}
+	// The download runs on its own connection (see sideConn): the consumer may be
+	// slow, or call the provider again before reading, without stalling it.
+	sl, closeSide, err := b.sideConn()
+	if err != nil {
+		return nil, 0, err
+	}
 	pr, pw := io.Pipe()
-	sctx, cancel := context.WithCancel(ctx)
+	sctx, cancelCtx := context.WithCancel(ctx)
+	cancel := func() { cancelCtx(); closeSide() }
 	go func() {
-		err := l.StorageVolDownload(vol, ctxWriter{sctx, pw}, 0, 0, 0)
+		defer closeSide()
+		err := sl.StorageVolDownload(vol, ctxWriter{sctx, pw}, 0, 0, 0)
 		if err != nil {
-			if isTransportError(err) && !errors.Is(err, context.Canceled) && !errors.Is(err, io.ErrClosedPipe) {
-				b.fail(err)
-			}
+			// A failure here is the side connection's: it says nothing about the
+			// health of the provider's main connection.
 			_ = pw.CloseWithError(fmt.Errorf("export: volume download failed: %w", err))
 			return
 		}

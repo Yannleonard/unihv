@@ -119,8 +119,16 @@ func (b *liveBackend) importDisk(spec vp.DiskImportSpec, r io.Reader) (*vp.Volum
 		return nil, mapLibvirtErr(err)
 	}
 	counted := &countingReader{r: r}
-	if err := l.StorageVolUpload(vol, counted, 0, uint64(spec.SizeBytes), 0); err != nil {
-		b.fail(err)
+	// The upload runs on its own connection (see sideConn) so a slow source cannot
+	// stall the provider's other calls for the length of the transfer.
+	ul, closeSide, err := b.sideConn()
+	if err != nil {
+		_ = l.StorageVolDelete(vol, libvirt.StorageVolDeleteNormal)
+		return nil, err
+	}
+	err = ul.StorageVolUpload(vol, counted, 0, uint64(spec.SizeBytes), 0)
+	closeSide()
+	if err != nil {
 		_ = l.StorageVolDelete(vol, libvirt.StorageVolDeleteNormal)
 		return nil, fmt.Errorf("disk import upload failed: %w", mapLibvirtErr(err))
 	}

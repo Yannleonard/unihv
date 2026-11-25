@@ -76,6 +76,7 @@ func TestLive_Capabilities(t *testing.T) {
 		"metrics": vp.CapMetrics, "clone": vp.CapClone, "migrate": vp.CapMigrate, "export": vp.CapExport,
 		"events": vp.CapEvents, "snapshot": vp.CapSnapshot, "maintenance": vp.CapMaintenance,
 		"templates": vp.CapTemplates, "disk_resize": vp.CapDiskResize, "hotplug": vp.CapHotPlug,
+		"storage_write": vp.CapStorageWrite, "guest_agent": vp.CapGuestAgent, "resource_control": vp.CapResourceControl,
 	} {
 		if !caps.Has(bit) {
 			t.Errorf("LiveCaps must advertise %s", name)
@@ -83,8 +84,7 @@ func TestLive_Capabilities(t *testing.T) {
 	}
 	// Not implemented for XAPI: must NOT be advertised.
 	for name, bit := range map[string]vp.CapabilityMatrix{
-		"console": vp.CapConsole, "network_write": vp.CapNetworkWrite, "storage_write": vp.CapStorageWrite,
-		"guest_agent": vp.CapGuestAgent, "resource_control": vp.CapResourceControl, "disk_qos": vp.CapDiskQoS,
+		"console": vp.CapConsole, "network_write": vp.CapNetworkWrite, "disk_qos": vp.CapDiskQoS,
 		"storage_migrate": vp.CapStorageMigrate, "disk_import": vp.CapDiskImport,
 	} {
 		if caps.Has(bit) {
@@ -181,7 +181,7 @@ func TestLive_Inventory(t *testing.T) {
 	}
 
 	srs, err := p.ListStorage(ctx)
-	if err != nil || len(srs) != 3 {
+	if err != nil || len(srs) != 4 {
 		t.Fatalf("storage: %+v, %v", srs, err)
 	}
 	for _, sr := range srs {

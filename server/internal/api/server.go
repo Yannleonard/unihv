@@ -50,6 +50,13 @@ type Server struct {
 	// a storage backend, with retention pruning + restore. Scheduling starts in
 	// LoadVMBackupPolicies (called from main after providers are registered).
 	backupEng *bk.Engine
+
+	// hv supervises the life of hypervisor connections: serialized (re)connects,
+	// periodic health checks, reconnect backoff. See hvsupervisor.go.
+	hv *hvSupervisor
+
+	// guacd caches the reachability of the console proxy (see console.go).
+	guacd guacdProbe
 }
 
 // NewServer constructs the API server. vreg is the hypervisor registry (may be an
@@ -67,6 +74,7 @@ func NewServer(cfg *config.Config, st *store.Store, az *authz.Deps, guard *authz
 		manager: mgr,
 		reg:     reg,
 		vreg:    vreg,
+		hv:      newHVSupervisor(),
 	}
 	s.agg = inventory.New(vreg, containerSnapshotAdapter{mgr: mgr})
 	s.migEng = migrate.New(vreg, nil) // nil -> qemu-img converter (passthrough fallback)
@@ -143,10 +151,10 @@ func noContent(w http.ResponseWriter) {
 }
 
 // ok writes a 200 JSON response.
-func ok(w http.ResponseWriter, v any) { authz.WriteJSON(w, http.StatusOK, v) }
+func ok(w http.ResponseWriter, v any) { authz.WriteJSON(w, http.StatusOK, jsonView(v)) }
 
 // created writes a 201 JSON response.
-func created(w http.ResponseWriter, v any) { authz.WriteJSON(w, http.StatusCreated, v) }
+func created(w http.ResponseWriter, v any) { authz.WriteJSON(w, http.StatusCreated, jsonView(v)) }
 
 // ActionResult is the body for a successful mutating action.
 type ActionResult struct {
@@ -166,4 +174,31 @@ func readPlainLines(rc io.Reader, fn func(line string)) {
 	for sc.Scan() {
 		fn(sc.Text())
 	}
+}
+
+// taskView serializes a provider task without a zero finishedAt. encoding/json
+// cannot omit a zero time.Time through `omitempty`, so a still-running task used
+// to carry "finishedAt":"0001-01-01T00:00:00Z"; the shallower FinishedAt pointer
+// here shadows the embedded field and is omitted while nil.
+type taskView struct {
+	*vprovider.Task
+	FinishedAt *time.Time `json:"finishedAt,omitempty"`
+}
+
+// jsonView normalises response values whose wire form needs fixing at the API
+// layer (types owned by other packages). Everything else passes through.
+func jsonView(v any) any {
+	t, isTask := v.(*vprovider.Task)
+	if !isTask {
+		return v
+	}
+	if t == nil {
+		return v
+	}
+	tv := taskView{Task: t}
+	if !t.FinishedAt.IsZero() {
+		f := t.FinishedAt
+		tv.FinishedAt = &f
+	}
+	return tv
 }

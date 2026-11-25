@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"strings"
 	"time"
@@ -11,6 +12,7 @@ import (
 	"github.com/gtek-it/castor/server/internal/authz"
 	"github.com/gtek-it/castor/server/internal/storage"
 	"github.com/gtek-it/castor/server/internal/store"
+	"github.com/gtek-it/castor/server/internal/vprovider"
 )
 
 // storageBackendView is the API representation of a storage backend. It NEVER
@@ -76,8 +78,9 @@ func (in storageBackendInput) validate() error {
 
 // toConfig builds a storage.Config from the input, resolving the libvirt endpoint
 // for the SAN/NAS family from the target KVM provider (so the pool is defined on
-// the right libvirt host).
-func (s *Server) toConfig(in storageBackendInput) storage.Config {
+// the right libvirt host). It fails when that provider cannot be used: probing a
+// different host than the one asked for would report a false success.
+func (s *Server) toConfig(in storageBackendInput) (storage.Config, error) {
 	cfg := storage.Config{
 		Type:       storage.Type(in.Type),
 		Name:       in.Name,
@@ -89,25 +92,37 @@ func (s *Server) toConfig(in storageBackendInput) storage.Config {
 		ProviderID: in.ProviderID,
 	}
 	if storage.IsSAN(cfg.Type) {
-		cfg.LibvirtEndpoint = s.libvirtEndpointForProvider(in.ProviderID)
+		ep, err := s.libvirtEndpointForProvider(in.ProviderID, cfg.Type)
+		if err != nil {
+			return cfg, err
+		}
+		cfg.LibvirtEndpoint = ep
 	}
-	return cfg
+	return cfg, nil
 }
 
 // libvirtEndpointForProvider resolves the libvirt RPC endpoint of a registered KVM
-// provider so the SAN/NAS pool is defined on that host. When no provider is given
-// or it is not a libvirt endpoint provider, the empty string falls back to the
-// local libvirt socket (the host UniHV itself runs on).
-func (s *Server) libvirtEndpointForProvider(providerID string) string {
-	if providerID == "" {
-		return ""
+// provider so the SAN/NAS pool is defined on THAT host. An empty providerID means
+// "the libvirt of the host UniHV runs on" and yields "". A providerID that is
+// unknown, is not a KVM provider, or does not expose its libvirt endpoint is an
+// ERROR: silently falling back to the local libvirt would run the test (and the
+// backups) against the wrong host and could report success for it.
+func (s *Server) libvirtEndpointForProvider(providerID string, t storage.Type) (string, error) {
+	if strings.TrimSpace(providerID) == "" {
+		return "", nil
 	}
-	if p, ok := s.vreg.Get(providerID); ok {
-		if le, ok := p.(interface{ LibvirtEndpoint() string }); ok {
-			return le.LibvirtEndpoint()
-		}
+	p, ok := s.vreg.Get(providerID)
+	if !ok {
+		return "", fmt.Errorf("this backend type (%s) needs a KVM provider; provider %q is not connected", t, providerID)
 	}
-	return ""
+	if p.Kind() != vprovider.KindKVM {
+		return "", fmt.Errorf("this backend type (%s) needs a KVM provider; provider %q is %s", t, providerID, p.Kind())
+	}
+	le, ok := p.(interface{ LibvirtEndpoint() string })
+	if !ok || strings.TrimSpace(le.LibvirtEndpoint()) == "" {
+		return "", fmt.Errorf("this backend type (%s) needs a KVM provider that exposes its libvirt endpoint; provider %q does not, so the pool cannot be defined on that host", t, providerID)
+	}
+	return le.LibvirtEndpoint(), nil
 }
 
 // ListStorageBackends returns all registered storage backends (no secrets).
@@ -138,7 +153,12 @@ func (s *Server) TestStorageBackend(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 25*time.Second)
 	defer cancel()
-	be, err := storage.New(s.toConfig(in))
+	cfg, err := s.toConfig(in)
+	if err != nil {
+		authz.WriteError(w, r, authz.Errorf(authz.ErrValidation, "storage test failed: "+err.Error()))
+		return
+	}
+	be, err := storage.New(cfg)
 	if err != nil {
 		authz.WriteError(w, r, authz.Errorf(authz.ErrValidation, err.Error()))
 		return
@@ -214,7 +234,12 @@ func (s *Server) probeStorageBackend(ctx context.Context, rec *store.StorageBack
 		Username: rec.Username, Secret: secret, Region: rec.Region, ProviderID: rec.ProviderID,
 	}
 	if storage.IsSAN(cfg.Type) {
-		cfg.LibvirtEndpoint = s.libvirtEndpointForProvider(rec.ProviderID)
+		ep, eerr := s.libvirtEndpointForProvider(rec.ProviderID, cfg.Type)
+		if eerr != nil {
+			_ = s.store.UpdateStorageBackendStatus(ctx, rec.ID, "error", eerr.Error())
+			return
+		}
+		cfg.LibvirtEndpoint = ep
 	}
 	be, err := storage.New(cfg)
 	if err != nil {

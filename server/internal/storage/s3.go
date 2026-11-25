@@ -39,7 +39,20 @@ func newS3Backend(cfg Config) (Backend, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
-	endpoint := strings.TrimRight(strings.TrimSpace(cfg.ServiceURL), "/")
+	// A custom S3-compatible endpoint (MinIO, Ceph RGW, Scaleway, OVH...) arrives
+	// either as ServiceURL or as the backend's `endpoint` field (what the API and
+	// the UI send). It was never read from `endpoint`, so every backend silently
+	// targeted AWS. Path-style addressing (endpoint/bucket/key) is always used, so
+	// no bucket DNS vhost is needed. A scheme-less host defaults to https.
+	endpoint := strings.TrimRight(strings.TrimSpace(firstNonEmpty(cfg.ServiceURL, cfg.Endpoint)), "/")
+	if endpoint != "" && !strings.Contains(endpoint, "://") {
+		endpoint = "https://" + endpoint
+	}
+	if endpoint != "" {
+		if u, err := url.Parse(endpoint); err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
+			return nil, fmt.Errorf("s3: invalid endpoint %q (expected http(s)://host[:port])", endpoint)
+		}
+	}
 	if endpoint == "" {
 		endpoint = fmt.Sprintf("https://s3.%s.amazonaws.com", cfg.Region)
 	}

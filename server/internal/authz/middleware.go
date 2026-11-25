@@ -333,6 +333,47 @@ func (d *Deps) RequireAAL(next http.Handler) http.Handler {
 	})
 }
 
+// secondFactorExemptSuffixes are the only protected endpoints a session whose
+// second factor is still pending may reach: the TOTP challenge itself, logout,
+// and /auth/me (the UI reads it to learn that the challenge is pending).
+var secondFactorExemptSuffixes = []string{
+	"/auth/me",
+	"/auth/logout",
+	"/auth/totp/verify",
+}
+
+// SecondFactorPending reports whether u authenticated with a password only while
+// its account has TOTP enabled — i.e. the login is half-done. External-IdP
+// sessions (ldap/oidc) and API tokens never carry AMRPassword, so they are not
+// affected; users without TOTP are not affected either.
+func SecondFactorPending(u *User) bool {
+	return u != nil && u.TOTPEnabled && u.AMR == AMRPassword
+}
+
+// RequireSecondFactor refuses EVERY protected endpoint (reads included, and the
+// WebSocket) to a session whose TOTP step is still pending, except the challenge,
+// logout and /auth/me. Without it the second factor is enforced only by the UI:
+// a stolen password alone would read the whole inventory. It must run right
+// after authentication (BearerOrSession/SessionAuth).
+func (d *Deps) RequireSecondFactor(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !IsBearerAuth(r) && SecondFactorPending(UserFrom(r)) {
+			exempt := false
+			for _, sfx := range secondFactorExemptSuffixes {
+				if strings.HasSuffix(strings.TrimRight(r.URL.Path, "/"), sfx) {
+					exempt = true
+					break
+				}
+			}
+			if !exempt {
+				WriteError(w, r, Errorf(ErrAALRequired, "Two-factor verification is required to complete sign-in."))
+				return
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
 func (d *Deps) totpRequiredForMutations(ctx context.Context) bool {
 	return d.Store.GetSettingDefault(ctx, store.SettingTOTPRequiredForMut, "false") == "true"
 }

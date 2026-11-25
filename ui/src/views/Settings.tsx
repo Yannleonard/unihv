@@ -12,6 +12,7 @@ import { useAuth } from "../lib/auth";
 import { useSettings } from "../lib/hooks";
 import { PageHeader } from "../components/PageHeader";
 import { LoadingFill } from "../components/Spinner";
+import { QueryError } from "../components/QueryError";
 import { ActionButton } from "../components/ActionButton";
 import { IconPlus, IconClose, IconShield } from "../components/icons";
 import { toast, toastError } from "../lib/toast";
@@ -24,7 +25,9 @@ export function Settings() {
 
   const [totpRequired, setTotpRequired] = useState(false);
   const [labels, setLabels] = useState<string[]>([]);
-  const [ttl, setTtl] = useState(43200);
+  // Filled from the server response only — the form is never rendered from
+  // placeholder values (see the guard below).
+  const [ttl, setTtl] = useState<number | null>(null);
   const [newLabel, setNewLabel] = useState("");
   const [busy, setBusy] = useState(false);
   const [dirty, setDirty] = useState(false);
@@ -33,13 +36,30 @@ export function Settings() {
     if (settingsQ.data) {
       setTotpRequired(settingsQ.data["security.totp_required_for_mutations"]);
       setLabels(settingsQ.data["security.protected_labels"] ?? []);
-      setTtl(settingsQ.data["session.ttl_seconds"] ?? 43200);
+      setTtl(settingsQ.data["session.ttl_seconds"]);
       setDirty(false);
     }
   }, [settingsQ.data]);
 
-  if (settingsQ.isLoading) return <LoadingFill label="Loading settings…" />;
   const data = settingsQ.data;
+  // Without the server's values there is nothing truthful to edit: show the
+  // loading or error state instead of a form built from defaults.
+  if (!data) {
+    return (
+      <div className="page">
+        <PageHeader title="Settings" subtitle="Instance security and behavior." />
+        {settingsQ.error ? (
+          <QueryError what="the settings" error={settingsQ.error} onRetry={() => settingsQ.refetch()} />
+        ) : (
+          <LoadingFill label="Loading settings…" />
+        )}
+      </div>
+    );
+  }
+
+  // The server floors the sliding lifetime at 300 s (and caps it at the absolute
+  // session lifetime, which this API does not expose).
+  const ttlValid = ttl !== null && Number.isInteger(ttl) && ttl >= 300;
 
   const addLabel = () => {
     const v = newLabel.trim();
@@ -54,6 +74,7 @@ export function Settings() {
   };
 
   const save = async () => {
+    if (!ttlValid || ttl === null) return;
     setBusy(true);
     try {
       await api.settingsUpdate({
@@ -77,11 +98,15 @@ export function Settings() {
         title="Settings"
         subtitle="Instance security and behavior."
         actions={
-          <ActionButton variant="primary" disabled={!canUpdate || !dirty} loading={busy} tooltip={canUpdate ? undefined : "Requires settings.update"} onClick={save}>
+          <ActionButton variant="primary" disabled={!canUpdate || !dirty || !ttlValid} loading={busy} tooltip={canUpdate ? undefined : "Requires settings.update"} onClick={save}>
             Save changes
           </ActionButton>
         }
       />
+
+      {settingsQ.error ? (
+        <QueryError what="the settings" error={settingsQ.error} onRetry={() => settingsQ.refetch()} />
+      ) : null}
 
       <div className="card">
         <div className="card-header">
@@ -112,12 +137,25 @@ export function Settings() {
                 type="number"
                 min={300}
                 step={300}
-                value={ttl}
+                value={ttl ?? ""}
                 disabled={!canUpdate}
-                onChange={(e) => { setTtl(Number(e.target.value)); setDirty(true); }}
+                aria-label="Session lifetime in seconds"
+                aria-invalid={ttlValid ? undefined : true}
+                onChange={(e) => { setTtl(e.target.value === "" ? null : Number(e.target.value)); setDirty(true); }}
               />
-              <span className="text-sm muted">seconds ({Math.round(ttl / 3600)}h sliding window)</span>
+              <span className="text-sm muted">
+                seconds{ttlValid && ttl !== null ? ` (${Math.round((ttl / 3600) * 10) / 10} h sliding window)` : ""}
+              </span>
             </div>
+            {ttlValid ? (
+              <span className="text-xs muted">
+                Minimum 300 seconds. The server caps the value at its absolute session lifetime; the saved value is shown after saving.
+              </span>
+            ) : (
+              <span className="field-error" role="alert">
+                Enter a whole number of seconds, at least 300.
+              </span>
+            )}
           </div>
 
           <div className="col" style={{ gap: "var(--sp-2)" }}>
@@ -146,7 +184,12 @@ export function Settings() {
                   ) : null}
                 </span>
               ))}
-              {labels.length === 0 ? <span className="muted text-sm">No protected labels.</span> : null}
+              {labels.length === 0 ? (
+                <span className="muted text-sm">
+                  No labels configured. With an empty list the server falls back to its built-in label{" "}
+                  <span className="mono">io.castor.protected</span>.
+                </span>
+              ) : null}
             </div>
             {canUpdate ? (
               <div className="row" style={{ gap: "var(--sp-2)", marginTop: 4 }}>
@@ -175,9 +218,9 @@ export function Settings() {
         <div className="card-body">
           <dl className="dl">
             <dt>Instance ID</dt>
-            <dd className="mono">{data?.["instance.id"] ?? "—"}</dd>
+            <dd className="mono">{data["instance.id"] || "—"}</dd>
             <dt>Bootstrap</dt>
-            <dd>{data?.["bootstrap.completed"] ? "Completed" : "Pending"}</dd>
+            <dd>{data["bootstrap.completed"] ? "Completed" : "Pending"}</dd>
           </dl>
         </div>
       </div>

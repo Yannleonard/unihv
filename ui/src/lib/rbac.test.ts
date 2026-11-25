@@ -111,6 +111,13 @@ describe("VM infrastructure write gates", () => {
   const FULL: VMCapability[] = ["create_vm", "delete_vm", "network_write", "storage_write", "console", "list_storage"];
   const RO: VMCapability[] = ["readonly", "console"];
 
+  it("opens the console for \"console\" OR \"console_stream\" (live Xen)", () => {
+    expect(gateVMConsole(["console"], ["vm.console"]).allowed).toBe(true);
+    expect(gateVMConsole(["console_stream"], ["vm.console"]).allowed).toBe(true);
+    expect(gateVMConsole(["list_storage"], ["vm.console"]).allowed).toBe(false);
+    expect(gateVMConsole(["console_stream"], ["vm.read"]).allowed).toBe(false);
+  });
+
   it("gateVMNetworkWrite needs cap + perm", () => {
     expect(gateVMNetworkWrite(FULL, ["vm.network.write"]).allowed).toBe(true);
     expect(gateVMNetworkWrite(FULL, []).allowed).toBe(false);

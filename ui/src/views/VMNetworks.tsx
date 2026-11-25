@@ -26,20 +26,18 @@ import { IconNetworks, IconPlus, IconTrash, IconRefresh, IconSearch } from "../c
 import { toast, toastError } from "../lib/toast";
 import { shortId } from "../lib/format";
 import type { VMNetwork, VMNetworkType } from "../lib/types";
+import { ProviderOptions } from "../components/ProviderName";
+import { kindLabel, networkTypesForKind } from "../lib/vmNames";
+import { networkCreateBody, networkFormRules, validateNetworkForm } from "../lib/vmForms";
+import { QueryError } from "../components/QueryError";
 
 const EMPTY: VMNetwork[] = [];
 
-const TYPE_OPTIONS: { value: VMNetworkType; label: string }[] = [
-  { value: "bridge", label: "Bridge" },
-  { value: "nat", label: "NAT" },
-  { value: "vlan", label: "VLAN" },
-  { value: "isolated", label: "Isolated" },
-];
 
 export function VMNetworks() {
   const queryClient = useQueryClient();
   const { permissions } = useAuth();
-  const { providers } = useVMCapabilityLookup();
+  const { providers, providerName } = useVMCapabilityLookup();
 
   const [provider, setProvider] = useState("");
   // Default the provider selection to the first one once providers load.
@@ -152,11 +150,7 @@ export function VMNetworks() {
         <div className="row-wrap" style={{ gap: "var(--sp-3)" }}>
           <SelectField label="Provider" value={provider} onChange={(e) => setProvider(e.target.value)}>
             {providers.length === 0 ? <option value="">No providers</option> : null}
-            {providers.map((p) => (
-              <option key={p.id} value={p.id}>
-                {p.id} ({p.kind})
-              </option>
-            ))}
+            <ProviderOptions providers={providers} role="any" />
           </SelectField>
           <div className="row" style={{ flex: "1 1 240px", minWidth: 200, alignSelf: "flex-end" }}>
             <span className="muted">
@@ -175,23 +169,35 @@ export function VMNetworks() {
         <div className="card card-pad">
           <EmptyState icon={<IconNetworks size={40} />} title="No hypervisor provider" message="Connect a hypervisor to manage its virtual networks." />
         </div>
-      ) : query.isLoading ? (
-        <LoadingFill label="Loading networks…" />
       ) : (
-        <DataTable
-          columns={columns}
-          rows={filtered}
-          rowKey={(n) => n.id}
-          defaultSortKey="name"
-          emptyIcon={<IconNetworks size={40} />}
-          emptyTitle="No virtual networks"
-          emptyMessage="Create a network to attach virtual machines to it."
-        />
+        <>
+          {query.isError ? (
+            <QueryError what={`the networks of ${providerName(provider)}`} error={query.error} onRetry={() => query.refetch()}>
+              {query.data ? " Showing the last list that loaded." : null}
+            </QueryError>
+          ) : null}
+          {query.isLoading ? (
+            <LoadingFill label="Loading networks…" />
+          ) : query.data ? (
+            <DataTable
+              columns={columns}
+              rows={filtered}
+              rowKey={(n) => n.id}
+              defaultSortKey="name"
+              emptyIcon={<IconNetworks size={40} />}
+              emptyTitle={networks.length === 0 ? "No virtual networks" : "No network matches the search"}
+              emptyMessage={
+                networks.length === 0 ? "This hypervisor reports no virtual network." : "Clear the search to see every network."
+              }
+            />
+          ) : null}
+        </>
       )}
 
       {createOpen ? (
         <CreateNetworkModal
           pid={provider}
+          kind={providers.find((p) => p.id === provider)?.kind}
           onClose={() => setCreateOpen(false)}
           onDone={invalidate}
         />
@@ -211,11 +217,13 @@ export function VMNetworks() {
         onConfirm={async () => {
           if (!deleteTarget) return;
           try {
+            // Rejects on an HTTP error AND when the returned hypervisor task failed.
             await api.vmNetworkDelete(provider, deleteTarget.id);
             toast.success("Network removed", deleteTarget.name);
             invalidate();
           } catch (err) {
-            toastError("Remove failed", err);
+            toastError(`Network ${deleteTarget.name} was not removed`, err);
+            invalidate(); // the list may have changed even though the task failed
             throw err;
           }
         }}
@@ -227,39 +235,46 @@ export function VMNetworks() {
 
 /* ----------------------------- create form ------------------------------ */
 
-function CreateNetworkModal({ pid, onClose, onDone }: { pid: string; onClose: () => void; onDone: () => void }) {
+function CreateNetworkModal({
+  pid,
+  kind,
+  onClose,
+  onDone,
+}: {
+  pid: string;
+  kind: string | undefined;
+  onClose: () => void;
+  onDone: () => void;
+}) {
   const [name, setName] = useState("");
-  const [type, setType] = useState<VMNetworkType>("bridge");
+  // Only the network types this hypervisor kind can create are offered.
+  const typeOptions = networkTypesForKind(kind);
+  const [type, setType] = useState<VMNetworkType>((typeOptions[0]?.value ?? "bridge") as VMNetworkType);
   const [bridge, setBridge] = useState("");
   const [vlan, setVlan] = useState("");
   const [cidr, setCidr] = useState("");
   const [busy, setBusy] = useState(false);
 
-  const needsBridge = type === "bridge";
-  const needsVlan = type === "vlan";
-  const needsCidr = type === "nat" || type === "isolated";
-
-  const vlanNum = Number(vlan);
-  const valid =
-    name.trim().length > 0 &&
-    (!needsVlan || (vlan.trim() !== "" && Number.isInteger(vlanNum) && vlanNum >= 0 && vlanNum <= 4094));
+  // Which fields this hypervisor kind needs for this network type (mirrors the
+  // provider-side validation, so a request that is always rejected is not offered).
+  const rules = networkFormRules(kind, type);
+  const values = { name, type, bridge, vlan, cidr };
+  const errors = validateNetworkForm(kind, values);
+  const valid = Object.keys(errors).length === 0;
 
   const submit = async () => {
     if (!valid) return;
     setBusy(true);
     try {
-      await api.vmNetworkCreate(pid, {
-        name: name.trim(),
-        type,
-        bridge: needsBridge && bridge.trim() ? bridge.trim() : undefined,
-        vlan: needsVlan ? vlanNum : undefined,
-        cidr: needsCidr && cidr.trim() ? cidr.trim() : undefined,
-      });
-      toast.success("Network creation requested", name.trim());
+      const body = networkCreateBody(kind, values);
+      // Rejects on an HTTP error AND when the returned hypervisor task failed.
+      await api.vmNetworkCreate(pid, { ...body, type });
+      toast.success("Network created", body.name);
       onDone();
       onClose();
     } catch (err) {
-      toastError("Create failed", err);
+      toastError("The network was not created", err);
+      onDone(); // refresh: a failed task may still have left something behind
     } finally {
       setBusy(false);
     }
@@ -284,9 +299,17 @@ function CreateNetworkModal({ pid, onClose, onDone }: { pid: string; onClose: ()
     >
       <div className="col" style={{ gap: "var(--sp-3)" }}>
         <div className="row-wrap" style={{ gap: "var(--sp-3)" }}>
-          <TextField label="Name" autoFocus value={name} onChange={(e) => setName(e.target.value)} style={{ minWidth: 200 }} />
+          <TextField
+            label="Name"
+            autoFocus
+            value={name}
+            onChange={(e) => setName(e.target.value)}
+            style={{ minWidth: 200 }}
+            error={name.trim() !== "" ? errors.name : undefined}
+            hint={rules.nameHint || undefined}
+          />
           <SelectField label="Type" value={type} onChange={(e) => setType(e.target.value as VMNetworkType)}>
-            {TYPE_OPTIONS.map((t) => (
+            {typeOptions.map((t) => (
               <option key={t.value} value={t.value}>
                 {t.label}
               </option>
@@ -294,39 +317,52 @@ function CreateNetworkModal({ pid, onClose, onDone }: { pid: string; onClose: ()
           </SelectField>
         </div>
 
-        {needsBridge ? (
+        {rules.bridge !== "hidden" ? (
           <TextField
-            label="Bridge (optional)"
+            label={rules.bridge === "required" ? "Host bridge" : "Host bridge (optional)"}
             mono
-            placeholder="br0"
+            placeholder={type === "vlan" ? "ovsbr0" : "br0"}
             value={bridge}
             onChange={(e) => setBridge(e.target.value)}
-            hint="Host bridge interface to attach to. Leave blank to let the hypervisor create one."
+            error={bridge.trim() !== "" ? errors.bridge : undefined}
+            hint={rules.bridgeHint || undefined}
           />
         ) : null}
 
-        {needsVlan ? (
+        {rules.vlan !== "hidden" ? (
           <TextField
             label="VLAN ID"
             type="number"
-            min={0}
+            min={1}
             max={4094}
+            step={1}
             value={vlan}
             onChange={(e) => setVlan(e.target.value)}
-            error={vlan.trim() !== "" && !valid ? "VLAN must be 0–4094." : undefined}
-            hint="802.1Q VLAN tag for this port-group."
+            error={vlan.trim() !== "" ? errors.vlan : undefined}
+            hint={rules.vlanHint || undefined}
           />
         ) : null}
 
-        {needsCidr ? (
+        {rules.cidr !== "hidden" ? (
           <TextField
             label="CIDR (optional)"
             mono
             placeholder="10.0.0.0/24"
             value={cidr}
             onChange={(e) => setCidr(e.target.value)}
-            hint="Subnet for the NAT/isolated network's DHCP range."
+            error={errors.cidr}
+            hint={rules.cidrHint || undefined}
           />
+        ) : null}
+
+        {rules.bridge === "hidden" && rules.vlan === "hidden" && rules.cidr === "hidden" ? (
+          <span className="field-hint">
+            {type === "private"
+              ? `A private ${kindLabel(kind)} switch connects virtual machines to each other only.`
+              : type === "internal"
+                ? `An internal ${kindLabel(kind)} switch connects virtual machines to each other and to the hypervisor host.`
+                : "This network type takes a name only."}
+          </span>
         ) : null}
       </div>
     </Modal>

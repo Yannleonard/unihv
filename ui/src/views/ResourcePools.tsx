@@ -2,7 +2,7 @@
 //
 // Resource pools (Lot 5A): a persisted, provider-scoped grouping of VMs with an
 // AGGREGATE CPU/memory shares + limit budget. VMs join a pool via the unihv.pool
-// label (assigned from the VM's Edit-settings / actions). The pool budget is an
+// label, set and cleared from this page ("Assign VM" / "Members"). The pool budget is an
 // advisory/reported allocation contract — plain libvirt has no native parent-cgroup
 // pool — so each row reports the pool's budget vs. its live members' used vCPU/memory.
 //
@@ -12,7 +12,7 @@
 
 import { useMemo, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import { useVMPools, useVMProviders, useVMs } from "../lib/hooks";
+import { useVMObjectNames, useVMPools, useVMProviders, useVMs } from "../lib/hooks";
 import { qk } from "../lib/hooks";
 import { api } from "../lib/api";
 import { useAuth } from "../lib/auth";
@@ -29,6 +29,8 @@ import { IconRefresh, IconScale, IconPlus, IconEdit, IconTrash } from "../compon
 import { toast, toastError } from "../lib/toast";
 import { formatBytes } from "../lib/format";
 import type { ResourcePool, ResourcePoolInput } from "../lib/types";
+import { ProviderName, ProviderOptions } from "../components/ProviderName";
+import { QueryError } from "../components/QueryError";
 
 interface PoolForm extends ResourcePoolInput {
   id?: string; // present when editing
@@ -60,8 +62,27 @@ export function ResourcePools() {
   const [busy, setBusy] = useState(false);
   const [del, setDel] = useState<ResourcePool | null>(null);
   const [assign, setAssign] = useState<{ pool: ResourcePool; vmId: string } | null>(null);
+  // The members dialog follows the live pool row (by id) so a removal shows up.
+  const [membersOf, setMembersOf] = useState<string | null>(null);
+  const [removingVm, setRemovingVm] = useState<string | null>(null);
+  const membersPool = membersOf ? pools.find((p) => p.id === membersOf) ?? null : null;
+  const names = useVMObjectNames();
 
   const refresh = () => qc.invalidateQueries({ queryKey: qk.vmPools() });
+
+  // Clear a VM's pool: the server un-assigns with an empty poolId.
+  const removeMember = async (pool: ResourcePool, vmId: string) => {
+    setRemovingVm(vmId);
+    try {
+      await api.vmPoolAssign(pool.providerId, vmId, "");
+      toast.success("VM removed from pool", `${names.vm(pool.providerId, vmId)} left "${pool.name}".`);
+      await refresh();
+    } catch (err) {
+      toastError("Remove from pool failed", err);
+    } finally {
+      setRemovingVm(null);
+    }
+  };
 
   const confirmAssign = async () => {
     if (!assign || !assign.vmId) return;
@@ -108,8 +129,9 @@ export function ResourcePools() {
         notes: form.notes?.trim() || undefined,
       };
       if (form.id) {
+        // The server updates the budget and notes only (name and provider are fixed).
         await api.vmPoolUpdate(form.id, body);
-        toast.success("Pool updated", form.name);
+        toast.success("Pool budget updated", form.name);
       } else {
         await api.vmPoolCreate(body);
         toast.success("Pool created", form.name);
@@ -144,18 +166,26 @@ export function ResourcePools() {
         cell: (p: ResourcePool) => (
           <div className="col" style={{ gap: 2 }}>
             <span className="device-title">{p.name}</span>
-            <span className="mono text-xs muted">{p.providerId}</span>
+            <span className="text-xs muted" title={p.providerId}>
+              <ProviderName id={p.providerId} withKind />
+            </span>
           </div>
         ),
       },
       {
         key: "members",
         header: "Members",
-        cell: (p: ResourcePool) => (
-          <span>
-            {p.memberCount} VM{p.memberCount === 1 ? "" : "s"}
-          </span>
-        ),
+        cell: (p: ResourcePool) =>
+          // null (not []) = the hypervisor could not be read: the count is unknown, not 0.
+          p.memberVmIds === null ? (
+            <span className="muted" title="The members could not be read from the hypervisor.">
+              unknown
+            </span>
+          ) : (
+            <span>
+              {p.memberCount} VM{p.memberCount === 1 ? "" : "s"}
+            </span>
+          ),
       },
       {
         key: "cpu",
@@ -164,7 +194,7 @@ export function ResourcePools() {
           <span className="device-meta">
             {p.cpuShares ? <span className="chip">{p.cpuShares} sh</span> : null}
             {p.cpuLimitMhz ? <span className="chip">{p.cpuLimitMhz} MHz cap</span> : null}
-            <span className="muted">used {p.usedVcpus} vCPU</span>
+            <span className="muted">{p.memberVmIds === null ? "usage unknown" : `used ${p.usedVcpus} vCPU`}</span>
           </span>
         ),
       },
@@ -175,7 +205,9 @@ export function ResourcePools() {
           <span className="device-meta">
             {p.memShares ? <span className="chip">{p.memShares} sh</span> : null}
             {p.memLimitMb ? <span className="chip">{formatBytes(p.memLimitMb * 1024 * 1024, 0)} cap</span> : null}
-            <span className="muted">used {formatBytes(p.usedMemoryMb * 1024 * 1024, 0)}</span>
+            <span className="muted">
+              {p.memberVmIds === null ? "usage unknown" : `used ${formatBytes(p.usedMemoryMb * 1024 * 1024, 0)}`}
+            </span>
           </span>
         ),
       },
@@ -188,6 +220,9 @@ export function ResourcePools() {
             <span className="row" style={{ gap: "var(--sp-1)", justifyContent: "flex-end" }}>
               <ActionButton size="sm" variant="ghost" onClick={() => setAssign({ pool: p, vmId: "" })}>
                 <IconPlus size={13} /> Assign VM
+              </ActionButton>
+              <ActionButton size="sm" variant="ghost" tooltip="List the member VMs and remove one" onClick={() => setMembersOf(p.id)}>
+                Members
               </ActionButton>
               <ActionButton size="sm" variant="ghost" iconOnly tooltip="Edit budget" aria-label="Edit pool" onClick={() => openEdit(p)}>
                 <IconEdit size={14} />
@@ -210,7 +245,6 @@ export function ResourcePools() {
     [canManage],
   );
 
-  if (poolsQ.isLoading) return <LoadingFill label="Loading resource pools…" />;
 
   return (
     <div className="page">
@@ -234,13 +268,25 @@ export function ResourcePools() {
       <div className="drawer-banner info" style={{ marginBottom: "var(--sp-4)" }}>
         <IconScale size={15} />
         <span>
-          A resource pool aggregates a CPU &amp; memory shares/limit budget for its member VMs. Assign a VM to a pool from
-          its Edit-settings drawer. The budget is an <strong>advisory/reported</strong> allocation — plain libvirt has no
-          native parent-cgroup pool enforcement — so each row shows the budget alongside its members&apos; live usage.
+          A resource pool aggregates a CPU &amp; memory shares/limit budget for its member VMs. Use{" "}
+          <strong>Assign VM</strong> on a pool to add a VM and <strong>Members</strong> to remove one. The budget is an{" "}
+          <strong>advisory/reported</strong> allocation — plain libvirt has no native parent-cgroup pool enforcement —
+          so each row shows the budget alongside its members&apos; live usage.
         </span>
       </div>
 
-      {pools.length === 0 ? (
+      {providersQ.isError ? (
+        <QueryError what="the hypervisors" error={providersQ.error} onRetry={() => providersQ.refetch()} />
+      ) : null}
+      {poolsQ.isError ? (
+        <QueryError what="the resource pools" error={poolsQ.error} onRetry={() => poolsQ.refetch()}>
+          {poolsQ.data ? " Showing the last list that loaded." : null}
+        </QueryError>
+      ) : null}
+
+      {poolsQ.isLoading ? (
+        <LoadingFill label="Loading resource pools…" />
+      ) : !poolsQ.data ? null : pools.length === 0 ? (
         <EmptyState
           icon={<IconScale size={40} />}
           title="No resource pools"
@@ -268,24 +314,30 @@ export function ResourcePools() {
       >
         {form ? (
           <div className="col" style={{ gap: "var(--sp-3)" }}>
-            <TextField
-              label="Name"
-              value={form.name}
-              autoFocus
-              placeholder="e.g. production-tier"
-              onChange={(e) => setForm({ ...form, name: e.target.value })}
-            />
+            {form.id ? (
+              <TextField
+                label="Name"
+                value={form.name}
+                readOnly
+                disabled
+                hint="A pool cannot be renamed or moved to another hypervisor. Only its budget and notes can change."
+              />
+            ) : (
+              <TextField
+                label="Name"
+                value={form.name}
+                autoFocus
+                placeholder="e.g. production-tier"
+                onChange={(e) => setForm({ ...form, name: e.target.value })}
+              />
+            )}
             <SelectField
               label="Hypervisor provider"
               value={form.providerId}
               disabled={!!form.id}
               onChange={(e) => setForm({ ...form, providerId: e.target.value })}
             >
-              {providers.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.id} ({p.kind})
-                </option>
-              ))}
+              <ProviderOptions providers={providers} role="any" />
             </SelectField>
             <div className="field-grid">
               <TextField
@@ -351,14 +403,70 @@ export function ResourcePools() {
           <div className="col" style={{ gap: "var(--sp-3)" }}>
             <PoolVMSelect
               providerId={assign.pool.providerId}
+              memberIds={assign.pool.memberVmIds ?? []}
               value={assign.vmId}
               onChange={(v) => setAssign({ ...assign, vmId: v })}
             />
             <span className="field-hint">
-              The VM gets the <span className="mono">unihv.pool</span> label set to this pool. Reassign it to another pool
-              or clear the label from the VM&apos;s Edit-settings drawer.
+              The VM gets the <span className="mono">unihv.pool</span> label set to this pool. A VM belongs to one pool at
+              a time: assigning it here takes it out of any other pool. To take it out of this pool later, open{" "}
+              <strong>Members</strong> on the pool.
             </span>
           </div>
+        ) : null}
+      </Modal>
+
+      {/* Members of a pool, with a real un-assign (clears the unihv.pool label) */}
+      <Modal
+        open={membersPool !== null}
+        title={membersPool ? `Members of "${membersPool.name}"` : ""}
+        onClose={() => setMembersOf(null)}
+        busy={removingVm !== null}
+        footer={
+          <button className="btn" onClick={() => setMembersOf(null)} disabled={removingVm !== null}>
+            Close
+          </button>
+        }
+      >
+        {membersPool ? (
+          membersPool.memberVmIds === null ? (
+            <div className="banner warning" role="status">
+              <span>
+                The members of this pool could not be read from <ProviderName id={membersPool.providerId} /> (the
+                hypervisor is unknown to the server or did not answer). Retry once it is reachable.
+              </span>
+            </div>
+          ) : membersPool.memberVmIds.length === 0 ? (
+            <span className="text-sm muted">No VM is assigned to this pool.</span>
+          ) : (
+            <div className="col" style={{ gap: "var(--sp-2)" }}>
+              {membersPool.memberVmIds.map((vmId) => (
+                <div
+                  key={vmId}
+                  className="row"
+                  style={{ gap: "var(--sp-3)", alignItems: "center", padding: "6px 0", borderBottom: "1px solid var(--border)" }}
+                >
+                  <span className="truncate" style={{ flex: 1, minWidth: 0 }} title={vmId}>
+                    {names.vm(membersPool.providerId, vmId)}
+                  </span>
+                  <ActionButton
+                    size="sm"
+                    variant="ghost"
+                    loading={removingVm === vmId}
+                    disabled={!canManage || removingVm !== null}
+                    tooltip={canManage ? "Clear this VM's pool assignment" : "Requires vm.resource"}
+                    onClick={() => removeMember(membersPool, vmId)}
+                  >
+                    Remove from pool
+                  </ActionButton>
+                </div>
+              ))}
+              <span className="field-hint">
+                Removing a VM clears its <span className="mono">unihv.pool</span> label. The VM itself is not changed
+                otherwise and keeps running.
+              </span>
+            </div>
+          )
         ) : null}
       </Modal>
 
@@ -367,7 +475,7 @@ export function ResourcePools() {
         title="Delete resource pool"
         description={
           del
-            ? `Delete the pool "${del.name}"? Member VMs keep running; their pool assignment label is left in place.`
+            ? `Delete the pool "${del.name}"? Member VMs keep running, and their pool label is left in place: remove the members first (Members) if they should not keep pointing to a deleted pool.`
             : ""
         }
         confirmLabel="Delete pool"
@@ -386,23 +494,38 @@ function numOrUndef(s: string): number | undefined {
 // PoolVMSelect lists the VMs on a provider for assignment to a pool.
 function PoolVMSelect({
   providerId,
+  memberIds,
   value,
   onChange,
 }: {
   providerId: string;
+  memberIds: string[];
   value: string;
   onChange: (v: string) => void;
 }) {
   const vmsQ = useVMs(providerId, !!providerId);
   const vms = vmsQ.data ?? [];
   return (
-    <SelectField label="Virtual machine" value={value} onChange={(e) => onChange(e.target.value)}>
-      <option value="">Select a VM…</option>
-      {vms.map((v) => (
-        <option key={v.id} value={v.id}>
-          {v.name} ({v.state})
-        </option>
-      ))}
-    </SelectField>
+    <>
+      {vmsQ.isError ? (
+        <QueryError what="the VMs of this hypervisor" error={vmsQ.error} onRetry={() => vmsQ.refetch()} />
+      ) : null}
+      <SelectField
+        label="Virtual machine"
+        value={value}
+        disabled={vmsQ.isLoading}
+        onChange={(e) => onChange(e.target.value)}
+      >
+        <option value="">{vmsQ.isLoading ? "Loading…" : "Select a VM…"}</option>
+        {vms.map((v) => {
+          const already = memberIds.includes(v.id);
+          return (
+            <option key={v.id} value={v.id} disabled={already}>
+              {v.name} ({v.state}){already ? " — already in this pool" : ""}
+            </option>
+          );
+        })}
+      </SelectField>
+    </>
   );
 }

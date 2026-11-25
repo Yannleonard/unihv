@@ -9,8 +9,9 @@ import type { ReactNode } from "react";
 interface Props {
   label: string;
   icon?: ReactNode;
-  /** 0..100 */
-  percent: number;
+  /** 0..100. null = the usage is NOT known: no bar and no percentage are drawn
+   *  (a provisioned size is not a usage figure). */
+  percent: number | null;
   /** Pre-formatted strings shown under the bar. */
   usedLabel?: string;
   capacityLabel?: string;
@@ -32,7 +33,8 @@ export function ResourceGauge({
   capacityLabel,
   baseColor = "var(--accent)",
 }: Props) {
-  const pct = Math.max(0, Math.min(100, Number.isFinite(percent) ? percent : 0));
+  const known = percent !== null && Number.isFinite(percent);
+  const pct = known ? Math.max(0, Math.min(100, percent as number)) : 0;
   return (
     <div className="gauge">
       <div className="gauge-top">
@@ -40,11 +42,13 @@ export function ResourceGauge({
           {icon}
           {label}
         </span>
-        <span className="gauge-pct">{pct.toFixed(0)}%</span>
+        {known ? <span className="gauge-pct">{pct.toFixed(0)}%</span> : null}
       </div>
-      <div className="gauge-track" role="meter" aria-valuenow={Math.round(pct)} aria-valuemin={0} aria-valuemax={100} aria-label={label}>
-        <div className="gauge-fill" style={{ width: `${pct}%`, background: fillColor(pct, baseColor) }} />
-      </div>
+      {known ? (
+        <div className="gauge-track" role="meter" aria-valuenow={Math.round(pct)} aria-valuemin={0} aria-valuemax={100} aria-label={label}>
+          <div className="gauge-fill" style={{ width: `${pct}%`, background: fillColor(pct, baseColor) }} />
+        </div>
+      ) : null}
       {usedLabel || capacityLabel ? (
         <div className="gauge-foot">
           <span>{usedLabel}</span>

@@ -2,7 +2,7 @@
 // Hand-rolled inline-SVG icon set (no icon library dependency).
 // All icons inherit currentColor and accept size via props.
 
-import type { SVGProps, ImgHTMLAttributes } from "react";
+import type { SVGProps } from "react";
 
 // IconProps omits the SVG `strokeWidth` (string|number) so callers pass a clean
 // numeric size; the stroke width is fixed by `base`.
@@ -443,24 +443,61 @@ export const IconDirectory = (p: IconProps) => (
   </svg>
 );
 
+// Sun / moon: the theme toggle in the top bar.
+export const IconSun = (p: IconProps) => (
+  <svg {...base(p)}>
+    <circle cx="12" cy="12" r="4" />
+    <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41" />
+  </svg>
+);
+
+export const IconMoon = (p: IconProps) => (
+  <svg {...base(p)}>
+    <path d="M20.5 14.5A8.5 8.5 0 0 1 9.5 3.5a8.5 8.5 0 1 0 11 11z" />
+  </svg>
+);
+
+// Panel with a left rail: collapse / expand the navigation sidebar.
+export const IconSidebar = (p: IconProps) => (
+  <svg {...base(p)}>
+    <rect x="3" y="4" width="18" height="16" rx="2" />
+    <path d="M9 4v16" />
+  </svg>
+);
+
 /**
- * The official Castor logo (the LEONARD-IT/GTEK-IT beaver mascot stacking Docker / Swarm /
- * Kubernetes containers). Served from /brand/castor-logo.webp (ui/public/brand).
- * Sized via `size` (square). Kept named BeaverMascot so existing call sites
- * (Sidebar, AuthBrand, NotFound) need no change.
+ * The UniHV mark: a rounded tile holding a "U" that cradles a single node — one
+ * console around every hypervisor. Pure inline SVG (no asset request), so it is
+ * crisp at any size and follows the theme through --brand. The same artwork is
+ * shipped as /favicon.svg and /brand/unihv-mark.svg.
  */
-export function BeaverMascot({
-  size = 32,
-  ...rest
-}: { size?: number } & Omit<ImgHTMLAttributes<HTMLImageElement>, "src" | "width" | "height">) {
+export function LogoMark({ size = 28, title, ...rest }: { size?: number; title?: string } & SVGProps<SVGSVGElement>) {
   return (
-    <img
-      src="/brand/castor-logo.jpg"
+    <svg
       width={size}
       height={size}
-      alt="Castor"
-      style={{ objectFit: "contain", display: "block", ...(rest.style || {}) }}
+      viewBox="0 0 32 32"
+      fill="none"
+      role={title ? "img" : undefined}
+      aria-label={title}
+      aria-hidden={title ? undefined : true}
       {...rest}
-    />
+    >
+      <rect width="32" height="32" rx="8" fill="var(--brand, #3B5BDB)" />
+      <path d="M10 9v8a6 6 0 0 0 12 0V9" stroke="#fff" strokeWidth="3" strokeLinecap="round" />
+      <rect x="13.75" y="8.5" width="4.5" height="4.5" rx="1.25" fill="#fff" opacity="0.85" />
+    </svg>
+  );
+}
+
+/** Mark + "UniHV" wordmark, set in the UI font. */
+export function Logo({ size = 28, className }: { size?: number; className?: string }) {
+  return (
+    <span className={`logo${className ? ` ${className}` : ""}`} role="img" aria-label="UniHV">
+      <LogoMark size={size} />
+      <span className="logo-word" aria-hidden style={{ fontSize: Math.round(size * 0.64) }}>
+        Uni<b>HV</b>
+      </span>
+    </span>
   );
 }

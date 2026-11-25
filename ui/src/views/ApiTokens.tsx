@@ -18,6 +18,7 @@ import { useAuth } from "../lib/auth";
 import { PageHeader } from "../components/PageHeader";
 import { DataTable, type Column } from "../components/DataTable";
 import { LoadingFill } from "../components/Spinner";
+import { QueryError } from "../components/QueryError";
 import { ActionButton } from "../components/ActionButton";
 import { Modal } from "../components/Modal";
 import { ConfirmDestructiveDialog } from "../components/ConfirmDestructiveDialog";
@@ -56,10 +57,10 @@ export function ApiTokens() {
       key: "scopes",
       header: "Scopes",
       cell: (t) =>
-        t.permissions.length === 0 ? (
+        (t.permissions ?? []).length === 0 ? (
           <span className="muted text-sm">—</span>
         ) : (
-          <div className="row" style={{ flexWrap: "wrap", gap: 4 }}>
+          <div className="row" style={{ flexWrap: "wrap", gap: 4 }} title={t.permissions.join("\n")}>
             {t.permissions.slice(0, 4).map((p) => (
               <span key={p} className="chip mono text-xs">
                 {p}
@@ -75,7 +76,14 @@ export function ApiTokens() {
       sortValue: (t) => t.expiresAt ?? Number.MAX_SAFE_INTEGER,
       cell: (t) =>
         t.expiresAt ? (
-          <span className="text-xs nowrap">{timeAgo(t.expiresAt)}</span>
+          // Expired tokens stay listed until revoked; they no longer authenticate.
+          t.expiresAt * 1000 <= Date.now() ? (
+            <span className="text-xs nowrap" style={{ color: "var(--danger)" }}>
+              expired {timeAgo(t.expiresAt)}
+            </span>
+          ) : (
+            <span className="text-xs nowrap">{timeAgo(t.expiresAt)}</span>
+          )
         ) : (
           <span className="text-xs muted">never</span>
         ),
@@ -134,14 +142,17 @@ export function ApiTokens() {
         }
       />
 
-      {tokensQ.isLoading ? (
-        <LoadingFill label="Loading tokens…" />
+      {/* Exactly one of: loading · error · (stale) data. */}
+      {tokensQ.error ? <QueryError what="your API tokens" error={tokensQ.error} onRetry={() => tokensQ.refetch()} /> : null}
+      {!tokensQ.data ? (
+        tokensQ.error ? null : <LoadingFill label="Loading tokens…" />
       ) : (
         <DataTable
           columns={columns}
           rows={tokens}
           rowKey={(t) => t.id}
           defaultSortKey="created"
+          defaultSortDir="desc"
           emptyIcon={<IconLock size={40} />}
           emptyTitle="No API tokens"
           emptyMessage="Create a token to call the API without a browser session."
@@ -267,6 +278,8 @@ function CreateTokenModal({
         <TextField
           label="Expires in (days)"
           type="number"
+          min={1}
+          step={1}
           value={expiresInDays}
           onChange={(e) => setExpiresInDays(e.target.value)}
           placeholder="leave blank for no expiry"
@@ -279,7 +292,11 @@ function CreateTokenModal({
             </span>
             <span className="text-xs muted">A token can only do what you can.</span>
           </div>
-          {available.length === 0 ? (
+          {isSuper && catalogQ.error && !catalogQ.data ? (
+            <QueryError what="the permission catalog" error={catalogQ.error} onRetry={() => catalogQ.refetch()} />
+          ) : isSuper && !catalogQ.data ? (
+            <LoadingFill label="Loading permissions…" />
+          ) : available.length === 0 ? (
             <span className="text-sm muted">You hold no grantable permissions.</span>
           ) : (
             <div

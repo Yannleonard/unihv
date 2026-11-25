@@ -1,11 +1,12 @@
 // ui/src/components/PermissionPicker.tsx
 //
-// Groups the flat permission catalog by domain (docker / swarm / k8s / rbac /
-// audit / settings) into collapsible sections with checkboxes. The "*" superuser
+// Groups the flat permission catalog by domain (vm / docker / k8s / rbac / …,
+// see lib/validation.ts groupPermissions) into sections with checkboxes. The "*" superuser
 // permission is handled specially (selecting it disables the rest visually).
 
 import { useMemo } from "react";
 import { IconCheck } from "./icons";
+import { groupPermissions, SUPERUSER_GROUP } from "../lib/validation";
 
 interface Props {
   catalog: string[];
@@ -14,46 +15,16 @@ interface Props {
   disabled?: boolean;
 }
 
-function groupOf(perm: string): string {
-  if (perm === "*") return "Superuser";
-  const top = perm.split(".")[0] ?? "other";
-  switch (top) {
-    case "docker":
-      return "Docker";
-    case "swarm":
-      return "Swarm";
-    case "k8s":
-      return "Kubernetes";
-    case "rbac":
-      return "RBAC";
-    case "audit":
-      return "Audit";
-    case "settings":
-      return "Settings";
-    default:
-      return "Other";
-  }
-}
-
-const GROUP_ORDER = ["Superuser", "Docker", "Swarm", "Kubernetes", "RBAC", "Audit", "Settings", "Other"];
-
 export function PermissionPicker({ catalog, selected, onToggle, disabled }: Props) {
-  const groups = useMemo(() => {
-    const map = new Map<string, string[]>();
-    for (const p of catalog) {
-      const g = groupOf(p);
-      if (!map.has(g)) map.set(g, []);
-      map.get(g)!.push(p);
-    }
-    return GROUP_ORDER.filter((g) => map.has(g)).map((g) => ({ group: g, perms: map.get(g)!.sort() }));
-  }, [catalog]);
+  // Deduplicated + grouped by the catalog's real domains (pure, unit-tested).
+  const groups = useMemo(() => groupPermissions(catalog), [catalog]);
 
   const hasWildcard = selected.has("*");
 
   return (
     <div className="col" style={{ gap: "var(--sp-4)" }}>
       {groups.map(({ group, perms }) => {
-        const isSuper = group === "Superuser";
+        const isSuper = group === SUPERUSER_GROUP;
         const groupDisabled = disabled || (hasWildcard && !isSuper);
         return (
           <div key={group} className="col" style={{ gap: "var(--sp-2)" }}>

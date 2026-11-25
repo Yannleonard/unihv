@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strings"
 	"time"
@@ -37,7 +38,11 @@ func (r backupBackendResolver) ObjectStore(ctx context.Context, backendID string
 		Username: rec.Username, Secret: secret, Region: rec.Region, ProviderID: rec.ProviderID,
 	}
 	if storage.IsSAN(cfg.Type) {
-		cfg.LibvirtEndpoint = r.s.libvirtEndpointForProvider(rec.ProviderID)
+		ep, eerr := r.s.libvirtEndpointForProvider(rec.ProviderID, cfg.Type)
+		if eerr != nil {
+			return nil, authz.Errorf(authz.ErrValidation, eerr.Error())
+		}
+		cfg.LibvirtEndpoint = ep
 	}
 	be, err := storage.New(cfg)
 	if err != nil {
@@ -137,7 +142,7 @@ func (s *Server) RunVMBackup(w http.ResponseWriter, r *http.Request) {
 		ProviderID: in.ProviderID, VMID: in.VMID, BackendID: in.BackendID,
 	})
 	if err != nil {
-		authz.WriteError(w, r, authz.Errorf(authz.ErrValidation, err.Error()))
+		authz.WriteError(w, r, engineError(err))
 		return
 	}
 	created(w, rec)
@@ -167,7 +172,7 @@ func (s *Server) DeleteVMBackup(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 	if err := s.backupEng.DeleteBackup(ctx, id); err != nil {
-		authz.WriteError(w, r, authz.Errorf(authz.ErrValidation, err.Error()))
+		authz.WriteError(w, r, engineError(err))
 		return
 	}
 	noContent(w)
@@ -200,7 +205,7 @@ func (s *Server) RestoreVMBackup(w http.ResponseWriter, r *http.Request) {
 		TargetName: in.TargetName, PowerOnAfter: in.PowerOn,
 	})
 	if err != nil {
-		authz.WriteError(w, r, authz.Errorf(authz.ErrValidation, err.Error()))
+		authz.WriteError(w, r, engineError(err))
 		return
 	}
 	ok(w, map[string]any{"vmId": newVMID})
@@ -290,7 +295,7 @@ func (s *Server) RunVMBackupPolicy(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Hour)
 	defer cancel()
 	if err := s.backupEng.RunPolicyNow(ctx, id); err != nil {
-		authz.WriteError(w, r, authz.Errorf(authz.ErrValidation, err.Error()))
+		authz.WriteError(w, r, engineError(err))
 		return
 	}
 	ok(w, ActionResult{OK: true})
@@ -345,4 +350,19 @@ func (s *Server) mountVMBackupRoutes(pr chi.Router) {
 		Post("/vm-backup-policies/{id}/run", s.RunVMBackupPolicy)
 	pr.With(az.AuditWrap("vm.backup.policy.delete"), az.RequireAAL, az.RequirePermission("vm.backup", nil)).
 		Delete("/vm-backup-policies/{id}", s.DeleteVMBackupPolicy)
+}
+
+// engineError maps a backup-engine error for the client: a missing row (backup,
+// policy, storage backend) is a 404; an APIError passes through; anything else is
+// an operational refusal reported as 422 with the engine's message.
+func engineError(err error) error {
+	var ae *authz.APIError
+	switch {
+	case errors.As(err, &ae):
+		return ae
+	case errors.Is(err, store.ErrNotFound):
+		return authz.ErrNotFound
+	default:
+		return authz.Errorf(authz.ErrValidation, err.Error())
+	}
 }

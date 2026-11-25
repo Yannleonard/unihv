@@ -345,6 +345,15 @@ func planPowerOp(op vp.PowerOp, cur enabledState) (powerPlan, error) {
 			return powerPlan{RequestedState: reqStateOff, Want: enabledStopped}, nil
 		}
 		return powerPlan{GuestShutdown: true, RequestedState: reqStateOff, Want: enabledStopped}, nil
+	case vp.PowerOff:
+		// Hard power-off: no guest shutdown is attempted.
+		switch cur {
+		case enabledStopped:
+			return powerPlan{Noop: true, Want: enabledStopped}, nil
+		case enabledSaved:
+			return conflict("saved (start it first; turning it off would discard the saved state)")
+		}
+		return powerPlan{RequestedState: reqStateOff, Want: enabledStopped}, nil
 	case vp.PowerReset:
 		if cur != enabledRunning {
 			return conflict("not running")

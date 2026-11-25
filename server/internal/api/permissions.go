@@ -116,7 +116,6 @@ var permissionCatalog = []string{
 	// storage volume/ISO read+write.
 	"vm.console",
 	"vm.network.write",
-	"vm.storage.read",
 	"vm.storage.write",
 	// Hot-plug device management: live attach/detach disk & NIC, mount/eject ISO on
 	// a RUNNING VM (no reboot). Operator-grade.

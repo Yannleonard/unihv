@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"sort"
 	"sync"
 	"time"
 
@@ -31,13 +32,13 @@ import (
 type Phase string
 
 const (
-	PhasePreflight  Phase = "preflight"
-	PhaseExport     Phase = "export"
-	PhaseConvert    Phase = "convert"
-	PhaseImport     Phase = "import"
-	PhaseFinalize   Phase = "finalize"
-	PhaseDone       Phase = "done"
-	PhaseFailed     Phase = "failed"
+	PhasePreflight Phase = "preflight"
+	PhaseExport    Phase = "export"
+	PhaseConvert   Phase = "convert"
+	PhaseImport    Phase = "import"
+	PhaseFinalize  Phase = "finalize"
+	PhaseDone      Phase = "done"
+	PhaseFailed    Phase = "failed"
 )
 
 // Request describes one V2V migration.
@@ -56,15 +57,21 @@ type Request struct {
 
 // Progress is a snapshot of a migration job's state (polled or streamed).
 type Progress struct {
-	ID         string    `json:"id"`
-	Phase      Phase     `json:"phase"`
-	Percent    int       `json:"percent"`
-	Message    string    `json:"message"`
-	SourceVMID string    `json:"sourceVmId"`
-	TargetVMID string    `json:"targetVmId,omitempty"`
-	Error      string    `json:"error,omitempty"`
-	StartedAt  time.Time `json:"startedAt"`
-	UpdatedAt  time.Time `json:"updatedAt"`
+	ID         string `json:"id"`
+	Phase      Phase  `json:"phase"`
+	Percent    int    `json:"percent"`
+	Message    string `json:"message"`
+	SourceVMID string `json:"sourceVmId"`
+	// SourceProviderID / TargetProviderID identify both ends of the migration so
+	// a job list is readable without the original request.
+	SourceProviderID string `json:"sourceProviderId"`
+	TargetProviderID string `json:"targetProviderId"`
+	TargetVMID       string `json:"targetVmId,omitempty"`
+	// seq is the creation order (newest-first listing); not serialized.
+	seq       int64
+	Error     string    `json:"error,omitempty"`
+	StartedAt time.Time `json:"startedAt"`
+	UpdatedAt time.Time `json:"updatedAt"`
 }
 
 // done reports a terminal phase.
@@ -87,6 +94,8 @@ type Engine struct {
 	mu   sync.RWMutex
 	jobs map[string]*Progress
 	seq  int64
+	// putSeq orders jobs by registration (newest-first listing).
+	putSeq int64
 }
 
 // ProviderResolver resolves a provider id to a HypervisorProvider (satisfied by
@@ -106,17 +115,50 @@ func New(reg ProviderResolver, conv Converter) *Engine {
 // Preflight validates a Request WITHOUT mutating anything and returns the chosen
 // target disk format + any blocking issues. It is also the first step of Run.
 type PreflightResult struct {
-	OK              bool       `json:"ok"`
-	Issues          []string   `json:"issues"`
-	SourceFormat    vp.DiskFormat `json:"sourceFormat"`
-	TargetFormat    vp.DiskFormat `json:"targetFormat"`
-	SourceKind      vp.HypervisorKind `json:"sourceKind"`
-	TargetKind      vp.HypervisorKind `json:"targetKind"`
+	OK           bool              `json:"ok"`
+	Issues       []string          `json:"issues"`
+	SourceFormat vp.DiskFormat     `json:"sourceFormat"`
+	TargetFormat vp.DiskFormat     `json:"targetFormat"`
+	SourceKind   vp.HypervisorKind `json:"sourceKind"`
+	TargetKind   vp.HypervisorKind `json:"targetKind"`
+	// ConversionNeeded is true when the source and target disk formats differ.
+	ConversionNeeded bool `json:"conversionNeeded"`
+	// ConverterAvailable is false when a conversion is needed but the converter
+	// (qemu-img) cannot perform it on this server; the matching issue explains why.
+	// It is true when no conversion is needed.
+	ConverterAvailable bool `json:"converterAvailable"`
+}
+
+// AvailabilityChecker is implemented by a Converter that can tell, WITHOUT
+// converting anything, whether it is able to convert between two formats on this
+// machine (e.g. qemu-img is installed). A Converter that does not implement it is
+// assumed able.
+type AvailabilityChecker interface {
+	Available(from, to vp.DiskFormat) error
+}
+
+// ConverterAvailable reports why conv cannot convert from -> to on this server,
+// or nil when it can (identical formats never need a converter). It is the
+// pre-flight counterpart of Converter.Convert, shared by the migration,
+// replication and backup engines so none of them starts a job that can only fail
+// at the conversion step.
+func ConverterAvailable(conv Converter, from, to vp.DiskFormat) error {
+	if from == to {
+		return nil
+	}
+	if conv == nil {
+		conv = QemuImgConverter{}
+	}
+	if ac, ok := conv.(AvailabilityChecker); ok {
+		return ac.Available(from, to)
+	}
+	return nil
 }
 
 // Preflight performs the read-only checks.
 func (e *Engine) Preflight(ctx context.Context, req Request) (*PreflightResult, error) {
-	res := &PreflightResult{OK: true}
+	// Issues is never nil so the JSON is always an array ([]), never null.
+	res := &PreflightResult{OK: true, Issues: []string{}, ConverterAvailable: true}
 	src, ok := e.reg.Get(req.SourceProviderID)
 	if !ok {
 		return nil, fmt.Errorf("migrate: unknown source provider %q", req.SourceProviderID)
@@ -155,6 +197,15 @@ func (e *Engine) Preflight(ctx context.Context, req Request) (*PreflightResult, 
 	}
 	res.SourceFormat = nativeFormat(src.Kind())
 	res.TargetFormat = nativeFormat(tgt.Kind())
+	// A format change needs a working converter. Checking it here (instead of
+	// failing at the convert phase, after the whole disk was exported) lets the UI
+	// block the start.
+	res.ConversionNeeded = res.SourceFormat != res.TargetFormat
+	if err := ConverterAvailable(e.conv, res.SourceFormat, res.TargetFormat); err != nil {
+		res.OK = false
+		res.ConverterAvailable = false
+		res.Issues = append(res.Issues, err.Error())
+	}
 	return res, nil
 }
 
@@ -163,6 +214,7 @@ func (e *Engine) Preflight(ctx context.Context, req Request) (*PreflightResult, 
 func (e *Engine) Run(ctx context.Context, req Request) (*Progress, error) {
 	id := e.newID()
 	prog := &Progress{ID: id, Phase: PhasePreflight, SourceVMID: req.SourceVMID,
+		SourceProviderID: req.SourceProviderID, TargetProviderID: req.TargetProviderID,
 		StartedAt: e.now(), UpdatedAt: e.now(), Message: "running pre-flight checks"}
 	e.put(prog)
 	return e.run(ctx, id, req)
@@ -192,6 +244,17 @@ func (e *Engine) run(ctx context.Context, id string, req Request) (*Progress, er
 		return e.fail(id, msg), errors.New(msg)
 	}
 
+	// Source hardware, so the target VM is sized like the source (best effort: a
+	// provider without GetVM leaves the defaults). It is read BEFORE the export is
+	// opened: no other provider call may be issued while an export stream is open
+	// (on a real libvirt host that deadlocked the connection).
+	var srcVM *vp.VM
+	if src.Capabilities().Has(vp.CapGetVM) {
+		if d, gerr := src.GetVM(ctx, req.SourceVMID); gerr == nil && d != nil {
+			srcVM = &d.VM
+		}
+	}
+
 	// --- export ---
 	e.update(id, PhaseExport, 10, "exporting source disks")
 	rc, info, err := src.ExportVM(ctx, req.SourceVMID, pf.SourceFormat)
@@ -205,15 +268,6 @@ func (e *Engine) run(ctx context.Context, id string, req Request) (*Progress, er
 	if info != nil && info.DiskCount > 1 {
 		err := fmt.Errorf("source VM has %d disks; only single-disk VMs can be migrated (the export carries one disk)", info.DiskCount)
 		return e.fail(id, err.Error()), err
-	}
-
-	// Source hardware, so the target VM is sized like the source (best effort: a
-	// provider without GetVM leaves the defaults).
-	var srcVM *vp.VM
-	if src.Capabilities().Has(vp.CapGetVM) {
-		if d, gerr := src.GetVM(ctx, req.SourceVMID); gerr == nil && d != nil {
-			srcVM = &d.VM
-		}
 	}
 
 	// --- convert (spooled to the staging dir so its exact size is known) ---
@@ -281,6 +335,7 @@ func (e *Engine) run(ctx context.Context, id string, req Request) (*Progress, er
 func (e *Engine) Start(req Request) string {
 	id := e.newID()
 	prog := &Progress{ID: id, Phase: PhasePreflight, SourceVMID: req.SourceVMID,
+		SourceProviderID: req.SourceProviderID, TargetProviderID: req.TargetProviderID,
 		StartedAt: e.now(), UpdatedAt: e.now(), Message: "queued"}
 	e.put(prog)
 	go func() {
@@ -333,6 +388,13 @@ func (e *Engine) List() []Progress {
 	for _, j := range e.jobs {
 		out = append(out, *j)
 	}
+	// Newest first; registration order breaks ties between equal timestamps.
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].StartedAt.Equal(out[j].StartedAt) {
+			return out[i].StartedAt.After(out[j].StartedAt)
+		}
+		return out[i].seq > out[j].seq
+	})
 	return out
 }
 
@@ -348,6 +410,8 @@ func (e *Engine) newID() string {
 func (e *Engine) put(p *Progress) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	e.putSeq++
+	p.seq = e.putSeq
 	e.jobs[p.ID] = p
 }
 

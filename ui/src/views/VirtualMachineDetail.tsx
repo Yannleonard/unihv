@@ -15,6 +15,17 @@ import { useQuery } from "@tanstack/react-query";
 import { useAuth } from "../lib/auth";
 import { useVM, useVMSnapshots, useVMMetrics, useVMGuest, useVMCapabilityLookup, useRoles, useUsers } from "../lib/hooks";
 import { useVMActions } from "./useVMActions";
+import { ProviderName, ObjectName } from "../components/ProviderName";
+import { describeError, errorLine, isRealTime, kindLabel } from "../lib/vmNames";
+import {
+  guestOsLabel,
+  guestStatus,
+  metricsUnavailableReason,
+  nicDisplayName,
+  provisionedBytes,
+  splitLabels,
+} from "../lib/vmDetail";
+import { UnavailableNotice } from "../components/QueryError";
 import { PageHeader } from "../components/PageHeader";
 import { LoadingFill } from "../components/Spinner";
 import { EmptyState } from "../components/EmptyState";
@@ -67,8 +78,10 @@ export function VirtualMachineDetail() {
   const { permissions } = useAuth();
   const { capsForProvider } = useVMCapabilityLookup();
 
-  const pid = decodeURIComponent(params.pid ?? "");
-  const vmId = decodeURIComponent(params.id ?? "");
+  // react-router already percent-decodes route params; decoding again would
+  // corrupt an id that legitimately contains a '%'.
+  const pid = params.pid ?? "";
+  const vmId = params.id ?? "";
 
   const query = useVM(pid, vmId);
   const detail = query.data;
@@ -80,13 +93,21 @@ export function VirtualMachineDetail() {
   if (query.isLoading) return <LoadingFill label="Loading virtual machine…" />;
 
   if (query.isError || !detail) {
+    // Say what actually happened: only a 404 means "not found"; anything else
+    // (hypervisor unreachable, forbidden, …) shows the server's own message.
+    const status = query.isError ? describeError(query.error).status : 404;
+    const notFound = status === 404;
     return (
       <div className="page">
         <PageHeader title="Virtual machine" />
         <EmptyState
           icon={<IconVM size={40} />}
-          title="Virtual machine not found"
-          message="It may have been removed, or you may not have access."
+          title={notFound ? "Virtual machine not found" : "Could not load this virtual machine"}
+          message={
+            notFound
+              ? "It may have been removed, or you may not have access."
+              : errorLine(query.error)
+          }
           action={
             <ActionButton variant="ghost" onClick={() => navigate("/vms")}>
               Back to virtual machines
@@ -126,9 +147,15 @@ export function VirtualMachineDetail() {
         }
         subtitle={
           <span className="row" style={{ gap: "var(--sp-2)" }}>
-            <span className="text-xs muted">{detail.kind}</span>
+            <span className="text-xs muted">
+              {kindLabel(detail.kind)} · <ProviderName id={detail.providerId} />
+            </span>
             <span className="mono text-xs">{shortId(detail.id)}</span>
-            {detail.hostId ? <span className="text-xs muted">· {detail.hostId}</span> : null}
+            {detail.hostId ? (
+              <span className="text-xs muted" title={detail.hostId}>
+                · <ObjectName kind="host" providerId={detail.providerId} id={detail.hostId} />
+              </span>
+            ) : null}
             {detail.protected ? <ProtectedTag /> : null}
           </span>
         }
@@ -250,38 +277,42 @@ function VMSummary({
 }) {
   const disks = detail.disks ?? [];
   const nics = detail.nics ?? [];
-  const labels = Object.entries(detail.labels ?? {});
+  // User labels vs hypervisor settings that are merely surfaced as labels
+  // (unihv.*, hyperv.*…): the latter are shown, named, under "Advanced".
+  const { user: labels, settings } = splitLabels(detail.labels);
 
   // Guest-agent info (hostname / IPs / OS). Only fetched when the provider
-  // advertises the guest_agent capability; agentConnected may be false on demo
-  // VMs, in which case we show a subtle hint instead of an error.
+  // advertises the guest_agent capability. The endpoint always answers 200:
+  // "not available" (with the server's reason) and "agent not connected" are
+  // normal states shown as such — never an error, never invented data.
   const guestQ = useVMGuest(pid, vmId, guestAgent.allowed);
   const guest = guestQ.data;
   const guestConnected = !!guest?.agentConnected;
+  const gStatus = guestStatus(guest);
+  const guestOs = guestOsLabel(guest?.os, detail.guestOs);
   // Prefer the live guest-agent IPs; fall back to the normalized VMDetail list.
   const guestIps = guest?.ipAddresses?.length ? guest.ipAddresses : detail.ipAddresses ?? [];
 
-  // Latest metrics sample drives the CPU + memory gauges (best-effort: 0 if none).
+  // Latest metrics sample drives the CPU + memory gauges. No sample (or a value
+  // the hypervisor did not report) = usage unknown: no bar, no invented 0 %.
   const metricsQ = useVMMetrics(pid, vmId);
   const samples = metricsQ.data?.samples ?? [];
   const last = samples.length ? samples[samples.length - 1] : undefined;
-  const cpuPct = last?.cpuPercent ?? 0;
-  const memUsed = last?.memUsageBytes ?? 0;
+  const noMetrics = metricsUnavailableReason(metricsQ.data);
+  const cpuPct = last?.cpuPercent ?? null;
+  const memUsed = last?.memUsageBytes ?? null;
   const memCap = last?.memLimitBytes && last.memLimitBytes > 0 ? last.memLimitBytes : detail.memoryMb * 1024 * 1024;
-  const memPct = memCap > 0 ? (memUsed / memCap) * 100 : 0;
+  const memPct = memUsed !== null && memCap > 0 ? (memUsed / memCap) * 100 : null;
 
-  // Storage gauge from the sum of disk capacities (used/free are not reported per
-  // disk, so we show provisioned capacity as the gauge total — honest and useful).
-  const storageBytes = disks.reduce((s, d) => s + d.capacityGb * 1024 ** 3, 0);
-  // Best-effort "used": qcow2 thin disks rarely report usage here, so we present
-  // total provisioned capacity as the gauge value (100% provisioned) when unknown.
-  const storagePct = storageBytes > 0 ? 100 : 0;
+  // Storage: the API reports the PROVISIONED size of each disk, not its
+  // allocation — so capacity is shown neutrally, without a usage bar.
+  const storageBytes = provisionedBytes(disks);
 
   const diskColumns: Column<VMDisk>[] = [
     { key: "label", header: "Disk", cell: (d) => <span className="mono text-xs">{d.label || d.id}</span> },
     { key: "size", header: "Size", align: "right", sortValue: (d) => d.capacityGb, cell: (d) => <span className="mono text-xs">{formatBytes(d.capacityGb * 1024 ** 3, 0)}</span> },
     { key: "format", header: "Format", cell: (d) => (d.format ? <span className="chip">{d.format}</span> : <span className="muted">—</span>) },
-    { key: "storage", header: "Storage", cell: (d) => (d.storageId ? <span className="mono text-xs muted">{d.storageId}</span> : <span className="muted">—</span>) },
+    { key: "storage", header: "Storage", cell: (d) => (d.storageId ? <span className="text-xs muted" title={d.storageId}><ObjectName kind="storage" providerId={detail.providerId} id={d.storageId} /></span> : <span className="muted">—</span>) },
     { key: "path", header: "Path", cell: (d) => (d.path ? <span className="mono text-xs muted truncate" style={{ maxWidth: 280, display: "inline-block" }} title={d.path}>{d.path}</span> : <span className="muted">—</span>) },
     ...(hotPlug.allowed
       ? [
@@ -308,8 +339,16 @@ function VMSummary({
   ];
 
   const nicColumns: Column<VMNic>[] = [
-    { key: "id", header: "NIC", cell: (n) => <span className="mono text-xs">{n.id}</span> },
-    { key: "network", header: "Network", cell: (n) => (n.networkId ? <span className="chip">{n.networkId}</span> : <span className="muted">—</span>) },
+    {
+      key: "id",
+      header: "Adapter",
+      cell: (n) => (
+        <span className="text-sm" title={n.id}>
+          {nicDisplayName(Math.max(0, nics.indexOf(n)))}
+        </span>
+      ),
+    },
+    { key: "network", header: "Network", cell: (n) => (n.networkId ? <span className="chip" title={n.networkId}><ObjectName kind="network" providerId={detail.providerId} id={n.networkId} /></span> : <span className="muted">—</span>) },
     { key: "model", header: "Model", cell: (n) => (n.model ? <span className="text-xs">{n.model}</span> : <span className="muted">—</span>) },
     { key: "mac", header: "MAC", cell: (n) => (n.mac ? <span className="mono text-xs">{n.mac}</span> : <span className="muted">—</span>) },
     { key: "connected", header: "Connected", cell: (n) => <span className="text-xs">{n.connected ? "Yes" : "No"}</span> },
@@ -374,11 +413,21 @@ function VMSummary({
               <dt>ID</dt>
               <dd className="mono">{shortId(detail.id, 24)}</dd>
               <dt>Guest OS</dt>
-              <dd>{guest?.osName || detail.guestOs || "—"}</dd>
+              <dd>{guestOs || "—"}</dd>
               <dt>Host</dt>
-              <dd className="mono">{detail.hostId || "—"}</dd>
+              <dd title={detail.hostId}>
+                {detail.hostId ? <ObjectName kind="host" providerId={detail.providerId} id={detail.hostId} /> : "—"}
+              </dd>
               <dt>Cluster</dt>
-              <dd>{detail.clusterId ? <span className="chip">{detail.clusterId}</span> : "—"}</dd>
+              <dd>
+                {detail.clusterId ? (
+                  <span className="chip" title={detail.clusterId}>
+                    <ObjectName kind="cluster" providerId={detail.providerId} id={detail.clusterId} />
+                  </span>
+                ) : (
+                  "—"
+                )}
+              </dd>
               {guestAgent.allowed ? (
                 <>
                   <dt>Guest agent</dt>
@@ -386,16 +435,21 @@ function VMSummary({
                     <span className="row" style={{ gap: 6 }}>
                       <StatusDot color={guestConnected ? "var(--success)" : "var(--state-unknown)"} />
                       <span className="text-sm" style={{ color: guestConnected ? "var(--success)" : "var(--text-muted)" }}>
-                        {guestConnected ? "Connected" : "Not connected"}
+                        {guestQ.isLoading ? "Checking…" : guestQ.isError && !guest ? "Unknown" : gStatus.label}
                       </span>
                     </span>
+                    {guestQ.isError && !guest ? (
+                      <div className="text-xs" style={{ color: "var(--danger)" }}>{errorLine(guestQ.error)}</div>
+                    ) : gStatus.hint ? (
+                      <div className="text-xs muted">{gStatus.hint}</div>
+                    ) : null}
                   </dd>
                   <dt>Guest hostname</dt>
                   <dd>
                     {guest?.hostname ? (
                       <span className="mono">{guest.hostname}</span>
                     ) : (
-                      <span className="muted text-xs">{guestConnected ? "—" : "guest agent not connected"}</span>
+                      <span className="muted">—</span>
                     )}
                   </dd>
                 </>
@@ -408,15 +462,13 @@ function VMSummary({
                       <span key={ip} className="chip chip-mono text-xs">{ip}</span>
                     ))}
                   </span>
-                ) : guestAgent.allowed && !guestConnected ? (
-                  <span className="muted text-xs">guest agent not connected</span>
                 ) : (
                   <span className="muted">—</span>
                 )}
               </dd>
               <dt>Created</dt>
               <dd>
-                {detail.createdAt ? (
+                {isRealTime(detail.createdAt) ? (
                   <>
                     {formatDateTime(detail.createdAt)} <span className="text-xs muted">({timeAgo(detail.createdAt)})</span>
                   </>
@@ -439,7 +491,7 @@ function VMSummary({
                 label="CPU"
                 icon={<IconCpu size={15} />}
                 percent={cpuPct}
-                usedLabel={`${cpuPct.toFixed(0)}% used`}
+                usedLabel={cpuPct !== null ? `${cpuPct.toFixed(0)}% used` : "usage not reported"}
                 capacityLabel={`${detail.vcpus} vCPU`}
                 baseColor="var(--accent)"
               />
@@ -447,19 +499,26 @@ function VMSummary({
                 label="Memory"
                 icon={<IconMemory size={15} />}
                 percent={memPct}
-                usedLabel={`${formatBytes(memUsed, 0)} used`}
+                usedLabel={memUsed !== null ? `${formatBytes(memUsed, 0)} used` : "usage not reported"}
                 capacityLabel={`${formatBytes(memCap, 0)} total`}
                 baseColor="var(--success)"
               />
               <ResourceGauge
                 label="Storage"
                 icon={<IconDisk size={15} />}
-                percent={storagePct}
+                percent={null}
                 usedLabel={`${disks.length} disk${disks.length === 1 ? "" : "s"}`}
-                capacityLabel={`${formatBytes(storageBytes, 0)} provisioned`}
+                capacityLabel={storageBytes > 0 ? `${formatBytes(storageBytes, 0)} provisioned` : "—"}
                 baseColor="var(--accent)"
               />
             </div>
+            {noMetrics ? (
+              <div className="text-xs muted" style={{ marginTop: "var(--sp-3)" }}>{noMetrics}</div>
+            ) : metricsQ.isError && !metricsQ.data ? (
+              <div className="text-xs" style={{ marginTop: "var(--sp-3)", color: "var(--danger)" }}>
+                Could not load the metrics: {errorLine(metricsQ.error)}
+              </div>
+            ) : null}
           </div>
         </div>
       </div>
@@ -485,7 +544,7 @@ function VMSummary({
             <dt>Firmware</dt>
             <dd>{detail.firmware || "—"}</dd>
             <dt>Guest OS</dt>
-            <dd>{detail.guestOs || "—"}</dd>
+            <dd>{guestOs || "—"}</dd>
             <dt>Snapshots</dt>
             <dd className="mono">{detail.snapshotCount}</dd>
           </dl>
@@ -534,14 +593,20 @@ function VMSummary({
         <div className="card-body">
           <dl className="dl">
             <dt><span className="row" style={{ gap: 6 }}><IconShield size={14} /> Provider</span></dt>
-            <dd className="mono">{detail.providerId}</dd>
+            <dd title={detail.providerId}><ProviderName id={detail.providerId} withKind /></dd>
             <dt><span className="row" style={{ gap: 6 }}><IconHosts size={14} /> Host</span></dt>
-            <dd className="mono">{detail.hostId || "—"}</dd>
+            <dd title={detail.hostId}>
+              {detail.hostId ? <ObjectName kind="host" providerId={detail.providerId} id={detail.hostId} /> : "—"}
+            </dd>
             <dt><span className="row" style={{ gap: 6 }}><IconNetworks size={14} /> Networks</span></dt>
             <dd>
               {networks.length ? (
                 <span className="row-wrap" style={{ gap: 4 }}>
-                  {networks.map((nw) => <span key={nw} className="chip">{nw}</span>)}
+                  {networks.map((nw) => (
+                    <span key={nw} className="chip" title={nw}>
+                      <ObjectName kind="network" providerId={detail.providerId} id={nw} />
+                    </span>
+                  ))}
                 </span>
               ) : (
                 <span className="muted">—</span>
@@ -551,7 +616,11 @@ function VMSummary({
             <dd>
               {storageIds.length ? (
                 <span className="row-wrap" style={{ gap: 4 }}>
-                  {storageIds.map((st) => <span key={st} className="chip chip-mono text-xs">{st}</span>)}
+                  {storageIds.map((st) => (
+                    <span key={st} className="chip text-xs" title={st}>
+                      <ObjectName kind="storage" providerId={detail.providerId} id={st} />
+                    </span>
+                  ))}
                 </span>
               ) : (
                 <span className="muted">—</span>
@@ -572,7 +641,7 @@ function VMSummary({
             <span className="muted text-sm">No labels.</span>
           ) : (
             <div className="col" style={{ gap: "var(--sp-1)" }}>
-              {labels.map(([k, v]) => (
+              {labels.map(({ key: k, value: v }) => (
                 <div key={k} className="row" style={{ gap: "var(--sp-2)", alignItems: "baseline" }}>
                   <span className="mono text-xs" style={{ color: "var(--text-link)" }}>{k}</span>
                   <span className="mono text-xs muted">=</span>
@@ -583,7 +652,33 @@ function VMSummary({
           )}
         </div>
       </div>
+
+      {/* Advanced: hypervisor settings the backend surfaces as labels */}
+      {settings.length > 0 ? (
+        <details className="card">
+          <summary className="card-header" style={{ cursor: "pointer" }}>
+            <span className="card-title">Advanced settings</span>
+            <span className="text-xs muted">{settings.length}</span>
+          </summary>
+          <div className="card-body">
+            <dl className="dl">
+              {settings.map((s) => (
+                <SettingRow key={s.key} name={s.name} rawKey={s.key} value={s.value} />
+              ))}
+            </dl>
+          </div>
+        </details>
+      ) : null}
     </div>
+  );
+}
+
+function SettingRow({ name, rawKey, value }: { name: string; rawKey: string; value: string }) {
+  return (
+    <>
+      <dt title={rawKey} className={name === rawKey ? "mono text-xs" : undefined}>{name}</dt>
+      <dd className="mono text-xs">{value || "—"}</dd>
+    </>
   );
 }
 
@@ -655,7 +750,7 @@ function SnapshotsPanel({
         </div>
       ),
     },
-    { key: "created", header: "Created", sortValue: (s) => s.createdAt ?? "", cell: (s) => <span className="text-xs muted nowrap">{s.createdAt ? timeAgo(s.createdAt) : "—"}</span> },
+    { key: "created", header: "Created", sortValue: (s) => s.createdAt ?? "", cell: (s) => <span className="text-xs muted nowrap">{isRealTime(s.createdAt) ? timeAgo(s.createdAt) : "—"}</span> },
     { key: "memory", header: "Memory", cell: (s) => <span className="text-xs">{s.hasMemory ? "Included" : "—"}</span> },
     {
       key: "actions",
@@ -716,6 +811,16 @@ function SnapshotsPanel({
       <div className="card-body" style={{ padding: 0 }}>
         {snapsQ.isLoading ? (
           <LoadingFill label="Loading snapshots…" />
+        ) : snapsQ.isError && !snapsQ.data ? (
+          <div className="banner danger" role="alert" style={{ margin: "var(--sp-4)" }}>
+            <span>Could not load the snapshots: {errorLine(snapsQ.error)}</span>
+          </div>
+        ) : snapsQ.unavailableReason && (snapsQ.data ?? []).length === 0 ? (
+          // 200 [] + X-UniHV-Unavailable: the provider cannot list snapshots for
+          // this VM right now — say why instead of "No snapshots".
+          <div style={{ margin: "var(--sp-4)" }}>
+            <UnavailableNotice reason={snapsQ.unavailableReason} />
+          </div>
         ) : (
           <DataTable
             columns={columns}
@@ -815,11 +920,15 @@ function MetricsPanel({ pid, vmId, detail }: { pid: string; vmId: string; detail
         <div className="card-body">
           {metricsQ.isLoading ? (
             <LoadingFill label="Loading metrics…" />
+          ) : metricsQ.isError && allSamples.length === 0 ? (
+            <div className="banner danger" role="alert">
+              <span>Could not load the metrics: {errorLine(metricsQ.error)}</span>
+            </div>
           ) : allSamples.length === 0 ? (
             <EmptyState
               icon={<IconStats size={32} />}
-              title="No metrics available"
-              message="This hypervisor does not expose metrics for this VM, or none have been collected yet."
+              title={metricsUnavailableReason(metricsQ.data) ? "Metrics not available" : "No metrics yet"}
+              message={metricsUnavailableReason(metricsQ.data) || "No sample has been collected for this VM yet."}
             />
           ) : (
             <div className="summary-grid">
@@ -932,7 +1041,7 @@ function VMEventsCard({ detail }: { detail: VMDetail }) {
           <DataTable
             columns={columns}
             rows={rows}
-            rowKey={(a) => a.id}
+            rowKey={(a) => String(a.id)}
             defaultSortKey="ts"
             defaultSortDir="desc"
             emptyIcon={<IconAudit size={32} />}
@@ -992,7 +1101,7 @@ function ConfigurePanel({
     { key: "label", header: "Disk", cell: (d) => <span className="mono text-xs">{d.label || d.id}</span> },
     { key: "size", header: "Size", align: "right", sortValue: (d) => d.capacityGb, cell: (d) => <span className="mono text-xs">{formatBytes(d.capacityGb * 1024 ** 3, 0)}</span> },
     { key: "format", header: "Format", cell: (d) => (d.format ? <span className="chip">{d.format}</span> : <span className="muted">—</span>) },
-    { key: "bus", header: "Bus / Storage", cell: (d) => (d.storageId ? <span className="mono text-xs muted">{d.storageId}</span> : <span className="muted">—</span>) },
+    { key: "bus", header: "Bus / Storage", cell: (d) => (d.storageId ? <span className="text-xs muted" title={d.storageId}><ObjectName kind="storage" providerId={detail.providerId} id={d.storageId} /></span> : <span className="muted">—</span>) },
     { key: "path", header: "Path", cell: (d) => (d.path ? <span className="mono text-xs muted truncate" style={{ maxWidth: 260, display: "inline-block" }} title={d.path}>{d.path}</span> : <span className="muted">—</span>) },
     ...(onResizeDisk
       ? [{
@@ -1016,7 +1125,7 @@ function ConfigurePanel({
 
   const nicColumns: Column<VMNic>[] = [
     { key: "id", header: "Adapter", cell: (n) => <span className="mono text-xs">{n.id}</span> },
-    { key: "network", header: "Network", cell: (n) => (n.networkId ? <span className="chip">{n.networkId}</span> : <span className="muted">—</span>) },
+    { key: "network", header: "Network", cell: (n) => (n.networkId ? <span className="chip" title={n.networkId}><ObjectName kind="network" providerId={detail.providerId} id={n.networkId} /></span> : <span className="muted">—</span>) },
     { key: "model", header: "Model", cell: (n) => (n.model ? <span className="text-xs">{n.model}</span> : <span className="muted">—</span>) },
     { key: "mac", header: "MAC", cell: (n) => (n.mac ? <span className="mono text-xs">{n.mac}</span> : <span className="muted">—</span>) },
     { key: "connected", header: "Connected", cell: (n) => <span className="text-xs">{n.connected ? "Yes" : "No"}</span> },
@@ -1229,8 +1338,8 @@ function PermissionsPanel({ detail }: { detail: VMDetail }) {
             Access to this VM is granted through <strong>role bindings</strong>. UniHV scopes RBAC
             globally or per host/cluster (there is no per-VM ACL today), so the table below shows the
             bindings that are <strong>effective on this VM</strong> — global bindings plus any scoped to
-            its host{detail.hostId ? <> (<span className="mono">{detail.hostId}</span>)</> : null}
-            {detail.clusterId ? <> or cluster (<span className="mono">{detail.clusterId}</span>)</> : null}.
+            its host{detail.hostId ? <> (<ObjectName kind="host" providerId={detail.providerId} id={detail.hostId} />)</> : null}
+            {detail.clusterId ? <> or cluster (<ObjectName kind="cluster" providerId={detail.providerId} id={detail.clusterId} />)</> : null}.
             Manage principals and roles in the admin area.
           </span>
         </div>

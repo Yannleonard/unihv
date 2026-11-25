@@ -9,11 +9,13 @@
 
 import { useEffect, useMemo, useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
+import { ApiError } from "../lib/api";
 import { useAuth } from "../lib/auth";
 import { useWorkload, useCapabilityLookup } from "../lib/hooks";
 import { useWorkloadActions } from "./useWorkloadActions";
 import { PageHeader } from "../components/PageHeader";
 import { LoadingFill } from "../components/Spinner";
+import { QueryError } from "../components/QueryError";
 import { EmptyState } from "../components/EmptyState";
 import { StateBadge } from "../components/StateBadge";
 import { OrchestratorBadge } from "../components/OrchestratorBadge";
@@ -103,22 +105,38 @@ export function WorkloadDetail() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tabs.map((t) => `${t.key}:${t.enabled}`).join(",")]);
 
-  if (query.isLoading) return <LoadingFill label="Loading workload…" />;
+  // No data and no error yet: still loading (first fetch, or paused offline).
+  if (query.isLoading || (!detail && !query.isError)) return <LoadingFill label="Loading workload…" />;
 
-  if (query.isError || !detail) {
+  // Only a 404 means "not found". Any other failure (403, 500, network) is an
+  // error and is shown with the server's own message — and when a refresh fails
+  // while the workload is already on screen, the page stays up under a banner.
+  const notFound = query.error instanceof ApiError && query.error.status === 404;
+  const backButton = (
+    <ActionButton variant="ghost" onClick={() => navigate("/workloads")}>
+      Back to workloads
+    </ActionButton>
+  );
+
+  if (notFound) {
     return (
       <div className="page">
         <PageHeader title="Workload" />
         <EmptyState
           icon={<IconWorkloads size={40} />}
           title="Workload not found"
-          message="It may have been removed, or you may not have access."
-          action={
-            <ActionButton variant="ghost" onClick={() => navigate("/workloads")}>
-              Back to workloads
-            </ActionButton>
-          }
+          message="No workload with this id exists on this host. It may have been removed."
+          action={backButton}
         />
+      </div>
+    );
+  }
+
+  if (!detail) {
+    return (
+      <div className="page">
+        <PageHeader title="Workload" actions={backButton} />
+        <QueryError what="the workload" error={query.error} onRetry={() => query.refetch()} />
       </div>
     );
   }
@@ -167,6 +185,10 @@ export function WorkloadDetail() {
           </div>
         }
       />
+
+      {query.isError ? (
+        <QueryError what="the latest state of this workload" error={query.error} onRetry={() => query.refetch()} />
+      ) : null}
 
       <div className="tabs">
         {tabs.map((t) => (

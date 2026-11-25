@@ -70,6 +70,12 @@ interface InternalSub {
 const WS_PATH = "/api/v1/ws";
 const BACKOFF_START = 1000;
 const BACKOFF_CAP = 30000;
+// Grace period before closing a socket that has no subscriptions left. A view that
+// unsubscribes and immediately re-subscribes (route change, React effect re-run,
+// host switch) reuses the socket instead of tearing it down mid-handshake — closing
+// a CONNECTING socket is what the browser logs as "WebSocket connection to
+// ws://…/api/v1/ws failed: WebSocket is closed before the connection is established".
+const IDLE_CLOSE_MS = 1500;
 
 function wsUrl(): string {
   const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
@@ -93,6 +99,7 @@ class CastorWsClient {
   private backoff = BACKOFF_START;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private intentionalClose = false;
+  private idleTimer: ReturnType<typeof setTimeout> | null = null;
   private stateListeners = new Set<(open: boolean) => void>();
 
   /** Subscribe to a channel. Opens the socket if needed. */
@@ -100,6 +107,7 @@ class CastorWsClient {
     const subId = genSubId();
     const sub: InternalSub = { subId, args, handlers, acked: false, closed: false };
     this.subs.set(subId, sub);
+    this.cancelIdleClose();
 
     this.ensureOpen();
     if (this.state === "open") {
@@ -146,6 +154,7 @@ class CastorWsClient {
     this.socket = socket;
 
     socket.onopen = () => {
+      if (this.socket !== socket) return; // superseded
       this.state = "open";
       this.backoff = BACKOFF_START;
       this.emitState(true);
@@ -158,9 +167,14 @@ class CastorWsClient {
       }
     };
 
-    socket.onmessage = (ev) => this.onMessage(ev);
+    socket.onmessage = (ev) => {
+      if (this.socket === socket) this.onMessage(ev);
+    };
 
     socket.onclose = () => {
+      // A socket we already replaced or dropped must not clobber the state of the
+      // current one (its close event arrives asynchronously).
+      if (this.socket !== socket) return;
       this.state = "closed";
       this.socket = null;
       this.emitState(false);
@@ -231,23 +245,50 @@ class CastorWsClient {
     sub.closed = true;
     this.writeFrame({ v: 1, type: "unsubscribe", subId });
     this.subs.delete(subId);
-    // Close the socket entirely if no subs remain (keeps the tab tidy; reopens lazily).
-    if (this.subs.size === 0) {
-      this.intentionalClose = true;
-      if (this.reconnectTimer) {
-        clearTimeout(this.reconnectTimer);
-        this.reconnectTimer = null;
-      }
-      if (this.socket) {
-        try {
-          this.socket.close(1000, "no active subscriptions");
-        } catch {
-          /* ignore */
-        }
-      }
-      this.socket = null;
-      this.state = "idle";
+    // Close the socket once no subs remain — after a short grace period, so an
+    // immediate re-subscribe reuses it (reopens lazily otherwise).
+    if (this.subs.size === 0) this.scheduleIdleClose();
+  }
+
+  private cancelIdleClose(): void {
+    if (this.idleTimer) {
+      clearTimeout(this.idleTimer);
+      this.idleTimer = null;
     }
+  }
+
+  private scheduleIdleClose(): void {
+    this.cancelIdleClose();
+    this.idleTimer = setTimeout(() => {
+      this.idleTimer = null;
+      if (this.subs.size > 0) return;
+      if (this.state === "connecting") {
+        // Never close a socket mid-handshake; re-check once it has settled.
+        this.scheduleIdleClose();
+        return;
+      }
+      this.closeSocket("no active subscriptions");
+    }, IDLE_CLOSE_MS);
+  }
+
+  private closeSocket(reason: string): void {
+    this.intentionalClose = true;
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    const socket = this.socket;
+    this.socket = null;
+    const wasOpen = this.state === "open";
+    this.state = "idle";
+    if (socket) {
+      try {
+        socket.close(1000, reason);
+      } catch {
+        /* ignore */
+      }
+    }
+    if (wasOpen) this.emitState(false);
   }
 
   private onMessage(ev: MessageEvent): void {
@@ -287,21 +328,9 @@ class CastorWsClient {
 
   /** Hard shutdown — used on logout. */
   shutdown(): void {
-    this.intentionalClose = true;
-    if (this.reconnectTimer) {
-      clearTimeout(this.reconnectTimer);
-      this.reconnectTimer = null;
-    }
+    this.cancelIdleClose();
     this.subs.clear();
-    if (this.socket) {
-      try {
-        this.socket.close(1000, "client shutdown");
-      } catch {
-        /* ignore */
-      }
-    }
-    this.socket = null;
-    this.state = "idle";
+    this.closeSocket("client shutdown");
   }
 }
 

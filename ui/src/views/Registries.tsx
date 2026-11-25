@@ -7,15 +7,22 @@
 //
 // Gated by marketplace.registry.read (view) + marketplace.registry.write
 // (create/update/delete/test). Backend re-checks every call.
+//
+// This page is not behind the container-engine route gate (credentials can be
+// managed without an engine). "Test" is the exception: the server performs the
+// login through the local Docker daemon, so it is disabled while no engine is
+// connected.
 
 import { useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { api } from "../lib/api";
 import { useAuth } from "../lib/auth";
-import { useRegistries } from "../lib/hooks";
+import { useRegistries, useContainerEngine } from "../lib/hooks";
+import { engineSentence } from "../lib/containers";
 import { PageHeader } from "../components/PageHeader";
 import { DataTable, type Column } from "../components/DataTable";
 import { LoadingFill } from "../components/Spinner";
+import { QueryError } from "../components/QueryError";
 import { ActionButton } from "../components/ActionButton";
 import { Modal } from "../components/Modal";
 import { ConfirmDestructiveDialog } from "../components/ConfirmDestructiveDialog";
@@ -44,6 +51,15 @@ export function Registries() {
   const registriesQ = useRegistries();
 
   const canWrite = can("marketplace.registry.write");
+
+  // The login test runs through the server's local Docker daemon.
+  const engine = useContainerEngine();
+  const engineOff = !engine.isLoading && !engine.state.connected;
+  const testTooltip = !canWrite
+    ? "Requires marketplace.registry.write"
+    : engineOff
+      ? `The login test runs through the Docker daemon. ${engineSentence(engine.state.message)}`
+      : "Test login against the registry";
 
   const [createOpen, setCreateOpen] = useState(false);
   const [editTarget, setEditTarget] = useState<Registry | null>(null);
@@ -128,8 +144,8 @@ export function Registries() {
             size="sm"
             variant="ghost"
             loading={testingId === rg.id}
-            disabled={!canWrite || testingId !== null}
-            tooltip={canWrite ? "Test login against the registry" : "Requires marketplace.registry.write"}
+            disabled={!canWrite || engineOff || testingId !== null}
+            tooltip={testTooltip}
             onClick={() => runTest(rg)}
           >
             Test
@@ -183,9 +199,19 @@ export function Registries() {
         }
       />
 
+      {engineOff ? (
+        <div className="banner neutral" role="status">
+          <span>
+            {engineSentence(engine.state.message)} Registries can still be managed; testing a login needs the Docker daemon.
+          </span>
+        </div>
+      ) : null}
+
+      {registriesQ.isError ? <QueryError what="the registries" error={registriesQ.error} onRetry={() => registriesQ.refetch()} /> : null}
+
       {registriesQ.isLoading ? (
         <LoadingFill label="Loading registries…" />
-      ) : (
+      ) : registriesQ.isError && !registriesQ.data ? null : (
         <DataTable
           columns={columns}
           rows={registries}

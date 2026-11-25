@@ -5,7 +5,7 @@
 // state-aware: Start when stopped, Stop/Suspend/Reset when running, Resume when
 // suspended. Snapshot / clone / delete follow when the provider supports them.
 
-import type { VM, VMCapability } from "../lib/types";
+import type { VM, VMCapability, VMPowerOp } from "../lib/types";
 import { gateVMAction } from "../lib/rbac";
 import { CapabilityGate } from "./CapabilityGate";
 import { ActionButton } from "./ActionButton";
@@ -25,7 +25,7 @@ interface Props {
   permissions: string[] | undefined;
   busy: boolean;
   size?: "sm" | "md";
-  onPower: (vm: VM, op: "start" | "stop" | "reset" | "suspend" | "resume") => void;
+  onPower: (vm: VM, op: VMPowerOp) => void;
   onSnapshot: (vm: VM) => void;
   onClone: (vm: VM) => void;
   onDelete: (vm: VM) => void;

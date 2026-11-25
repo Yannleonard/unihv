@@ -18,7 +18,20 @@ import { Drawer } from "../components/Drawer";
 import { ActionButton } from "../components/ActionButton";
 import { ConfirmDestructiveDialog } from "../components/ConfirmDestructiveDialog";
 import { TextField, SelectField } from "../components/Field";
-import { useVMStorage, useVMVolumes, useVMNetworks, useStorageBackends } from "../lib/hooks";
+import {
+  useVMStorage,
+  useVMVolumes,
+  useVMNetworks,
+  useStorageBackends,
+  useVMCapabilityLookup,
+  useVMHosts,
+  useVMObjectNames,
+} from "../lib/hooks";
+import { useAuth } from "../lib/auth";
+import { gateVMDiskQoS, gateVMHotPlug, gateVMResource, gateVMStorageMigrate, hasVMCap } from "../lib/rbac";
+import { describeError, diskFormatsForKind, errorLine, isUsableDiskPool, nicModelsForKind } from "../lib/vmNames";
+import { powerVerb, resourceFieldsForKind } from "../lib/vmDetail";
+import { backupBackendBlock } from "../lib/vmForms";
 import { formatBytes } from "../lib/format";
 import {
   IconEdit,
@@ -174,18 +187,35 @@ export function useVMActions() {
     queryClient.invalidateQueries({ queryKey: ["inventory"] });
   };
 
-  /* ---- power (direct) ---- */
-  const runPower = async (vm: VM, op: VMPowerOp) => {
+  /* ---- power ---- */
+  const doPower = async (vm: VM, op: VMPowerOp) => {
     setBusyId(vm.id);
     try {
       await api.vmPower(vm.providerId, vm.id, op);
-      toast.success(`${op[0]!.toUpperCase()}${op.slice(1)} requested`, vm.name);
+      toast.success(`${powerVerb(op)} requested`, vm.name);
       invalidate(vm);
     } catch (err) {
-      toastError(`${op} failed`, err);
+      // 405/422 (the hypervisor has no such operation) and every other failure
+      // are shown with the server's own message.
+      toastError(`${powerVerb(op)} failed for ${vm.name}`, err);
     } finally {
       setBusyId(null);
     }
+  };
+  // The hard power-off pulls the virtual power cord: always confirmed first.
+  const [powerOff, setPowerOff] = useState<VM | null>(null);
+  const runPower = async (vm: VM, op: VMPowerOp) => {
+    if (op === "poweroff") {
+      setPowerOff(vm);
+      return;
+    }
+    await doPower(vm, op);
+  };
+  const confirmPowerOff = async () => {
+    const vm = powerOff;
+    if (!vm) return;
+    await doPower(vm, "poweroff");
+    setPowerOff(null);
   };
 
   /* ---- triggers (open drawers) ---- */
@@ -212,8 +242,8 @@ export function useVMActions() {
     setMigrate({ vm, targetHost: "", live: true, targetStorage: "" });
   const triggerDelete = (vm: VM) => setDel(vm);
   const triggerAddDisk = (vm: VM) =>
-    setAddDisk({ vm, capacityGb: "10", format: "qcow2", storageId: "", provisioning: "thin", discard: false });
-  const triggerAddNic = (vm: VM) => setAddNic({ vm, networkId: "", model: "virtio" });
+    setAddDisk({ vm, capacityGb: "10", format: diskFormatsForKind(vm.kind)[0] ?? "", storageId: "", provisioning: "thin", discard: false });
+  const triggerAddNic = (vm: VM) => setAddNic({ vm, networkId: "", model: nicModelsForKind(vm.kind)[0]?.value ?? "" });
   const triggerMountIso = (vm: VM) => setMountIso({ vm, storageId: "", isoPath: "" });
   // Pre-fill the resize input one GB above the current size (grow-only nudge).
   const triggerResizeDisk = (vm: VM, disk: VMDisk) =>
@@ -329,8 +359,9 @@ export function useVMActions() {
   // reconfigure editor and the standalone "Add disk/NIC" drawers share code.
   const attachDisk = async (vm: VM, form: { capacityGb: string; format: string; storageId: string; provisioning?: string; discard?: boolean }) => {
     const cap = Number(form.capacityGb);
+    if (!Number.isFinite(cap) || cap <= 0) throw new Error("Enter a disk capacity greater than 0 GB.");
     await api.vmDiskAttach(vm.providerId, vm.id, {
-      capacityGb: Number.isFinite(cap) && cap > 0 ? cap : 1,
+      capacityGb: cap,
       format: form.format || undefined,
       storageId: form.storageId.trim() || undefined,
       provisioning: form.provisioning || undefined,
@@ -664,17 +695,19 @@ export function useVMActions() {
                 cross-hypervisor moves use the Migration (V2V) wizard.
               </span>
             </div>
-            <TextField
-              label="Target host id"
+            <HostSelect
+              pid={migrate.vm.providerId}
+              excludeHostId={migrate.vm.hostId}
               value={migrate.targetHost}
-              autoFocus
-              onChange={(e) => setMigrate({ ...migrate, targetHost: e.target.value })}
+              onChange={(v) => setMigrate({ ...migrate, targetHost: v })}
             />
-            <TextField
-              label="Target storage id"
-              hint="Optional — leave blank to keep current storage"
+            <StoragePoolSelect
+              pid={migrate.vm.providerId}
               value={migrate.targetStorage}
-              onChange={(e) => setMigrate({ ...migrate, targetStorage: e.target.value })}
+              onChange={(v) => setMigrate({ ...migrate, targetStorage: v })}
+              label="Target storage (optional)"
+              allowEmpty
+              emptyLabel="Keep current storage"
             />
             <label className="checkbox-row">
               <input
@@ -701,7 +734,13 @@ export function useVMActions() {
             <button className="btn" onClick={() => setAddDisk(null)} disabled={addDiskBusy}>
               Cancel
             </button>
-            <ActionButton variant="primary" loading={addDiskBusy} onClick={confirmAddDisk}>
+            <ActionButton
+              variant="primary"
+              loading={addDiskBusy}
+              disabled={!addDisk || !(Number(addDisk.capacityGb) > 0)}
+              tooltip={addDisk && !(Number(addDisk.capacityGb) > 0) ? "Enter a capacity greater than 0" : undefined}
+              onClick={confirmAddDisk}
+            >
               <IconPlus size={14} />
               Attach disk
             </ActionButton>
@@ -723,14 +762,11 @@ export function useVMActions() {
                 autoFocus
                 onChange={(e) => setAddDisk({ ...addDisk, capacityGb: e.target.value })}
               />
-              <SelectField
-                label="Format"
+              <DiskFormatSelect
+                kind={addDisk.vm.kind}
                 value={addDisk.format}
-                onChange={(e) => setAddDisk({ ...addDisk, format: e.target.value })}
-              >
-                <option value="qcow2">qcow2</option>
-                <option value="raw">raw</option>
-              </SelectField>
+                onChange={(v) => setAddDisk({ ...addDisk, format: v })}
+              />
               <SelectField
                 label="Provisioning"
                 value={addDisk.provisioning}
@@ -791,15 +827,11 @@ export function useVMActions() {
               value={addNic.networkId}
               onChange={(v) => setAddNic({ ...addNic, networkId: v })}
             />
-            <SelectField
-              label="Adapter model"
+            <NicModelSelect
+              kind={addNic.vm.kind}
               value={addNic.model}
-              onChange={(e) => setAddNic({ ...addNic, model: e.target.value })}
-            >
-              <option value="virtio">virtio (paravirtual, fastest)</option>
-              <option value="e1000">e1000</option>
-              <option value="rtl8139">rtl8139</option>
-            </SelectField>
+              onChange={(v) => setAddNic({ ...addNic, model: v })}
+            />
           </div>
         ) : null}
       </Drawer>
@@ -912,6 +944,23 @@ export function useVMActions() {
         ) : null}
       </Drawer>
 
+      {/* Hard power-off */}
+      <ConfirmDestructiveDialog
+        open={powerOff !== null}
+        title="Power off (force)"
+        variant="danger"
+        confirmLabel="Power off"
+        description={
+          <>
+            Cut the power of <strong>{powerOff?.name}</strong> immediately? The guest operating system is NOT shut
+            down cleanly: unsaved data can be lost and file systems may need a check at the next boot. Use{" "}
+            <strong>Shut Down</strong> for a graceful stop.
+          </>
+        }
+        onConfirm={confirmPowerOff}
+        onClose={() => setPowerOff(null)}
+      />
+
       {/* Delete single snapshot */}
       <ConfirmDestructiveDialog
         open={delSnap !== null}
@@ -1021,13 +1070,21 @@ function BackendSelect({ value, onChange }: { value: string; onChange: (v: strin
   const q = useStorageBackends();
   const backends = q.data ?? [];
   return (
-    <SelectField label="Storage backend" value={value} onChange={(e) => onChange(e.target.value)}>
-      <option value="">Select a backend…</option>
-      {backends.map((b) => (
-        <option key={b.id} value={b.id}>
-          {b.name} ({b.type})
-        </option>
-      ))}
+    <SelectField
+      label="Storage backend"
+      value={value}
+      onChange={(e) => onChange(e.target.value)}
+      error={q.isError && !q.data ? `Could not load the storage backends: ${errorLine(q.error)}` : undefined}
+    >
+      <option value="">{q.isLoading ? "Loading…" : "Select a backend…"}</option>
+      {backends.map((b) => {
+        const blocked = backupBackendBlock(b.type);
+        return (
+          <option key={b.id} value={b.id} disabled={!!blocked}>
+            {b.name} ({b.type}){blocked ? ` — ${blocked}` : ""}
+          </option>
+        );
+      })}
     </SelectField>
   );
 }
@@ -1112,6 +1169,17 @@ function ReconfigureBody({
   const disks = vm.disks ?? [];
   const nics = vm.nics ?? [];
 
+  // Every section is offered only when the provider advertises the capability and
+  // the user holds the permission (same gates as the action menu).
+  const { permissions } = useAuth();
+  const { capsForProvider } = useVMCapabilityLookup();
+  const caps = capsForProvider(vm.providerId);
+  const gHotPlug = gateVMHotPlug(caps, permissions);
+  const gResource = gateVMResource(caps, permissions);
+  const gQoS = gateVMDiskQoS(caps, permissions);
+  const gStorageMigrate = gateVMStorageMigrate(caps, permissions);
+  const names = useVMObjectNames();
+
   // local "add device" sub-forms (collapsed until the user clicks Add)
   const [newDisk, setNewDisk] = useState<{ capacityGb: string; format: string; storageId: string } | null>(null);
   const [diskBusy, setDiskBusy] = useState(false);
@@ -1130,17 +1198,23 @@ function ReconfigureBody({
     memLimitMb: lbl["unihv.res.mem.limitMb"] ?? "",
   });
   const [resBusy, setResBusy] = useState(false);
+  // Only the settings this hypervisor supports are offered AND sent (Xen has no
+  // CPU reservation and no memory shares: the server answers 405 for them).
+  const resFields = new Set(resourceFieldsForKind(vm.kind));
+  const resBody = {
+    cpuShares: resFields.has("cpuShares") ? numOrUndef(res.cpuShares) : undefined,
+    cpuReservationMhz: resFields.has("cpuReservationMhz") ? numOrUndef(res.cpuReservationMhz) : undefined,
+    cpuLimitMhz: resFields.has("cpuLimitMhz") ? numOrUndef(res.cpuLimitMhz) : undefined,
+    memoryShares: resFields.has("memoryShares") ? numOrUndef(res.memShares) : undefined,
+    memoryReservationMb: resFields.has("memoryReservationMb") ? numOrUndef(res.memReservationMb) : undefined,
+    memoryLimitMb: resFields.has("memoryLimitMb") ? numOrUndef(res.memLimitMb) : undefined,
+  };
+  const resEmpty = Object.values(resBody).every((v) => v === undefined);
   const applyResources = async () => {
+    if (resEmpty) return;
     setResBusy(true);
     try {
-      await api.vmSetResources(vm.providerId, vm.id, {
-        cpuShares: numOrUndef(res.cpuShares),
-        cpuReservationMhz: numOrUndef(res.cpuReservationMhz),
-        cpuLimitMhz: numOrUndef(res.cpuLimitMhz),
-        memoryShares: numOrUndef(res.memShares),
-        memoryReservationMb: numOrUndef(res.memReservationMb),
-        memoryLimitMb: numOrUndef(res.memLimitMb),
-      });
+      await api.vmSetResources(vm.providerId, vm.id, resBody);
       toast.success("Resource allocation applied", vm.name);
       invalidate(vm);
     } catch (err) {
@@ -1331,7 +1405,14 @@ function ReconfigureBody({
           <span className="drawer-section-title">
             <IconScale size={15} /> Resource allocation
           </span>
-          <ActionButton size="sm" variant="ghost" loading={resBusy} onClick={applyResources}>
+          <ActionButton
+            size="sm"
+            variant="ghost"
+            loading={resBusy}
+            disabled={!gResource.allowed || resEmpty}
+            tooltip={!gResource.allowed ? gResource.reason : resEmpty ? "Enter at least one value to apply" : undefined}
+            onClick={applyResources}
+          >
             <IconCheck size={13} /> Apply resources
           </ActionButton>
         </div>
@@ -1340,58 +1421,71 @@ function ReconfigureBody({
           <span>
             Reservation, limit and shares control how this VM competes for host CPU &amp; memory
             (<span className="mono">cputune</span>/<span className="mono">memtune</span>). Leave a field blank for the
-            hypervisor default. Limit is a hard cap; reservation is a guarantee; shares is a relative weight.
+            current value. Limit is a hard cap; reservation is a guarantee; shares is a relative weight.
+            {resFields.size < 6 ? " CPU reservation and memory shares are not supported by this hypervisor." : ""}
           </span>
         </div>
         <div className="field-grid">
-          <TextField
-            label="CPU shares"
-            type="number"
-            min={0}
-            value={res.cpuShares}
-            placeholder="default"
-            onChange={(e) => setRes({ ...res, cpuShares: e.target.value })}
-          />
-          <TextField
-            label="CPU reservation (MHz)"
-            type="number"
-            min={0}
-            value={res.cpuReservationMhz}
-            placeholder="0 = none"
-            onChange={(e) => setRes({ ...res, cpuReservationMhz: e.target.value })}
-          />
-          <TextField
-            label="CPU limit (MHz)"
-            type="number"
-            min={0}
-            value={res.cpuLimitMhz}
-            placeholder="0 = unlimited"
-            onChange={(e) => setRes({ ...res, cpuLimitMhz: e.target.value })}
-          />
-          <TextField
-            label="Memory shares"
-            type="number"
-            min={0}
-            value={res.memShares}
-            placeholder="default"
-            onChange={(e) => setRes({ ...res, memShares: e.target.value })}
-          />
-          <TextField
-            label="Memory reservation (MB)"
-            type="number"
-            min={0}
-            value={res.memReservationMb}
-            placeholder="0 = none"
-            onChange={(e) => setRes({ ...res, memReservationMb: e.target.value })}
-          />
-          <TextField
-            label="Memory limit (MB)"
-            type="number"
-            min={0}
-            value={res.memLimitMb}
-            placeholder="0 = unlimited"
-            onChange={(e) => setRes({ ...res, memLimitMb: e.target.value })}
-          />
+          {resFields.has("cpuShares") ? (
+            <TextField
+              label="CPU shares"
+              type="number"
+              min={0}
+              value={res.cpuShares}
+              placeholder="default"
+              onChange={(e) => setRes({ ...res, cpuShares: e.target.value })}
+            />
+          ) : null}
+          {resFields.has("cpuReservationMhz") ? (
+            <TextField
+              label="CPU reservation (MHz)"
+              type="number"
+              min={0}
+              value={res.cpuReservationMhz}
+              placeholder="unchanged"
+              onChange={(e) => setRes({ ...res, cpuReservationMhz: e.target.value })}
+            />
+          ) : null}
+          {resFields.has("cpuLimitMhz") ? (
+            <TextField
+              label="CPU limit (MHz)"
+              type="number"
+              min={0}
+              value={res.cpuLimitMhz}
+              placeholder="unchanged"
+              onChange={(e) => setRes({ ...res, cpuLimitMhz: e.target.value })}
+            />
+          ) : null}
+          {resFields.has("memoryShares") ? (
+            <TextField
+              label="Memory shares"
+              type="number"
+              min={0}
+              value={res.memShares}
+              placeholder="default"
+              onChange={(e) => setRes({ ...res, memShares: e.target.value })}
+            />
+          ) : null}
+          {resFields.has("memoryReservationMb") ? (
+            <TextField
+              label="Memory reservation (MB)"
+              type="number"
+              min={0}
+              value={res.memReservationMb}
+              placeholder="unchanged"
+              onChange={(e) => setRes({ ...res, memReservationMb: e.target.value })}
+            />
+          ) : null}
+          {resFields.has("memoryLimitMb") ? (
+            <TextField
+              label="Memory limit (MB)"
+              type="number"
+              min={0}
+              value={res.memLimitMb}
+              placeholder="unchanged"
+              onChange={(e) => setRes({ ...res, memLimitMb: e.target.value })}
+            />
+          ) : null}
         </div>
       </div>
 
@@ -1405,7 +1499,9 @@ function ReconfigureBody({
             <ActionButton
               size="sm"
               variant="ghost"
-              onClick={() => setNewDisk({ capacityGb: "10", format: "qcow2", storageId: "" })}
+              disabled={!gHotPlug.allowed}
+              tooltip={gHotPlug.allowed ? undefined : gHotPlug.reason}
+              onClick={() => setNewDisk({ capacityGb: "10", format: diskFormatsForKind(vm.kind)[0] ?? "", storageId: "" })}
             >
               <IconPlus size={13} /> Add disk
             </ActionButton>
@@ -1430,7 +1526,7 @@ function ReconfigureBody({
               <span className="device-meta">
                 <span>{formatBytes(d.capacityGb * 1024 ** 3, 0)}</span>
                 {d.format ? <span className="chip">{d.format}</span> : null}
-                {d.storageId ? <span className="mono">{d.storageId}</span> : null}
+                {d.storageId ? <span title={d.storageId}>{names.storage(vm.providerId, d.storageId)}</span> : null}
                 {qosActive ? <span className="chip">QoS</span> : null}
               </span>
             </div>
@@ -1439,7 +1535,8 @@ function ReconfigureBody({
               size="sm"
               variant="ghost"
               iconOnly
-              tooltip="Edit disk QoS (IOPS / bandwidth)"
+              disabled={!gQoS.allowed}
+              tooltip={gQoS.allowed ? "Edit disk QoS (IOPS / bandwidth)" : gQoS.reason}
               aria-label="Edit disk QoS"
               onClick={() =>
                 setQosFor(
@@ -1466,7 +1563,8 @@ function ReconfigureBody({
               size="sm"
               variant="ghost"
               iconOnly
-              tooltip="Migrate disk to another storage (live)"
+              disabled={!gStorageMigrate.allowed}
+              tooltip={gStorageMigrate.allowed ? "Migrate disk to another storage (live)" : gStorageMigrate.reason}
               aria-label="Migrate storage"
               onClick={() =>
                 setMigrateFor(migrateFor?.diskId === d.id ? null : { diskId: d.id, target: "" })
@@ -1478,11 +1576,12 @@ function ReconfigureBody({
               size="sm"
               variant="ghost"
               iconOnly
-              tooltip="Detach disk (live)"
+              disabled={!gHotPlug.allowed}
+              tooltip={gHotPlug.allowed ? "Detach disk (live)" : gHotPlug.reason}
               aria-label="Detach disk"
               loading={detachBusyId === d.id}
               onClick={() => detachDisk(vm, d.id)}
-              style={{ color: "var(--danger)" }}
+              style={gHotPlug.allowed ? { color: "var(--danger)" } : undefined}
             >
               <IconTrash size={14} />
             </ActionButton>
@@ -1597,14 +1696,11 @@ function ReconfigureBody({
                 value={newDisk.capacityGb}
                 onChange={(e) => setNewDisk({ ...newDisk, capacityGb: e.target.value })}
               />
-              <SelectField
-                label="Format"
+              <DiskFormatSelect
+                kind={vm.kind}
                 value={newDisk.format}
-                onChange={(e) => setNewDisk({ ...newDisk, format: e.target.value })}
-              >
-                <option value="qcow2">qcow2 (thin)</option>
-                <option value="raw">raw (thick)</option>
-              </SelectField>
+                onChange={(v) => setNewDisk({ ...newDisk, format: v })}
+              />
             </div>
             <StoragePoolSelect
               pid={vm.providerId}
@@ -1635,7 +1731,9 @@ function ReconfigureBody({
             <ActionButton
               size="sm"
               variant="ghost"
-              onClick={() => setNewNic({ networkId: "", model: "virtio" })}
+              disabled={!gHotPlug.allowed}
+              tooltip={gHotPlug.allowed ? undefined : gHotPlug.reason}
+              onClick={() => setNewNic({ networkId: "", model: nicModelsForKind(vm.kind)[0]?.value ?? "" })}
             >
               <IconPlus size={13} /> Add adapter
             </ActionButton>
@@ -1652,7 +1750,9 @@ function ReconfigureBody({
               <IconNic size={16} />
             </span>
             <div className="device-main">
-              <span className="device-title">{n.networkId || n.id}</span>
+              <span className="device-title" title={n.networkId || n.id}>
+                {n.networkId ? names.network(vm.providerId, n.networkId) : n.id}
+              </span>
               <span className="device-meta">
                 {n.model ? <span className="chip">{n.model}</span> : null}
                 {n.mac ? <span className="mono">{n.mac}</span> : null}
@@ -1663,11 +1763,12 @@ function ReconfigureBody({
               size="sm"
               variant="ghost"
               iconOnly
-              tooltip="Detach adapter (live)"
+              disabled={!gHotPlug.allowed}
+              tooltip={gHotPlug.allowed ? "Detach adapter (live)" : gHotPlug.reason}
               aria-label="Detach adapter"
               loading={detachBusyId === n.id}
               onClick={() => detachNic(vm, n.id)}
-              style={{ color: "var(--danger)" }}
+              style={gHotPlug.allowed ? { color: "var(--danger)" } : undefined}
             >
               <IconTrash size={14} />
             </ActionButton>
@@ -1681,15 +1782,11 @@ function ReconfigureBody({
               value={newNic.networkId}
               onChange={(v) => setNewNic({ ...newNic, networkId: v })}
             />
-            <SelectField
-              label="Adapter model"
+            <NicModelSelect
+              kind={vm.kind}
               value={newNic.model}
-              onChange={(e) => setNewNic({ ...newNic, model: e.target.value })}
-            >
-              <option value="virtio">virtio (paravirtual, fastest)</option>
-              <option value="e1000">e1000</option>
-              <option value="rtl8139">rtl8139</option>
-            </SelectField>
+              onChange={(v) => setNewNic({ ...newNic, model: v })}
+            />
             <div className="row" style={{ justifyContent: "flex-end", gap: "var(--sp-2)" }}>
               <button className="btn btn-sm" onClick={() => setNewNic(null)} disabled={nicBusy}>
                 Cancel
@@ -1744,21 +1841,32 @@ function StoragePoolSelect({
   onChange,
   label = "Storage pool",
   allowEmpty = false,
+  emptyLabel = "Default pool",
 }: {
   pid: string;
   value: string;
   onChange: (v: string) => void;
   label?: string;
   allowEmpty?: boolean;
+  emptyLabel?: string;
 }) {
   const q = useVMStorage(pid);
   const pools = q.data ?? [];
+  // The option VALUE is the pool id (what the API resolves on every hypervisor);
+  // the label is its name + free space.
   return (
-    <SelectField label={label} value={value} onChange={(e) => onChange(e.target.value)}>
-      {allowEmpty ? <option value="">Default pool</option> : <option value="">Select a pool…</option>}
+    <SelectField
+      label={label}
+      value={value}
+      onChange={(e) => onChange(e.target.value)}
+      error={q.isError ? `Could not load storage pools: ${errorLine(q.error)}` : undefined}
+    >
+      {allowEmpty ? <option value="">{emptyLabel}</option> : <option value="">{q.isLoading ? "Loading…" : "Select a pool…"}</option>}
       {pools.map((p) => (
-        <option key={p.id} value={p.name}>
+        <option key={p.id} value={p.id}>
           {p.name}
+          {p.freeGb !== undefined ? ` — ${formatBytes(Math.max(0, p.freeGb) * 1024 ** 3, 0)} free` : ""}
+          {!isUsableDiskPool(p) ? " (no free space)" : ""}
         </option>
       ))}
     </SelectField>
@@ -1777,12 +1885,84 @@ function NetworkSelect({
   const q = useVMNetworks(pid);
   const nets = q.data ?? [];
   return (
-    <SelectField label="Network" value={value} onChange={(e) => onChange(e.target.value)}>
-      <option value="">Select a network…</option>
+    <SelectField
+      label="Network"
+      value={value}
+      onChange={(e) => onChange(e.target.value)}
+      error={q.isError ? `Could not load networks: ${errorLine(q.error)}` : undefined}
+    >
+      <option value="">{q.isLoading ? "Loading…" : nets.length === 0 ? "No networks reported" : "Select a network…"}</option>
       {nets.map((n) => (
-        <option key={n.id} value={n.name}>
+        <option key={n.id} value={n.id}>
           {n.name}
           {n.type ? ` (${n.type})` : ""}
+        </option>
+      ))}
+    </SelectField>
+  );
+}
+
+// HostSelect lists the OTHER hosts of the VM's hypervisor as migration targets,
+// by name. With no other host there is nothing to migrate to, and it says so.
+function HostSelect({
+  pid,
+  excludeHostId,
+  value,
+  onChange,
+}: {
+  pid: string;
+  excludeHostId?: string;
+  value: string;
+  onChange: (v: string) => void;
+}) {
+  const { capsForProvider } = useVMCapabilityLookup();
+  const q = useVMHosts(pid, hasVMCap(capsForProvider(pid), "list_hosts"));
+  const targets = (q.data ?? []).filter((h) => h.id !== excludeHostId);
+  return (
+    <SelectField
+      label="Target host"
+      value={value}
+      onChange={(e) => onChange(e.target.value)}
+      error={q.isError ? `Could not load hosts: ${errorLine(q.error)}` : undefined}
+      hint={!q.isLoading && !q.isError && targets.length === 0 ? "This hypervisor has no other host to migrate to." : undefined}
+    >
+      <option value="">{q.isLoading ? "Loading…" : "Select a host…"}</option>
+      {targets.map((h) => (
+        <option key={h.id} value={h.id}>
+          {h.name || h.id}
+          {h.state ? ` (${h.state})` : ""}
+        </option>
+      ))}
+    </SelectField>
+  );
+}
+
+// Disk format choices valid for the VM's hypervisor kind; hidden when the
+// hypervisor does not let the user choose.
+function DiskFormatSelect({ kind, value, onChange }: { kind: string; value: string; onChange: (v: string) => void }) {
+  const formats = diskFormatsForKind(kind);
+  if (formats.length === 0) return null;
+  return (
+    <SelectField label="Format" value={value} onChange={(e) => onChange(e.target.value)}>
+      {formats.map((f) => (
+        <option key={f} value={f}>
+          {f}
+        </option>
+      ))}
+    </SelectField>
+  );
+}
+
+// NIC model choices valid for the VM's hypervisor kind; hidden when the adapter
+// type is fixed by the hypervisor (no model is sent then).
+function NicModelSelect({ kind, value, onChange }: { kind: string; value: string; onChange: (v: string) => void }) {
+  const models = nicModelsForKind(kind);
+  if (models.length === 0) return null;
+  return (
+    <SelectField label="Adapter model" value={value} onChange={(e) => onChange(e.target.value)}>
+      {models.map((m) => (
+        <option key={m.value} value={m.value}>
+          {m.label}
         </option>
       ))}
     </SelectField>
@@ -1802,14 +1982,32 @@ function ISOSelect({
 }) {
   const q = useVMVolumes(pid, storageId, !!storageId);
   const isos = (q.data ?? []).filter((v) => v.isIso);
+  const unsupported = q.isError && describeError(q.error).status === 405;
   return (
     <SelectField
       label="ISO image"
       value={value}
       disabled={!storageId}
       onChange={(e) => onChange(e.target.value)}
+      error={
+        !storageId || !q.isError
+          ? undefined
+          : unsupported
+            ? "This hypervisor does not expose the contents of this pool."
+            : `Could not list ISOs: ${errorLine(q.error)}`
+      }
     >
-      <option value="">{storageId ? "Select an ISO…" : "Pick a pool first"}</option>
+      <option value="">
+        {!storageId
+          ? "Pick a pool first"
+          : q.isLoading
+            ? "Loading…"
+            : q.isError
+              ? "Unavailable"
+              : isos.length === 0
+                ? "No ISOs in this pool"
+                : "Select an ISO…"}
+      </option>
       {isos.map((v) => (
         <option key={v.id} value={v.path || v.id}>
           {v.name}

@@ -2,8 +2,12 @@
 // TanStack Query hooks wrapping the API client + small shared lookups.
 // Centralizes query keys and stale times so views stay declarative.
 
-import { useQuery, type UseQueryOptions } from "@tanstack/react-query";
+import { useMemo } from "react";
+import { useQuery, useQueryClient, type UseQueryOptions } from "@tanstack/react-query";
 import { api } from "./api";
+import { useAuth } from "./auth";
+import { engineState, kubernetesAvailable, type EngineState } from "./engine";
+import { buildObjectNames, buildProviderNames, mergeInventory, type ObjectNames, type ProviderNames } from "./vmNames";
 import type {
   AuthProvider,
   Backup,
@@ -51,6 +55,7 @@ import type {
   HvConn,
   StorageBackend,
   VMCapability,
+  VMHost,
   VMSnapshot,
   GuestInfo,
   VMCluster,
@@ -59,6 +64,8 @@ import type {
   VMNetwork,
   VMStorage,
   Volume,
+  Listing,
+  HealthzResponse,
   V2VProgress,
   ReplicationPolicyView,
   VMBackup,
@@ -75,6 +82,7 @@ import type {
 export const DEFAULT_HOST = "local";
 
 export const qk = {
+  healthz: ["healthz"] as const,
   providers: ["providers"] as const,
   hosts: ["hosts"] as const,
   host: (id: string) => ["host", id] as const,
@@ -189,6 +197,46 @@ export function useHosts() {
     queryFn: () => api.hosts(),
     refetchInterval: POLL,
   });
+}
+
+/** Server build info (GET /healthz, public). Fetched once: it only changes on a
+ *  server upgrade. Failures are silent — callers fall back to the UI's version. */
+export function useHealthz() {
+  return useQuery<HealthzResponse>({
+    queryKey: qk.healthz,
+    queryFn: () => api.healthz(),
+    staleTime: 10 * 60_000,
+    retry: false,
+  });
+}
+
+export interface ContainerEngine {
+  /** Engine state of the selected host (calm "not_connected" vs faulty "down"). */
+  state: EngineState;
+  /** A Kubernetes provider is registered on the server. */
+  kubernetes: boolean;
+  isLoading: boolean;
+  /** Set when the host list itself could not be read. */
+  error: unknown;
+  refetch: () => void;
+}
+
+/** The container engine of a host (default: the local one) + whether Kubernetes
+ *  is available. Shares the cached /hosts and /providers queries. */
+export function useContainerEngine(hostId: string = DEFAULT_HOST): ContainerEngine {
+  const hostsQ = useHosts();
+  const providersQ = useProviders();
+  const host = (hostsQ.data ?? []).find((h) => h.id === hostId);
+  return {
+    state: engineState(host),
+    kubernetes: kubernetesAvailable(providersQ.data),
+    isLoading: hostsQ.isLoading || providersQ.isLoading,
+    error: hostsQ.data ? null : hostsQ.error ?? null,
+    refetch: () => {
+      void hostsQ.refetch();
+      void providersQ.refetch();
+    },
+  };
 }
 
 export function useHost(hostId: string) {
@@ -538,9 +586,14 @@ export function useProviderMappings(providerId: string, opts?: Partial<UseQueryO
 
 /** Unified single-pane inventory (VMs + containers aggregate). Live-ish. */
 export function useInventory(opts?: Partial<UseQueryOptions<Inventory>>) {
+  const queryClient = useQueryClient();
   return useQuery<Inventory>({
     queryKey: qk.inventory,
-    queryFn: () => api.listInventory(),
+    // A provider that fails a read is dropped from the snapshot by the backend
+    // (listed in `degraded`). Carry its last-known rows forward (flagged in
+    // `staleProviders`) so one slow hypervisor does not make its VMs flicker.
+    queryFn: async () =>
+      mergeInventory(queryClient.getQueryData<Inventory>(qk.inventory), await api.listInventory()),
     refetchInterval: POLL,
     ...opts,
   });
@@ -588,16 +641,56 @@ export function useStorageBackends(opts?: Partial<UseQueryOptions<StorageBackend
   });
 }
 
-/** Build providerId -> capabilities for the VM domain (grey-out-before-click). */
+/** Build providerId -> capabilities for the VM domain (grey-out-before-click),
+ *  plus the provider's human name. Names come from /vm/providers (`name`), else
+ *  from the hypervisor connection with the same id, else the id. */
 export function useVMCapabilityLookup() {
   const { data } = useVMProviders();
-  const byProvider = new Map<string, VMCapability[]>();
-  for (const p of data ?? []) byProvider.set(p.id, p.capabilities);
-  return {
-    providers: data ?? [],
-    capsForProvider: (id: string | undefined): VMCapability[] | undefined =>
-      id ? byProvider.get(id) : undefined,
-  };
+  // Same permission as /vm/providers (vm.read). Not polled here: names are stable.
+  const { can } = useAuth();
+  const { data: conns } = useHvConnections({ refetchInterval: false, staleTime: 60_000, enabled: can("vm.read") });
+  return useMemo(() => {
+    const byProvider = new Map<string, VMCapability[]>();
+    for (const p of data ?? []) byProvider.set(p.id, p.capabilities);
+    const names: ProviderNames = buildProviderNames(data, conns);
+    return {
+      providers: data ?? [],
+      capsForProvider: (id: string | undefined): VMCapability[] | undefined =>
+        id ? byProvider.get(id) : undefined,
+      /** Connection name (falls back to the id only when unknown). */
+      providerName: names.name,
+      /** "name (Kind)". */
+      providerLabel: names.label,
+      providerKind: names.kind,
+    };
+  }, [data, conns]);
+}
+
+/** Resolve host / cluster / storage-pool / network ids to names (per provider)
+ *  from the unified inventory. Unknown ids are returned unchanged. */
+export function useVMObjectNames(): ObjectNames {
+  const { data } = useInventory();
+  return useMemo(
+    () =>
+      buildObjectNames({
+        hosts: data?.hosts,
+        clusters: data?.clusters,
+        storage: data?.storage,
+        networks: data?.networks,
+        vms: data?.vms,
+      }),
+    [data?.hosts, data?.clusters, data?.storage, data?.networks, data?.vms],
+  );
+}
+
+/** Hosts of one VM provider (pickers: create wizard, intra-hypervisor migrate). */
+export function useVMHosts(pid: string, enabled = true) {
+  return useQuery<VMHost[]>({
+    queryKey: ["vm", "hosts", pid],
+    queryFn: () => api.vmHosts(pid),
+    enabled: enabled && !!pid,
+    staleTime: 30_000,
+  });
 }
 
 export function useVMs(pid: string, enabled = true, opts?: Partial<UseQueryOptions<VM[]>>) {
@@ -619,17 +712,27 @@ export function useVM(pid: string, id: string, opts?: Partial<UseQueryOptions<VM
   });
 }
 
-export function useVMSnapshots(pid: string, id: string, enabled = true) {
-  return useQuery<VMSnapshot[]>({
-    queryKey: qk.vmSnapshots(pid, id),
-    queryFn: () => api.vmSnapshots(pid, id),
-    enabled: enabled && !!pid && !!id,
-  });
+/** Flatten a Listing query: `data` stays the row array (as every caller
+ *  expects) and `unavailableReason` carries the server's "cannot serve this list"
+ *  explanation (X-UniHV-Unavailable) so a view shows it instead of "empty". */
+function flattenListing<T, Q extends { data: Listing<T> | undefined }>(q: Q) {
+  return { ...q, data: q.data?.items, unavailableReason: q.data?.unavailableReason };
 }
 
-/** Guest-agent reported info (hostname / IPs / OS). Best-effort: agentConnected
- *  is false on demo VMs, in which case the view shows a subtle hint. Polled
- *  gently so a freshly-booted agent surfaces without a manual refresh. */
+export function useVMSnapshots(pid: string, id: string, enabled = true) {
+  return flattenListing<VMSnapshot, ReturnType<typeof useQuery<Listing<VMSnapshot>>>>(
+    useQuery<Listing<VMSnapshot>>({
+      queryKey: qk.vmSnapshots(pid, id),
+      queryFn: () => api.vmSnapshots(pid, id),
+      enabled: enabled && !!pid && !!id,
+    }),
+  );
+}
+
+/** Guest-agent reported info (hostname / IPs / OS). The server always answers
+ *  200: available:false (+ unavailableReason) or agentConnected:false are normal
+ *  states the view explains. Polled gently so a freshly-booted agent surfaces
+ *  without a manual refresh. */
 export function useVMGuest(pid: string, id: string, enabled = true) {
   return useQuery<GuestInfo>({
     queryKey: qk.vmGuest(pid, id),
@@ -650,12 +753,14 @@ export function useVMMetrics(pid: string, id: string, enabled = true) {
 }
 
 export function useVMClusters(pid: string, enabled = true) {
-  return useQuery<VMCluster[]>({
-    queryKey: qk.vmClusters(pid),
-    queryFn: () => api.vmClusters(pid),
-    enabled: enabled && !!pid,
-    refetchInterval: POLL,
-  });
+  return flattenListing<VMCluster, ReturnType<typeof useQuery<Listing<VMCluster>>>>(
+    useQuery<Listing<VMCluster>>({
+      queryKey: qk.vmClusters(pid),
+      queryFn: () => api.vmClusters(pid),
+      enabled: enabled && !!pid,
+      refetchInterval: POLL,
+    }),
+  );
 }
 
 export function useVMClusterTopology(pid: string, cid: string, enabled = true) {
@@ -688,12 +793,14 @@ export function useVMStorage(pid: string, enabled = true) {
 
 /** Volumes (disks + ISOs) inside one storage pool of a VM provider. */
 export function useVMVolumes(pid: string, storageId: string, enabled = true) {
-  return useQuery<Volume[]>({
-    queryKey: qk.vmVolumes(pid, storageId),
-    queryFn: () => api.vmVolumes(pid, storageId),
-    enabled: enabled && !!pid && !!storageId,
-    refetchInterval: POLL,
-  });
+  return flattenListing<Volume, ReturnType<typeof useQuery<Listing<Volume>>>>(
+    useQuery<Listing<Volume>>({
+      queryKey: qk.vmVolumes(pid, storageId),
+      queryFn: () => api.vmVolumes(pid, storageId),
+      enabled: enabled && !!pid && !!storageId,
+      refetchInterval: POLL,
+    }),
+  );
 }
 
 /** Recent V2V migration jobs (polled while the migration view is open). */

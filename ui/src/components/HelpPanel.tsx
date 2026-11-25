@@ -118,7 +118,7 @@ function SwarmHelp({ lang }: { lang: Lang }) {
           </p>
           <CommandBlock command="docker swarm init --advertise-addr <IP>" copyLabel={L} />
           <p className="help-p">
-            Castor affiche alors immédiatement le nœud manager et vous permet de déployer des services.
+            UniHV affiche alors immédiatement le nœud manager et vous permet de déployer des services.
           </p>
         </Section>
 
@@ -142,7 +142,7 @@ function SwarmHelp({ lang }: { lang: Lang }) {
           <CommandBlock command="docker node ls" copyLabel={L} />
         </Section>
 
-        <Section title="Utilisation dans Castor">
+        <Section title="Utilisation dans UniHV">
           <p className="help-p">
             Dès que Swarm est actif, la page Swarm permet de <strong>déployer</strong> un service (image,
             réplicas, ports publiés), de le <strong>scaler</strong>, de le <strong>mettre à jour</strong>{" "}
@@ -213,7 +213,7 @@ function SwarmHelp({ lang }: { lang: Lang }) {
         </p>
         <CommandBlock command="docker swarm init --advertise-addr <IP>" copyLabel={L} />
         <p className="help-p">
-          Castor then immediately shows the manager node and lets you deploy services.
+          UniHV then immediately shows the manager node and lets you deploy services.
         </p>
       </Section>
 
@@ -233,7 +233,7 @@ function SwarmHelp({ lang }: { lang: Lang }) {
         <CommandBlock command="docker node ls" copyLabel={L} />
       </Section>
 
-      <Section title="Using Castor">
+      <Section title="Using UniHV">
         <p className="help-p">
           Once Swarm is active, the Swarm page lets you <strong>deploy</strong> a service (image,
           replicas, published ports), <strong>scale</strong> it, <strong>update</strong> it (rolling
@@ -298,9 +298,9 @@ function KubernetesHelp({ lang }: { lang: Lang }) {
           </p>
         </Section>
 
-        <Section title="Comment Castor se connecte">
+        <Section title="Comment UniHV se connecte">
           <p className="help-p">
-            Castor se connecte à un cluster <strong>existant</strong> en lecture + écriture via un
+            UniHV se connecte à un cluster <strong>existant</strong> en lecture + écriture via un
             kubeconfig monté : il <strong>ne crée pas</strong> de cluster. Deux étapes.
           </p>
         </Section>
@@ -312,7 +312,7 @@ function KubernetesHelp({ lang }: { lang: Lang }) {
               <strong>Docker Desktop</strong> : Settings → Kubernetes → « Enable Kubernetes ».
             </li>
             <li>
-              <strong>k3d</strong> : <CommandBlock command="k3d cluster create castor" copyLabel={L} />
+              <strong>k3d</strong> : <CommandBlock command="k3d cluster create unihv" copyLabel={L} />
             </li>
             <li>
               <strong>kind</strong> : <CommandBlock command="kind create cluster" copyLabel={L} />
@@ -327,9 +327,9 @@ function KubernetesHelp({ lang }: { lang: Lang }) {
           </p>
         </Section>
 
-        <Section title="Étape 2 — Monter le kubeconfig dans Castor">
+        <Section title="Étape 2 — Monter le kubeconfig dans UniHV">
           <p className="help-p">
-            Montez le fichier dans le conteneur Castor et pointez <code>CASTOR_KUBECONFIG</code> dessus.
+            Montez le fichier dans le conteneur UniHV et pointez <code>CASTOR_KUBECONFIG</code> dessus.
             Ajouts à <code>docker run</code> :
           </p>
           <CommandBlock
@@ -367,7 +367,7 @@ function KubernetesHelp({ lang }: { lang: Lang }) {
           <CommandBlock command="kubectl get pods -A" copyLabel={L} />
         </Section>
 
-        <Section title="Utilisation dans Castor">
+        <Section title="Utilisation dans UniHV">
           <p className="help-p">
             Une fois connecté, la page Kubernetes liste les <strong>pods / deployments / nodes</strong>{" "}
             par namespace et permet de <strong>scaler</strong> les deployments, de faire un{" "}
@@ -381,7 +381,7 @@ function KubernetesHelp({ lang }: { lang: Lang }) {
             <li>Isolez avec des <strong>namespaces</strong>.</li>
             <li>
               Appliquez le <strong>RBAC</strong> : un ServiceAccount au moindre privilège pour le
-              kubeconfig utilisé par Castor — pas de <code>cluster-admin</code> en production.
+              kubeconfig utilisé par UniHV — pas de <code>cluster-admin</code> en production.
             </li>
             <li>Définissez des <strong>requests / limits</strong> de ressources.</li>
             <li>Ajoutez des sondes <strong>readiness / liveness</strong>.</li>
@@ -410,9 +410,9 @@ function KubernetesHelp({ lang }: { lang: Lang }) {
         </p>
       </Section>
 
-      <Section title="How Castor connects">
+      <Section title="How UniHV connects">
         <p className="help-p">
-          Castor connects to an <strong>existing</strong> cluster, read + write, through a mounted
+          UniHV connects to an <strong>existing</strong> cluster, read + write, through a mounted
           kubeconfig — it <strong>does not create</strong> clusters. Two steps.
         </p>
       </Section>
@@ -424,7 +424,7 @@ function KubernetesHelp({ lang }: { lang: Lang }) {
             <strong>Docker Desktop</strong>: Settings → Kubernetes → "Enable Kubernetes".
           </li>
           <li>
-            <strong>k3d</strong>: <CommandBlock command="k3d cluster create castor" copyLabel={L} />
+            <strong>k3d</strong>: <CommandBlock command="k3d cluster create unihv" copyLabel={L} />
           </li>
           <li>
             <strong>kind</strong>: <CommandBlock command="kind create cluster" copyLabel={L} />
@@ -439,9 +439,9 @@ function KubernetesHelp({ lang }: { lang: Lang }) {
         </p>
       </Section>
 
-      <Section title="Step 2 — Mount the kubeconfig into Castor">
+      <Section title="Step 2 — Mount the kubeconfig into UniHV">
         <p className="help-p">
-          Mount the file into the Castor container and point <code>CASTOR_KUBECONFIG</code> at it.
+          Mount the file into the UniHV container and point <code>CASTOR_KUBECONFIG</code> at it.
           Additions to <code>docker run</code>:
         </p>
         <CommandBlock
@@ -476,7 +476,7 @@ function KubernetesHelp({ lang }: { lang: Lang }) {
         <CommandBlock command="kubectl get pods -A" copyLabel={L} />
       </Section>
 
-      <Section title="Using Castor">
+      <Section title="Using UniHV">
         <p className="help-p">
           Once connected, the Kubernetes page lists <strong>pods / deployments / nodes</strong> by
           namespace and lets you <strong>scale</strong> deployments, <strong>rollout restart</strong>,{" "}
@@ -489,7 +489,7 @@ function KubernetesHelp({ lang }: { lang: Lang }) {
         <ul className="help-ul">
           <li>Use <strong>namespaces</strong> to isolate workloads.</li>
           <li>
-            Apply <strong>RBAC</strong>: a least-privilege ServiceAccount for the kubeconfig Castor uses
+            Apply <strong>RBAC</strong>: a least-privilege ServiceAccount for the kubeconfig UniHV uses
             — don't grant it <code>cluster-admin</code> in production.
           </li>
           <li>Set resource <strong>requests / limits</strong>.</li>

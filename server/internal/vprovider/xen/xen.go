@@ -380,7 +380,7 @@ func (p *Provider) PowerOp(ctx context.Context, vmID string, op vp.PowerOp) (*vp
 		// start: VM.start (Halted->Running); resume: VM.resume (Suspended->Running);
 		// reset: VM.hard_reboot (stays Running).
 		p.backend.setPowerState(vmID, psRunning)
-	case vp.PowerStop:
+	case vp.PowerStop, vp.PowerOff:
 		// VM.clean_shutdown / hard_shutdown -> Halted.
 		p.backend.setPowerState(vmID, psHalted)
 	case vp.PowerSuspend:

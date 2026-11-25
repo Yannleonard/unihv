@@ -20,6 +20,7 @@ import {
 } from "../components/ConfirmDestructiveDialog";
 import { ReasonPromptDialog } from "../components/ReasonPromptDialog";
 import { cleanName } from "../lib/format";
+import { isContainerRunningConflict } from "../lib/containers";
 import type { Workload } from "../lib/types";
 
 type PendingKind = "stop" | "restart" | "remove" | "remove-protected" | null;
@@ -30,11 +31,18 @@ interface Pending {
 }
 
 // isRunningConflict reports whether err is the backend's "container is running"
-// refusal (HTTP 409 conflict) — the one case a force-remove can resolve. It is
-// deliberately narrow: a protected_resource 409 from the guard is NOT included,
-// since forcing cannot bypass that.
-function isRunningConflict(err: unknown): boolean {
-  return err instanceof ApiError && err.status === 409 && err.code === "conflict";
+// refusal — the one case a force-remove can resolve. The server answers every
+// provider conflict with the same 409 `conflict` code, so the decision is made
+// on its specific message (provider.MsgContainerRunning); any other 409
+// (generic conflict, protected_resource from the guard) is shown as-is.
+function isRunningConflict(err: unknown): err is ApiError {
+  return err instanceof ApiError && isContainerRunningConflict(err);
+}
+
+interface ForcePrompt {
+  workload: Workload;
+  /** The server's own refusal message, shown verbatim in the dialog. */
+  message: string;
 }
 
 export function useWorkloadActions(hostId: string) {
@@ -44,7 +52,7 @@ export function useWorkloadActions(hostId: string) {
   // forcePrompt is a second, independent dialog state: when a non-forced remove is
   // refused with 409 (container running), we offer a one-click force-remove. It is
   // kept separate from `pending` so closing the first dialog doesn't clobber it.
-  const [forcePrompt, setForcePrompt] = useState<Workload | null>(null);
+  const [forcePrompt, setForcePrompt] = useState<ForcePrompt | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
 
   const isAdmin = permissions.includes("*");
@@ -113,7 +121,7 @@ export function useWorkloadActions(hostId: string) {
       // Rather than dead-end on a toast, close this dialog and offer a one-click
       // force-remove. (If the user already forced, fall through to the error.)
       if (!opts.force && isRunningConflict(err)) {
-        setForcePrompt(w);
+        setForcePrompt({ workload: w, message: err.message });
         return; // let ConfirmDestructiveDialog close itself; forcePrompt is separate state
       }
       toastError("Remove failed", err);
@@ -124,7 +132,7 @@ export function useWorkloadActions(hostId: string) {
   // confirmRemoveForced retries the remove with force after the 409 re-prompt.
   const confirmRemoveForced = async (opts: DestructiveOptions) => {
     if (!forcePrompt) return;
-    const w = forcePrompt;
+    const w = forcePrompt.workload;
     try {
       await api.workloadRemove(hostId, w.id, { force: true, volumes: opts.volumes });
       toast.success("Removed", cleanName(w.name));
@@ -208,14 +216,14 @@ export function useWorkloadActions(hostId: string) {
       />
       <ConfirmDestructiveDialog
         open={forcePrompt !== null}
-        title="Container is running"
+        title="Remove refused"
         variant="danger"
         confirmLabel="Force remove"
         description={
           <>
-            <strong className="mono">{cleanName(forcePrompt?.name)}</strong> is still running, so it
-            can't be removed normally. Force removal will <strong>kill the container</strong> and then
-            remove it. This cannot be undone.
+            The server refused to remove <strong className="mono">{cleanName(forcePrompt?.workload.name)}</strong>:{" "}
+            {forcePrompt?.message} Force removal will <strong>kill the container</strong> and then remove it.
+            This cannot be undone.
           </>
         }
         onConfirm={confirmRemoveForced}

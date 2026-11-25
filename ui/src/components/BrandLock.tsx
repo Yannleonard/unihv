@@ -1,13 +1,13 @@
 // ui/src/components/BrandLock.tsx
 //
 // Non-removable brand attribution shown in the sidebar footer:
-//   "Castor by Leonard"  ·  v<version>
+//   "UniHV by Leonard"  ·  v<version>
 //
 // This is the project's required legal attribution. It is rendered with inline
 // !important visibility styles AND guarded at runtime by a MutationObserver so
 // that the usual ways of hiding it in the *distributed* build — an injected
 // stylesheet, a devtools `display:none`, removing the node, or zeroing its
-// opacity — are reverted automatically. (Castor is Apache-2.0 open source, so
+// opacity — are reverted automatically. (UniHV is Apache-2.0 open source, so
 // someone who rebuilds from modified source can of course change anything; the
 // goal here is that the shipped image keeps the attribution visible under normal
 // tampering, not DRM.)
@@ -18,10 +18,12 @@
 
 import { useEffect, useRef } from "react";
 import { version } from "../lib/version";
+import { versionLabel } from "../lib/engine";
+import { useHealthz } from "../lib/hooks";
 
 // Stable, hard-to-guess id so an injected `#... { display:none }` rule cannot
 // trivially target it by a friendly name, and so the guard can find its node.
-const LOCK_ID = "castor-brandlock-7f3a";
+const LOCK_ID = "unihv-brandlock-7f3a";
 
 // The visibility-critical declarations we force inline (highest specificity
 // short of a UA important) and re-assert from the runtime guard. Layout props
@@ -61,6 +63,10 @@ function assertLocked(el: HTMLElement) {
 
 export function BrandLock() {
   const ref = useRef<HTMLDivElement>(null);
+  // The running server's version (public /healthz); the UI build's own version
+  // only until/unless that answers.
+  const healthz = useHealthz();
+  const label = versionLabel(healthz.data, version.ui);
 
   useEffect(() => {
     const el = ref.current;
@@ -104,7 +110,7 @@ export function BrandLock() {
       id={LOCK_ID}
       ref={ref}
       className="sidebar-footer brandlock"
-      aria-label="Castor by Leonard"
+      aria-label="UniHV by Leonard"
       // Initial inline lock so it is correct on first paint, before the effect
       // runs. The effect upgrades these to !important and keeps them there.
       style={{
@@ -116,8 +122,10 @@ export function BrandLock() {
         userSelect: "none",
       }}
     >
-      <span>Castor by Leonard</span>
-      <span className="mono">{version.short}</span>
+      <span>UniHV by Leonard</span>
+      <span className="mono" title={healthz.data?.version ? "Server version" : "UI build version"}>
+        {label}
+      </span>
     </div>
   );
 }

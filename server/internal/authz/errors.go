@@ -2,8 +2,11 @@ package authz
 
 import (
 	"encoding/json"
+	"errors"
 	"log"
 	"net/http"
+
+	"github.com/gtek-it/castor/server/internal/store"
 )
 
 // APIError is one machine-readable error in the shared envelope. Every non-2xx
@@ -63,6 +66,17 @@ func WithExtra(base *APIError, extra map[string]any) *APIError {
 // are mapped to a generic 500 (their detail is not leaked to the client).
 func WriteError(w http.ResponseWriter, r *http.Request, err error) {
 	ae, ok := err.(*APIError)
+	if !ok && err != nil {
+		// A wrapped APIError, or a store "not found" handed over raw by a handler,
+		// must not degrade into a generic 500: a missing row is a 404.
+		var wrapped *APIError
+		switch {
+		case errors.As(err, &wrapped) && wrapped != nil:
+			ae, ok = wrapped, true
+		case errors.Is(err, store.ErrNotFound):
+			ae, ok = ErrNotFound, true
+		}
+	}
 	reqID := RequestIDFromContext(r.Context())
 	if !ok || ae == nil {
 		// The client only gets a generic message; the real cause goes to the server
