@@ -154,10 +154,8 @@ export function Sidebar() {
   return (
     <aside className="sidebar">
       <div className="sidebar-brand">
-        {/* Logo art already includes the Castor wordmark + tagline. Use the
-            natural aspect ratio (sized by .sidebar-brand img in shell.css) so it
-            is shown in full, never clipped. */}
-        <img src="/brand/castor-logo.jpg" alt="Castor" />
+        {/* The lockup keeps the mark and UniHV wordmark together in the sidebar. */}
+        <img src="/brand/unihv-logo.svg" alt="UniHV — unified virtual infrastructure" />
       </div>
 
       <nav className="sidebar-nav">

@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 96" role="img" aria-labelledby="title desc">
+  <title id="title">UniHV</title>
+  <desc id="desc">Unified virtual infrastructure management</desc>
+  <defs>
+    <linearGradient id="node" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#2496ED" />
+      <stop offset="1" stop-color="#13A688" />
+    </linearGradient>
+  </defs>
+  <rect x="4" y="4" width="88" height="88" rx="23" fill="#0A2540" />
+  <g fill="none" stroke="#A9C6D9" stroke-linecap="round" stroke-width="4.5" opacity=".8">
+    <path d="M48 35v11M33 57l10-8M63 57l-10-8" />
+  </g>
+  <g fill="url(#node)" stroke="#EAF5FC" stroke-width="2.3">
+    <rect x="32" y="15" width="32" height="24" rx="7.5" />
+    <rect x="15" y="53" width="32" height="24" rx="7.5" />
+    <rect x="49" y="53" width="32" height="24" rx="7.5" />
+  </g>
+  <g fill="#F4FBFF">
+    <circle cx="40" cy="27" r="2.2" /><circle cx="48" cy="27" r="2.2" /><circle cx="56" cy="27" r="2.2" />
+    <circle cx="23" cy="65" r="2.2" /><circle cx="31" cy="65" r="2.2" /><circle cx="39" cy="65" r="2.2" />
+    <circle cx="57" cy="65" r="2.2" /><circle cx="65" cy="65" r="2.2" /><circle cx="73" cy="65" r="2.2" />
+  </g>
+  <circle cx="48" cy="47" r="4.5" fill="#F4FBFF" stroke="#0A2540" stroke-width="1.8" />
+  <text x="112" y="54" fill="#0A2540" font-family="Inter, Segoe UI, sans-serif" font-size="42" font-weight="750" letter-spacing="-1.6">Uni<tspan fill="#2496ED">HV</tspan></text>
+  <text x="114" y="76" fill="#597286" font-family="Inter, Segoe UI, sans-serif" font-size="10" font-weight="650" letter-spacing="2.2">UNIFIED VIRTUAL INFRASTRUCTURE</text>
+</svg>
