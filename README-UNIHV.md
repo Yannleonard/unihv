@@ -13,26 +13,68 @@ a unified inventory, and a V2V migration engine. See `docs/adr/ADR-UNIHV-001` an
 ## Quick start (Docker, one command)
 
 ```bash
-export CASTOR_SECRET_KEY=$(openssl rand -hex 32)   # 32 bytes / 64 hex chars
+# Optional: export CASTOR_SECRET_KEY=$(openssl rand -hex 32)
+# If omitted, UniHV creates a durable key in the persistent /data volume.
 docker compose -f deploy/docker-compose.unihv.yml up -d --build
 # open http://localhost:8080  → first-run "create admin" (bootstrap) screen
 ```
 
-This launches the whole stack: the UniHV app (Go API + embedded React UI, single
-distroless non-root static binary), **PostgreSQL 15** (unified inventory / tenants /
+This launches the whole stack: the UniHV app (Go API + embedded React UI in a
+Debian-based non-root image), **PostgreSQL 15** (unified inventory / tenants /
 billing), and **Redis 7** (sessions / cache / task queue). The local Docker socket is
-mounted read-only so the container domain is populated from your real engine; four
-in-memory **demo hypervisors** populate the VM domain out of the box
-(`UNIHV_DEMO_HYPERVISOR=false` to disable).
+mounted as `:ro` so the container domain can read from your real engine (note that
+this does not restrict Docker API operations). The four in-memory **demo
+hypervisors** are opt-in with `UNIHV_SIMULATORS_ENABLED=true`; they are disabled by
+default and never connect to
+or change a real hypervisor. The same image supports both modes—there is no separate
+demo image. (`UNIHV_DEMO_HYPERVISOR` is an obsolete setting and is not read by the
+current application.)
 
-The single image alone also runs without compose:
+### Single-container install, without demo hypervisors
+
+Build the image once from the repository (skip this if `unihv:latest` is already
+available locally):
 
 ```bash
-docker run -d -p 8080:8080 \
-  -e CASTOR_SECRET_KEY=$(openssl rand -hex 32) \
+docker build -t unihv:latest .
+```
+
+```bash
+docker run -d --name unihv --restart unless-stopped \
+  -p 8080:8080 \
+  -e UNIHV_SIMULATORS_ENABLED=false \
   -v /var/run/docker.sock:/var/run/docker.sock:ro \
+  -v unihv-data:/data \
   unihv:latest
 ```
+
+This uses the built-in SQLite database in the persistent `unihv-data` volume. The
+Docker socket mount connects UniHV to the local Docker engine; omit that mount if
+you do not want Docker integration. **Important:** `:ro` on a socket mount does not
+make Docker API access read-only—the socket can still accept API requests, including
+mutating ones. Treat access to it as host-level control. No `CASTOR_SECRET_KEY` is
+needed: UniHV generates and persists its key under `/data`. If you choose to provide
+one, keep it safe and reuse that exact key whenever recreating the container or
+restoring the data volume.
+
+### Single-container install, with demo hypervisors
+
+Use the same image and command, opting in to seeded in-memory KVM, Hyper-V, ESXi, and
+Xen simulators:
+
+```bash
+docker run -d --name unihv --restart unless-stopped \
+  -p 8080:8080 \
+  -e UNIHV_SIMULATORS_ENABLED=true \
+  -v /var/run/docker.sock:/var/run/docker.sock:ro \
+  -v unihv-data:/data \
+  unihv:latest
+```
+
+Simulator changes are in-memory and disappear when the container restarts; they do
+not affect real hypervisors. If you run demo and non-demo instances side by side,
+give them different container names, host ports, and data volumes (for example,
+`unihv-demo-data`).
 
 ## What you get
 
